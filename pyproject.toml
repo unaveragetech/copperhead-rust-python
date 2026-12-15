@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "copperhead-rust-puthon"
+name = "copperhead-rust-python"
 version = "0.2.0"
 description = "Write Python. Run Rust. Add @cp.jit to a function and it is compiled to native Rust on first call."
 readme = "README.md"
