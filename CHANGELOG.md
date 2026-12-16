@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-16
 
 ### Added
 - Mutating list/dict arguments: append/extend/insert/remove/pop/sort/

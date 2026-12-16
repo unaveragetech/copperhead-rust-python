@@ -9,7 +9,7 @@
 [![PyPI](https://img.shields.io/pypi/v/copperhead-rust-python?color=orange&logo=pypi&logoColor=white)](https://pypi.org/project/copperhead-rust-python/)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue?logo=python&logoColor=white)](https://python.org)
 [![Rust](https://img.shields.io/badge/compiled%20with-rustc-dea584?logo=rust&logoColor=white)](https://rustup.rs)
-[![Tests](https://img.shields.io/badge/tests-81%20passing-brightgreen)](https://github.com/unaveragetech/copperhead-rust-python/tree/main/copperhead/tests)
+[![Tests](https://img.shields.io/badge/tests-124%20passing-brightgreen)](https://github.com/unaveragetech/copperhead-rust-python/tree/main/copperhead/tests)
 [![License](https://img.shields.io/badge/license-SDUC%201.1-green)](https://github.com/unaveragetech/copperhead-rust-python/blob/main/LICENSE)
 
 </div>
@@ -46,7 +46,7 @@ Speed-ups depend on the workload; code dominated by calls into other libraries w
 
 **[📊 Full showcase](SHOWCASE.md)** — N-body at 60×, Monte Carlo π at 60×, raytracing, thread scaling, and a tour of every feature, all measured with results verified equal. Below: a real-time Mandelbrot animation computed frame by frame by one Python function — **CPython 1.0 fps, Copperhead 39.7 fps**:
 
-![Real-time race: CPython vs Copperhead](docs/assets/realtime-race.gif)
+![Real-time race: CPython vs Copperhead](https://raw.githubusercontent.com/unaveragetech/copperhead-rust-python/main/docs/assets/realtime-race.gif)
 
 **[▶ Watch the animation live](https://unaveragetech.github.io/copperhead-rust-python/realtime.html)** · **[▶ Comparison gallery](https://unaveragetech.github.io/copperhead-rust-python/gallery.html)** · **[▶ Side-by-side execution viewer](https://unaveragetech.github.io/copperhead-rust-python/viewer.html)** — watch both execute, read the generated Rust.
 
