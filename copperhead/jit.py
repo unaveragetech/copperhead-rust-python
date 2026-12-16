@@ -5719,7 +5719,7 @@ class JitFunction:
     def __init__(self, func: Callable, strict: bool = False, no_gil: bool = False,
                  warn: bool = True, eager: bool = False, optimize=None,
                  allow_float_reassoc: bool = False,
-                 allow_approx_math: bool = False):
+                 allow_approx_math: bool = False, sample_args=None):
         functools.update_wrapper(self, func)
         self._py = func
         _REGISTRY[id(func)] = self
@@ -5787,10 +5787,88 @@ class JitFunction:
         except (OSError, TypeError, StopIteration, SyntaxError) as e:
             self._reasons[()] = f"source code not available ({type(e).__name__})"
             self._tree = None
-        if eager and self._tree is not None:
+        self._sample_args = None
+        if sample_args is not None:
+            # Providing sample arguments implies eager compilation:
+            # the specialisation is built now and, for the forward
+            # optimizer, accepted only after the same branch-aware
+            # differential verification the first-call path runs
+            # (sample + optimizer.probe_inputs variants vs the plain
+            # build), with per-transform rollback on failure.
+            self._sample_args = self._validate_sample_args(sample_args)
+            if self._tree is not None:
+                at = self._types_of(self._sample_args)
+                self._get_spec(at, sample=self._sample_args)
+        elif eager and self._tree is not None:
             at = [_ann_to_type(func.__annotations__.get(p)) for p in self._params]
             if all(at):
                 self._get_spec(tuple(at))
+
+    def _validate_sample_args(self, sample_args) -> Tuple:
+        """Validate eager-compile sample arguments, loudly.
+
+        Must be a tuple with exactly one value per parameter, each of
+        a type Copperhead can specialise on.  Raises TypeError on a
+        wrong shape/arity and Unsupported on an unclassifiable type,
+        so a bad sample can never silently compile the wrong thing.
+        """
+        if not isinstance(sample_args, tuple):
+            raise TypeError(
+                "sample_args must be a tuple of example arguments, "
+                f"e.g. sample_args=(1, 2.0), got {type(sample_args).__name__}")
+        if self._tree is None:
+            # No source (REPL/-c): parameters unknown, function runs
+            # as plain Python anyway; nothing to validate against.
+            return tuple(sample_args)
+        if len(sample_args) != len(self._params):
+            raise TypeError(
+                f"sample_args for '{self.__name__}' must have "
+                f"{len(self._params)} value(s) for parameters "
+                f"({', '.join(self._params)}), got {len(sample_args)}")
+        if self._types_of(sample_args) is None:
+            raise Unsupported(
+                "sample_args contain a type Copperhead cannot "
+                "specialise on (supported: int/float/bool/str/"
+                "non-empty list[int|float]/non-empty "
+                "dict[int|str, int|float]/tuple-of-scalars)")
+        # Deep-copy so later mutation of the caller's containers
+        # cannot change the stored sample.
+        import copy as _copy
+        return tuple(_copy.deepcopy(list(sample_args)))
+
+    def compile(self, sample_args=None):
+        """Eagerly compile this function now; returns ``self``.
+
+        ``sample_args`` is a tuple of example arguments.  With the
+        forward optimizer the candidate is accepted only after
+        branch-aware differential verification against the plain
+        build (the sample plus probe variants: bool flips, shrunk
+        ints, truncated containers), exactly as on first call;
+        a failing transform is rolled back and named by
+        :meth:`explain`.  Without ``sample_args``, falls back to
+        the decorator's ``sample_args=`` if given, else to parameter
+        annotations (no arguments to probe with, so optimizer
+        acceptance relies on proof guards + rollback).
+        """
+        if sample_args is None:
+            sample_args = self._sample_args
+        if sample_args is not None:
+            sample_args = self._validate_sample_args(sample_args)
+            self._sample_args = sample_args
+            if self._tree is not None:
+                at = self._types_of(sample_args)
+                self._get_spec(at, sample=sample_args)
+            return self
+        if self._tree is not None:
+            at = [_ann_to_type(self._py.__annotations__.get(p))
+                  for p in self._params]
+            if not all(at):
+                raise Unsupported(
+                    "compile() without sample_args needs every "
+                    "parameter annotated (x: int, ...) or "
+                    "compile(sample_args=(...))")
+            self._get_spec(tuple(at))
+        return self
 
     # -- introspection --
     def __repr__(self):
@@ -5827,7 +5905,7 @@ class JitFunction:
         if at is None:
             return ("arguments are not int/float/bool/str/non-empty list[int|float]/"
                     "non-empty dict[int|str, int|float]/tuple-of-scalars: runs in Python")
-        spec = self._get_spec(at)
+        spec = self._get_spec(at, sample=args if args else None)
         if spec is not None:
             msg = f"compiled to Rust ({', '.join(at)})"
             report = self._optimizer_reports.get(at)
@@ -6170,7 +6248,7 @@ def _parse_optimize(optimize) -> int:
 
 def jit(func=None, *, strict: bool = False, no_gil: bool = False, warn: bool = True,
         eager: bool = False, optimize=None, allow_float_reassoc: bool = False,
-        allow_approx_math: bool = False):
+        allow_approx_math: bool = False, sample_args=None):
     """Compile a Python function to native Rust on first call.
 
     Usage: ``@cp.jit``  or  ``@cp.jit(strict=True)``.
@@ -6185,10 +6263,19 @@ def jit(func=None, *, strict: bool = False, no_gil: bool = False, warn: bool = T
               level-5 permissions for transforms that change float
               rounding / use approximate math.  Without them level 5
               is strict like level 4.
+      sample_args
+              tuple of example arguments; implies eager compilation
+              at decoration time.  With optimize=, the candidate is
+              accepted only after branch-aware differential
+              verification (sample + probe variants) against the
+              plain build, with per-transform rollback on failure --
+              the same check the first-call path runs.  Also
+              available later as ``fn.compile(sample_args)``.
     """
     def wrap(f):
         return JitFunction(f, strict=strict, no_gil=no_gil, warn=warn,
                            eager=eager, optimize=optimize,
                            allow_float_reassoc=allow_float_reassoc,
-                           allow_approx_math=allow_approx_math)
+                           allow_approx_math=allow_approx_math,
+                           sample_args=sample_args)
     return wrap(func) if callable(func) else wrap

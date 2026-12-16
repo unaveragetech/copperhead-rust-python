@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.2.2 — 2026-12-16
+
+### Added
+- **Sample-argument eager compilation.** `@cp.jit(sample_args=(...))`
+  (also `@cp.compile(sample_args=...)`) compiles at decoration time
+  from example arguments; `fn.compile(sample_args)` triggers the same
+  compile explicitly after decoration. With the forward optimizer,
+  eager candidates now run the identical branch-aware differential
+  verification as the first-call path — the sample plus
+  `optimizer.probe_inputs` variants (bool flips, shrunk ints,
+  truncated containers) compared against the plain build, with
+  per-transform rollback naming any dropped transform in
+  `explain(...)`. This closes the 1.2.1 limitation where eager
+  compilation without arguments relied on proof guards + rollback
+  only. Sample arguments are validated loudly (`TypeError` on wrong
+  shape/arity, `cp.Unsupported` on an unspecialisable type) and
+  deep-copied, so eager compilation never mutates the caller's
+  containers. Works for plain JIT eager compilation too;
+  `fn.compile()` with no arguments reuses the decorator's
+  `sample_args=` or falls back to parameter annotations.
+
 ## 1.2.1 — 2026-12-16
 
 Correctness fixes for the forward optimizer, from independent review of

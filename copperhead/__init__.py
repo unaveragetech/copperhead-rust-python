@@ -10,7 +10,7 @@ one warning. See ``copperhead.jit``.
 
 from typing import Callable
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 # Annotation aliases (usable in signatures, e.g. ``x: cp.i64``).
 f32 = float
@@ -42,11 +42,13 @@ __all__ = [
 
 def compile(func=None, *, target: str = "rust", strict: bool = False, warn: bool = True,
             eager: bool = False, optimize=None, allow_float_reassoc: bool = False,
-            allow_approx_math: bool = False):
+            allow_approx_math: bool = False, sample_args=None):
     """Compile a function to native Rust: @cp.compile, @cp.compile(),
     @cp.compile("rust") and @cp.compile(strict=True) all work. The first
     call compiles (cached on disk); unsupported code falls back to Python
-    with a single warning. See :func:`copperhead.jit`."""
+    with a single warning. ``sample_args=(...)`` compiles eagerly at
+    decoration time with branch-aware differential verification when
+    optimize= is set. See :func:`copperhead.jit`."""
     if isinstance(func, str):
         target, func = func, None
     if target != "rust":
@@ -58,7 +60,8 @@ def compile(func=None, *, target: str = "rust", strict: bool = False, warn: bool
         jf = JitFunction(f, strict=strict, warn=warn, eager=eager,
                          optimize=optimize,
                          allow_float_reassoc=allow_float_reassoc,
-                         allow_approx_math=allow_approx_math)
+                         allow_approx_math=allow_approx_math,
+                         sample_args=sample_args)
         jf._copperhead_target = target
         return jf
 

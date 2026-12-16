@@ -113,7 +113,8 @@ Key design points:
   transform therefore does not discard the rest; the dropped transforms
   are named in `explain(...)`. Only if nothing survives is the plain
   build used. Eager compilation without sample arguments relies on the
-  proof-guarded transformations plus compile success.
+  proof-guarded transformations plus compile success; give it sample
+  arguments (below) to get the full differential check eagerly too.
 - **Cache key.** Optimized builds are cached under a key that includes
   the optimizer version and a fingerprint of the settings (level,
   permission flags, beam width, enabled set, objective weights), so
@@ -129,6 +130,45 @@ inputs. The primary safety mechanism is that every strict transformation
 is proof-guarded; the check exists to catch optimizer bugs, and the test
 suite adds fixed-seed differential fuzzing against CPython (see
 *Measured results* and `copperhead/tests/test_optimizer.py`).
+
+### Eager compilation with sample arguments
+
+Verification normally runs on the first call, using that call's
+arguments as the sample. To compile (and verify) at import/decoration
+time instead, pass example arguments:
+
+```python
+import copperhead as cp
+
+@cp.jit(optimize="forward", strict=True, sample_args=(True,))
+def branch(b):
+    x = 10
+    if b:
+        x = 20
+    return x
+
+branch(False)   # 10 -- the probe flipped the sample bool and checked
+                # this path before the candidate was accepted
+```
+
+`sample_args` implies eager compilation and runs exactly the
+first-call check: the sample plus `optimizer.probe_inputs` variants,
+compared against the plain build, with per-transform rollback on
+failure (`explain(...)` names any rolled-back transform). It also
+works without the optimizer, for plain eager JIT compilation. The
+same compile can be triggered after decoration:
+
+```python
+branch.compile((True,))   # returns the JitFunction
+```
+
+`sample_args` must be a tuple with one value per parameter, each of a
+specialisable type; a wrong shape or arity raises `TypeError` and an
+unsupported type raises `cp.Unsupported`, at decoration time. Sample
+containers are deep-copied, so eager compilation never mutates them.
+`fn.compile()` with no arguments reuses the decorator's
+`sample_args=` if given, else falls back to parameter annotations
+(proof guards + rollback only, no probes).
 
 ## Levels
 
