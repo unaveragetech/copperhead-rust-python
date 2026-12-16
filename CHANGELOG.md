@@ -24,6 +24,11 @@
 - Tuples may contain str/list/dict/bytes values; tuple returns encode
   buffer elements. `sorted`/`list`/`dict()` builtins; `list(reversed())`
   (bare `reversed()` falls back: it is an iterator in Python).
+- Generators: `yield`/`yield from` (list/str/range/dict/genexp), return
+  value via `StopIteration.value`, partial yields before an exception
+  then the genuine Python exception. Materialised on first `next()` —
+  values/order/errors exact, side-effect timing documented; infinite
+  generators and `x = yield` (send semantics) fall back loudly.
 
 ## 1.0.0 — 2026-12-16
 

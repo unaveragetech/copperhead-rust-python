@@ -1605,6 +1605,7 @@ class _Unit:
         self.argtypes = argtypes
         self.ret = ret
         self.code = ""
+        self.yield_type = None
         self.leaf = True
         self.guards: List[Tuple[str, Any]] = []
 
@@ -1685,6 +1686,8 @@ class _FnGen:
         self.arg_set = set(self.params)
         self.mutated_lists = self._scan_mutations()
         self.loop_depth = 0
+        self.is_generator = getattr(jf, "_is_generator", False)
+        self.yield_type: Optional[str] = None
         self.try_stack = []
         self.exc_vars = set()
         for p, t in zip(self.params, argtypes):
@@ -1724,10 +1727,24 @@ class _FnGen:
     # ---- generate -----------------------------------------------------------
     def generate(self) -> str:
         lines, defined, term = self.block(self.tree.body)
-        if not term:
-            self.err(self.tree, "function can reach its end without returning a value")
-        if self.ret is None:
-            self.err(self.tree, "function never returns a value")
+        if self.is_generator:
+            if self.ret is None:
+                self.ret = NONE
+            if not term:
+                default = {INT: "0", FLOAT: "0.0", BOOL: "false", NONE: "()",
+                           STR: "Vec::new()", BYTES: "Vec::new()"}.get(self.ret)
+                if default is None:
+                    if self.ret in ELEM or _is_dict(self.ret):
+                        default = f"{_rs(self.ret)}::default()"
+                    else:
+                        self.err(self.tree, "generator return type needs explicit return")
+                lines = lines + [f"return Ok({default});"]
+            self.unit.yield_type = self.yield_type or NONE
+        else:
+            if not term:
+                self.err(self.tree, "function can reach its end without returning a value")
+            if self.ret is None:
+                self.err(self.tree, "function never returns a value")
         sig = []
         for p, t in zip(self.params, self.argtypes):
             if t in SCALARS or _is_tuple(t):
@@ -1740,6 +1757,11 @@ class _FnGen:
                 sig.append(f"mut {p}: &mut {_rs(t)}")
             else:
                 sig.append(f"mut {p}: &mut {_rs(t)}")
+        if self.is_generator:
+            yt = self.yield_type or NONE
+            y_rs = {INT: "i64", FLOAT: "f64", BOOL: "bool", STR: "Vec<u32>",
+                    NONE: "i64"}[yt]
+            sig.append(f"__yielded: &mut Vec<{y_rs}>")
         sig.append("__d: u32")
         decls = []
         for v, t in self.vars.items():
@@ -1902,12 +1924,89 @@ class _FnGen:
 
     def s_Expr(self, s):
         v = s.value
+        if isinstance(v, ast.Yield):
+            if v.value is None:
+                self._set_yield_type(NONE, s)
+                return ["__yielded.push(0);"], False
+            c, t = self.ex(v.value)
+            if t == CHAR:
+                c, t = f"vec![{c}]", STR
+            if isinstance(v.value, ast.Name) and (t in ELEM or _is_dict(t)):
+                self.err(s, "yielding a list/dict is not supported")
+            self._set_yield_type(t, s)
+            if t == STR and isinstance(v.value, ast.Name):
+                c = f"({c}).to_vec()"
+            return [f"__yielded.push({c});"], False
+        if isinstance(v, ast.YieldFrom):
+            return self._yield_from(s, v), False
         if isinstance(v, ast.Call):
             c, t = self.ex(v)
             return [f"let _ = {c};"], False
         if isinstance(v, ast.Constant):
             return [], False
         self.err(s, "expression statements are not supported")
+
+    def _set_yield_type(self, t, node):
+        if t not in (INT, FLOAT, BOOL, STR, NONE):
+            self.err(node, f"yielding {t} is not supported "
+                           "(int/float/bool/str/None)")
+        if self.yield_type is None:
+            self.yield_type = t
+        elif self.yield_type != t:
+            self.err(node, f"generator yields both {self.yield_type} and {t}")
+
+    def _range_args(self, it):
+        if it.keywords or not 1 <= len(it.args) <= 3:
+            self.err(it, "range() takes 1-3 arguments")
+        parts = []
+        for a in it.args:
+            c, t = self.ex(a)
+            if t != INT:
+                self.err(it, "range() arguments must be int")
+            parts.append(f"({c})")
+        if len(parts) == 1:
+            return "0", parts[0], "1"
+        if len(parts) == 2:
+            return parts[0], parts[1], "1"
+        return parts[0], parts[1], parts[2]
+
+    def _yield_from(self, s, v):
+        it = v.value
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
+                and it.func.id == "range":
+            self._set_yield_type(INT, s)
+            lo, hi, step = self._range_args(it)
+            k = self.fresh("i")
+            return [f"{{ if ({step}) == 0 {{ return Err(2); }} "
+                    f"let mut {k} = {lo}; while if ({step}) > 0 "
+                    f"{{ {k} < ({hi}) }} else {{ {k} > ({hi}) }} "
+                    f"{{ __yielded.push({k}); {k} = ck({k}.checked_add({step}))?; }} }}"]
+        if isinstance(it, ast.Name) and self.vars.get(it.id) in ELEM:
+            nm, lt = it.id, self.vars[it.id]
+            self.need_defined(nm, s)
+            self._set_yield_type(ELEM[lt], s)
+            if lt == LSTR:
+                return [f"__yielded.extend({nm}.iter().cloned());"]
+            return [f"__yielded.extend({nm}.iter().copied());"]
+        ref = self._str_ref(it)
+        if ref is not None:
+            setup, refcode = ref
+            self._set_yield_type(STR, s)
+            return [f"{{ {setup}__yielded.extend(({refcode}).iter().map(|&c| vec![c])); }}"]
+        nm = self._dict_name(it)
+        if nm is not None:
+            kt, _ = _dict_kv(self.vars[nm])
+            self._set_yield_type(kt, s)
+            if kt == INT:
+                return [f"__yielded.extend({nm}.k.iter().copied());"]
+            k = self.fresh("i")
+            return [f"for {k} in 0..{nm}.v.len() {{ "
+                    f"__yielded.push(dict_key_str(&{nm}.kd, &{nm}.ko, {k}).to_vec()); }}"]
+        if isinstance(it, ast.GeneratorExp):
+            vec, lt = self._comprehension(it)
+            self._set_yield_type(ELEM[lt], s)
+            return [f"__yielded.extend({vec});"]
+        self.err(s, "yield from needs a list, str, range, dict or generator expression")
 
     def s_Return(self, s):
         if s.value is None:
@@ -3837,7 +3936,10 @@ class _FnGen:
                 items.append(f"{{ {s2}({r2}).to_vec() }}")
             return f"vec![{', '.join(items)}]"
         if isinstance(node, ast.GeneratorExp):
-            return self._comprehension_vec(node, STR, n)
+            code, lt = self._comprehension(node)
+            if lt != LSTR:
+                self.err(n, "join() generator must yield str")
+            return code
         if isinstance(node, ast.Call):
             c, t = self.ex(node)
             if t == LSTR:
@@ -4425,6 +4527,8 @@ class _FnGen:
                 f"{{ Some(__i) => {nm}.v[__i], None => {{ {nm}.set(&[{kc}], {dc}); {dc} }} }}"), vt
 
     def call_unit(self, n, jf):
+        if getattr(jf, "_is_generator", False):
+            self.err(n, "calling a compiled generator from compiled code is not supported")
         argc, argt = [], []
         for a in n.args:
             at = self.vars.get(a.id) if isinstance(a, ast.Name) else None
@@ -5196,13 +5300,18 @@ def _decode_buffers(t, bufs):
 class _Spec:
     """A compiled specialisation ready to call."""
 
-    def __init__(self, lib_path, argtypes, ret, guards, rust_src, is_generator=False):
+    def __init__(self, lib_path, argtypes, ret, guards, rust_src,
+                 is_generator=False, yield_type=None):
         self.lib = ctypes.CDLL(lib_path)  # CDLL => GIL released while Rust runs
         self.argtypes = argtypes
         self.ret = ret
         self.guards = guards
         self.rust_src = rust_src
         self.is_generator = is_generator
+        self.yield_type = yield_type
+        self._yield_bufs = ({INT: ["i64"], NONE: ["i64"], BOOL: ["i64"],
+                             FLOAT: ["f64"], STR: ["u32", "i64"]}
+                            .get(yield_type, []) if is_generator else [])
         # Container params are copied back after the call (mutation support).
         self.container_params = [i for i, t in enumerate(argtypes)
                                  if t in ELEM or _is_dict(t)]
@@ -5239,7 +5348,7 @@ class _Spec:
                       ctypes.POINTER(ctypes.c_size_t),
                       ctypes.POINTER(ctypes.c_size_t)]
         if is_generator:
-            at += buf_triple * len(_out_buffers(ret) or [])
+            at += buf_triple * len(self._yield_bufs)
         if _is_tuple(ret):
             for e in _tuple_elems(ret):
                 if e in SCALARS:
@@ -5290,7 +5399,7 @@ class _Spec:
             outs = [_CTYPE[e]() for e in _tuple_elems(self.ret) if e in SCALARS]
         buf_groups = []
         if self.is_generator:
-            buf_groups.append(list(self._ret_bufs))  # yielded
+            buf_groups.append(list(self._yield_bufs))  # yielded
         buf_groups.append(list(self._ret_bufs))
         buf_groups += [list(b) for b in self._cb_bufs]
         for gi2, group in enumerate(buf_groups):
@@ -5335,7 +5444,15 @@ class _Spec:
         gi = 0
         yielded = None
         if self.is_generator:
-            yielded = _decode_buffers(self.ret, decoded[gi]) if self._ret_bufs else []
+            yb = decoded[gi]
+            if self.yield_type == STR:
+                yielded = _decode_buffers(LSTR, yb)
+            elif self.yield_type == BOOL:
+                yielded = [bool(x) for x in yb[0]]
+            elif self.yield_type == NONE:
+                yielded = [None] * len(yb[0])
+            else:
+                yielded = yb[0]
             gi += 1
         if _is_tuple(self.ret):
             bufs = decoded[gi]
@@ -5492,8 +5609,12 @@ def _build_rust(jf: "JitFunction", argtypes: Tuple[str, ...]):
             containers.append((i, t, f"c{i}"))
     is_gen = getattr(jf, "_is_generator", False)
     if is_gen:
-        sig += _buf_sig("y", root.ret)
-        setup.append(f"let mut __yielded: Vec<{_rs(root.ret)}> = Vec::new();")
+        yt = root.yield_type or NONE
+        y_list = {INT: LINT, NONE: LINT, BOOL: LINT, FLOAT: LFLT, STR: LSTR}[yt]
+        sig += _buf_sig("y", y_list)
+        y_rs = {INT: "i64", FLOAT: "f64", BOOL: "bool", STR: "Vec<u32>",
+                NONE: "i64"}[yt]
+        setup.append(f"let mut __yielded: Vec<{y_rs}> = Vec::new();")
         call.append("&mut __yielded")
     if _is_tuple(root.ret):
         elems = _tuple_elems(root.ret)
@@ -5510,13 +5631,16 @@ def _build_rust(jf: "JitFunction", argtypes: Tuple[str, ...]):
     cb_writes = []
     for i, t, var in containers:
         cb_writes += _write_bufs(f"{var}.clone()", t, f"m{i}_")
-    gen_writes = _write_bufs("__yielded", LSTR if root.ret == STR else
-                             LINT if root.ret == INT else
-                             LFLT if root.ret == FLOAT else root.ret, "y") if is_gen else []
-    # NOTE: yielded buffer encoding reuses list-of-elem encoding; for str
-    # yields that is list[str] encoding, for dict yields list-of-dict is
-    # handled by _write_bufs via the dict branch only when ret is dict --
-    # generator yield types are restricted in _FnGen to encodable ones.
+    if is_gen:
+        yt = root.yield_type or NONE
+        if yt == BOOL:
+            gen_writes = _write_bufs(
+                "__yielded.iter().map(|&b| b as i64).collect::<Vec<_>>()", LINT, "y")
+        else:
+            y_list = {INT: LINT, NONE: LINT, FLOAT: LFLT, STR: LSTR}[yt]
+            gen_writes = _write_bufs("__yielded", y_list, "y")
+    else:
+        gen_writes = []
     if _is_tuple(root.ret):
         elems = _tuple_elems(root.ret)
         write_list = []
@@ -5593,6 +5717,7 @@ class JitFunction:
         self._warned = False
         self._tree = None
         self._line_offset = 0
+        self._is_generator = False
         self._params: List[str] = []
         self._disabled = os.environ.get("COPPERHEAD_DISABLE", "") not in ("", "0")
         self._copperhead_compile = True
@@ -5605,8 +5730,30 @@ class JitFunction:
             fd = next(n for n in ast.walk(mod) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
             if isinstance(fd, ast.AsyncFunctionDef):
                 raise Unsupported("async functions")
-            if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(fd)):
-                raise Unsupported("generators")
+            self._is_generator = any(
+                isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(fd))
+            if self._is_generator:
+                for n in ast.walk(fd):
+                    if isinstance(n, ast.Yield) and not isinstance(
+                            getattr(n, "_parent", None), ast.Expr):
+                        pass  # checked structurally below
+                # yield used as a value (x = yield) needs send() semantics
+                for parent in ast.walk(fd):
+                    for child in ast.iter_child_nodes(parent):
+                        if isinstance(child, ast.Yield) and not isinstance(parent, ast.Expr):
+                            raise Unsupported(
+                                "yield used as a value (send() semantics) is not supported")
+                        if isinstance(child, ast.YieldFrom) and not isinstance(parent, ast.Expr):
+                            raise Unsupported(
+                                "yield from used as a value is not supported")
+                # Infinite generators cannot materialise.
+                for n in ast.walk(fd):
+                    if isinstance(n, ast.While) and isinstance(n.test, ast.Constant) \
+                            and n.test.value is True and any(
+                                isinstance(x, (ast.Yield, ast.YieldFrom))
+                                for x in ast.walk(n)):
+                        raise Unsupported(
+                            "infinite generator (while True with yield) cannot materialise")
             self._tree = fd
             self._line_offset = func.__code__.co_firstlineno - 1
             self._params = [a.arg for a in fd.args.posonlyargs + fd.args.args]
@@ -5676,7 +5823,9 @@ class JitFunction:
                     raise Unsupported(self._reasons.get((), "source not available"))
                 src, root, crate = _build_rust(self, at)
                 lib = build_library(src)
-                spec = _Spec(lib, at, root.ret, list(crate.guards), src)
+                spec = _Spec(lib, at, root.ret, list(crate.guards), src,
+                             is_generator=getattr(self, "_is_generator", False),
+                             yield_type=getattr(root, "yield_type", None))
             except (Unsupported, BuildError, OSError) as e:
                 self._reasons[at] = str(e)
                 if self._strict:
@@ -5687,6 +5836,67 @@ class JitFunction:
                                   CopperheadWarning, stacklevel=4)
             self._specs[at] = spec
             return spec
+
+    def _generator_call(self, spec, args):
+        """Generator semantics: nothing runs until first next() (like
+        Python). On first next() the native code materialises all yields
+        in one run — values/order/return value/exceptions are exact, but
+        side-effect timing is at first next(), not interleaved. Partial
+        yields before an exception are delivered, then the genuine
+        Python exception is raised via a Python re-run."""
+        py = self._py
+        if spec is None:
+            self.python_calls += 1
+            return py(*args)
+        containers = [args[i] for i in spec.container_params]
+        if len({id(c) for c in containers}) != len(containers) or \
+                any(type(c) not in (list, dict) for c in containers):
+            self.python_calls += 1
+            return py(*args)
+
+        def gen():
+            snapshot = {}
+            for i in spec.container_params:
+                a = args[i]
+                snapshot[i] = list(a) if type(a) is list else dict(a)
+            try:
+                r = spec.call(args)
+            except (OverflowError, TypeError, ValueError, ctypes.ArgumentError):
+                r = _FALLBACK
+            if r is _FALLBACK:
+                self.python_calls += 1
+                yield from py(*args)
+                return
+            yielded, value, copybacks, err = r
+            if err:
+                for item in yielded:
+                    yield item
+                for i, snap in snapshot.items():
+                    a = args[i]
+                    if type(a) is list:
+                        a[:] = snap
+                    else:
+                        a.clear()
+                        a.update(snap)
+                self.python_calls += 1
+                it = py(*args)
+                for _ in range(len(yielded)):
+                    next(it)
+                yield from it
+                return
+            for i, data in copybacks.items():
+                a = args[i]
+                if type(a) is list:
+                    a[:] = data
+                else:
+                    a.clear()
+                    a.update(data)
+            self.native_calls += 1
+            for item in yielded:
+                yield item
+            return value
+
+        return gen()
 
     def __call__(self, *args, **kwargs):
         if kwargs or self._disabled or len(args) != len(self._params):
@@ -5702,6 +5912,8 @@ class JitFunction:
             if len({id(c) for c in containers}) != len(containers) or \
                     any(type(c) not in (list, dict) for c in containers):
                 spec = None
+        if getattr(self, "_is_generator", False):
+            return self._generator_call(spec, args)
         if spec is not None:
             snapshot = {}
             for i in spec.container_params:
