@@ -72,9 +72,9 @@ flowchart LR
     C -. "can't reproduce exactly" .-> G["Fall back to plain Python<br/>+ one CopperheadWarning"]
 ```
 
-- **No annotations needed.** The function is specialised on the runtime types of its arguments (`int`, `float`, `bool`, `list[int]`, `list[float]`, `array.array`, 1-D numpy arrays).
+- **No annotations needed.** The function is specialised on the runtime types of its arguments (`int`, `float`, `bool`, `str`, `dict[int|str, int|float]`, `list[int]`, `list[float]`, `array.array`, 1-D numpy arrays).
 - **Python semantics, exactly.** Floor division/modulo, negative indexing, `**`, chained comparisons and `int` overflow behave like CPython (integers are overflow-checked; if a value outgrows 64 bits the call is transparently re-run in Python and returns the big int).
-- **Never silently wrong.** Anything the translator cannot reproduce exactly (try/except, strings, dicts, classes, `print`, `isinstance`, ...) makes the function run as plain Python and emits **one** `CopperheadWarning` that says why. `@cp.jit(strict=True)` turns that into an error instead. Errors at run time in native code (zero division, bad index, overflow) re-run the call in Python so you get the real exception.
+- **Never silently wrong.** Anything the translator cannot reproduce exactly (try/except, classes, `print`, `isinstance`, returning a string, ...) makes the function run as plain Python and emits **one** `CopperheadWarning` that says why. `@cp.jit(strict=True)` turns that into an error instead. Errors at run time in native code (zero division, bad index, overflow) re-run the call in Python so you get the real exception.
 - **Real parallelism.** Native calls release the GIL, so threads running compiled functions scale across cores.
 - **Zero setup beyond Rust.** Only `rustc` — no cargo project, no crates, no PyO3. The compiled library is loaded with `ctypes`.
 
@@ -93,21 +93,27 @@ Introspection: `f.explain(*args)` (why is it / isn't it compiled), `f.rust_sourc
 
 | Compiles natively | Falls back to Python (with one warning) |
 |---|---|
-| `int` / `float` / `bool` scalars | strings, dicts, classes |
+| `int` / `float` / `bool` scalars | classes, `try`/`except` |
 | `list[int]`, `list[float]`, `array.array`, 1-D numpy arrays (read-only) | `try`/`except`, `print`, I/O |
 | `if` / `while` / `for … in range()` / `for x in list`, `break` / `continue` | `isinstance`, generators, `with` |
 | `enumerate(xs[, start])`, `zip(xs, ys)` | mutating arguments |
 | local lists (`[0] * n`, `append`, indexing), tuple swaps | anything not reproducible exactly |
 | tuples of scalars: return, index, unpack, arguments | nested tuples / tuples of lists |
 | list slicing `xs[a:b:c]` (negative bounds/steps, exact clamping) | slice assignment |
-| membership `x in xs` / `x not in xs` (exact int/float equality) | membership in strings/dicts |
+| membership `x in xs` / `x not in xs` (exact int/float equality) | returning `str` / `list` / `dict` |
+| `str` arguments: `len`, indexing, iteration, comparison, slicing, `in`, `+`, `*`, `startswith`/`endswith`/`find`/`count`/`index`, `ord`/`chr`, `min`/`max` — exact Unicode (code points) | most other `str` methods (`split`, `join`, `upper`, …) |
+| `dict[int, int|float]` / `dict[str, int|float]` arguments: `d[k]`, `d.get(k, default)`, `k in d`, `len`, iteration over keys/`keys()`/`values()`/`items()` in insertion order | mutating a dict argument, empty dicts (types unknowable), float/bool keys or values |
 | `len`, `abs`, `min`, `max` (incl. `min/max(list)`), `sum()` of int lists | |
 | `round(x)` (half-to-even), `q, r = divmod(a, b)` | `round(x, ndigits)` |
 | `int()`, `float()`, `bool()`, `math.*` (sqrt, sin, cos, exp, log, floor, ceil, …) | |
 | calls to other functions in the same module, recursion included | |
 | `raise` / `assert` (re-run in Python for the real exception) | |
 
-Functions must be pure (no I/O, no mutation of arguments).
+Functions must be pure (no I/O, no mutation of arguments). Dict lookup is a
+linear scan over the key array (O(n) per lookup) — exact and simple; for
+large tables called in a hot loop, that cost is real. Strings cross the
+boundary as code points, so indexing/length/order match CPython for all of
+Unicode.
 
 <details>
 <summary><b>Also in this repository: the experimental PyO3 pipeline + CLI</b></summary>
@@ -121,7 +127,7 @@ The `copperhead` console script also carries the legacy v0.1.0 tooling: AI code 
 ## 🧪 Testing
 
 ```bash
-python -m pytest copperhead/tests   # 438 tests
+python -m pytest copperhead/tests   # 455 tests
 python benchmarks/jit_bench.py      # speed, with result-equality checks
 ```
 
@@ -129,7 +135,7 @@ Includes differential tests that run each function in Python and in Rust and com
 
 ## 🗺️ More
 
-- 📋 [Roadmap](ROADMAP.md) — what's next (strings, dicts)
+- 📋 [Roadmap](ROADMAP.md) — what's next
 - 📝 [Changelog](CHANGELOG.md)
 - 📦 [PyPI: copperhead-rust-python](https://pypi.org/project/copperhead-rust-python/)
 - 🐛 [Issues](https://github.com/unaveragetech/copperhead-rust-python/issues)

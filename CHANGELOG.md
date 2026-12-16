@@ -11,6 +11,16 @@
   changed `True` to `1`).
 
 ### Added
+- Strings: `str` arguments compile natively (code-point representation,
+  exact Unicode semantics) — `len`, indexing, iteration, comparison,
+  slicing, membership, concatenation, repetition, `startswith`/`endswith`/
+  `find`/`count`/`index`, `ord`/`chr`, `min`/`max`. Returning a string
+  still falls back.
+- Dicts: `dict[int, int|float]` and `dict[str, int|float]` arguments —
+  `d[k]` (missing key re-runs for the genuine `KeyError`), `d.get(k,
+  default)`, `k in d`, `len`, and iteration over keys/`keys()`/`values()`/
+  `items()` in insertion order. Lookup is a linear scan. Mutating a dict
+  argument and empty dicts fall back.
 - Tuples of scalars as values: multi-value returns, constant and runtime
   indexing, unpacking call results and tuple variables, tuple arguments.
   Unpack length mismatches re-run in Python for the genuine `ValueError`.
