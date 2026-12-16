@@ -2,12 +2,12 @@
 
 **A Plain-English Guide to What Copperhead Is and Why It Matters**
 
-[![GitHub](https://img.shields.io/badge/GitHub-unaveragetech%2Fcopperhead--rust--puthon-blue?logo=github)](https://github.com/unaveragetech/copperhead-rust-puthon)
+[![GitHub](https://img.shields.io/badge/GitHub-unaveragetech%2Fcopperhead--rust--python-blue?logo=github)](https://github.com/unaveragetech/copperhead-rust-python)
 [![Docs](https://img.shields.io/badge/Docs-manus.space-green)](https://copperhead-ad8qypth.manus.space)
 
 ---
 
-> **View on GitHub:** [github.com/unaveragetech/copperhead-rust-puthon](https://github.com/unaveragetech/copperhead-rust-puthon)
+> **View on GitHub:** [github.com/unaveragetech/copperhead-rust-python](https://github.com/unaveragetech/copperhead-rust-python)
 > **Interactive Docs:** [copperhead-ad8qypth.manus.space](https://copperhead-ad8qypth.manus.space)
 
 ## The Problem: Speed vs. Simplicity
@@ -275,7 +275,7 @@ Your Python Code
 
 ### Step 1: Install Copperhead
 ```bash
-pip install copperhead-rust-puthon
+pip install copperhead-rust-python
 ```
 
 ### Step 2: Write Python Code
@@ -359,12 +359,12 @@ Yes. The full pipeline has been verified: Python → parse → transpile → Car
 
 ## Learn More
 
-- **[GitHub Repository](https://github.com/unaveragetech/copperhead-rust-puthon)** - Source code and issues
+- **[GitHub Repository](https://github.com/unaveragetech/copperhead-rust-python)** - Source code and issues
 - **[Interactive Documentation](https://copperhead-ad8qypth.manus.space)** - Live demos and examples
-- **[Technical Deep Dive](https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/docs/ARCHITECTURE.md)** - How it works internally
-- **[Getting Started Guide](https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/docs/GETTING_STARTED.md)** - Step-by-step tutorial
-- **[API Reference](https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/docs/API_REFERENCE.md)** - Complete function list
-- **[Project Roadmap](https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/ROADMAP.md)** - What's coming next
+- **[Technical Deep Dive](https://github.com/unaveragetech/copperhead-rust-python/blob/main/docs/ARCHITECTURE.md)** - How it works internally
+- **[Getting Started Guide](https://github.com/unaveragetech/copperhead-rust-python/blob/main/docs/GETTING_STARTED.md)** - Step-by-step tutorial
+- **[API Reference](https://github.com/unaveragetech/copperhead-rust-python/blob/main/docs/API_REFERENCE.md)** - Complete function list
+- **[Project Roadmap](https://github.com/unaveragetech/copperhead-rust-python/blob/main/ROADMAP.md)** - What's coming next
 
 ---
 

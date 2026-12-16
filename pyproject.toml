@@ -30,12 +30,12 @@ classifiers = [
 requires-python = ">=3.9"
 
 [project.urls]
-Homepage = "https://github.com/unaveragetech/copperhead-rust-puthon"
+Homepage = "https://github.com/unaveragetech/copperhead-rust-python"
 Documentation = "https://copperhead-ad8qypth.manus.space"
-Repository = "https://github.com/unaveragetech/copperhead-rust-puthon"
-Issues = "https://github.com/unaveragetech/copperhead-rust-puthon/issues"
-Roadmap = "https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/ROADMAP.md"
-Changelog = "https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/CHANGELOG.md"
+Repository = "https://github.com/unaveragetech/copperhead-rust-python"
+Issues = "https://github.com/unaveragetech/copperhead-rust-python/issues"
+Roadmap = "https://github.com/unaveragetech/copperhead-rust-python/blob/main/ROADMAP.md"
+Changelog = "https://github.com/unaveragetech/copperhead-rust-python/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 numpy = ["numpy"]

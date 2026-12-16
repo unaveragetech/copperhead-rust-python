@@ -41,7 +41,7 @@ Before you begin, make sure you have:
 ### Step 1: Install Copperhead
 
 ```bash
-pip install copperhead-rust-puthon
+pip install copperhead-rust-python
 ```
 
 ### Step 2: Verify Installation
@@ -373,7 +373,7 @@ def transform(data: dict) -> dict:
 - **Run tests**: `pytest copperhead/tests/`
 - **Check examples**: `ls examples/`
 - **View docs**: `ls docs/`
-- **Report issues**: https://github.com/unaveragetech/copperhead-rust-puthon/issues
+- **Report issues**: https://github.com/unaveragetech/copperhead-rust-python/issues
 
 ---
 

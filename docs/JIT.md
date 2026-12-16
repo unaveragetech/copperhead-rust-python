@@ -14,7 +14,7 @@ dot([1.0, 2.0], [3.0, 4.0])   # 11.0, computed in native Rust
 ```
 
 ## Install
-`pip install copperhead-rust-puthon` (Python 3.9+) and install Rust from <https://rustup.rs> so `rustc` is on PATH.
+`pip install copperhead-rust-python` (Python 3.9+) and install Rust from <https://rustup.rs> so `rustc` is on PATH.
 No `rustc`? Code still runs, as plain Python.
 
 ## Lifecycle of a call

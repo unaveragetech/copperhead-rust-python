@@ -11,7 +11,7 @@
 
 **Copperhead** is a Python-to-Rust transpilation framework that lets developers write Python code and run it at Rust speeds. It includes an AI agent that generates, debugs, and tests code from natural language descriptions.
 
-- **GitHub:** https://github.com/unaveragetech/copperhead-rust-puthon
+- **GitHub:** https://github.com/unaveragetech/copperhead-rust-python
 - **Docs Site:** https://copperhead-ad8qypth.manus.space
 - **Version:** 0.1.0
 - **License:** SDUC-1.1
@@ -44,7 +44,7 @@ The full compilation pipeline is **verified working**:
 ## Installation
 
 ```bash
-pip install copperhead-rust-puthon
+pip install copperhead-rust-python
 ```
 
 ### Prerequisites

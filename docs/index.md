@@ -74,7 +74,7 @@ result = fast_sum([1.0, 2.0, 3.0])  # Runs at Rust speed
 ## Project Structure
 
 ```
-copperhead-rust-puthon/
+copperhead-rust-python/
 ├── copperhead/                  # Core package
 │   ├── __init__.py              # Types (f64, Vec, HashMap, Option, Result)
 │   ├── parser.py                # Python AST parser, type extraction
@@ -120,14 +120,14 @@ copperhead-rust-puthon/
 ### Quick Install
 
 ```bash
-pip install copperhead-rust-puthon
+pip install copperhead-rust-python
 ```
 
 ### From Source
 
 ```bash
-git clone https://github.com/unaveragetech/copperhead-rust-puthon.git
-cd copperhead-rust-puthon
+git clone https://github.com/unaveragetech/copperhead-rust-python.git
+cd copperhead-rust-python
 pip install -e .
 ```
 
@@ -994,8 +994,8 @@ A: Tests use temp directory for DBs. Ensure temp directory is writable.
 ### Development Setup
 
 ```bash
-git clone https://github.com/unaveragetech/copperhead-rust-puthon.git
-cd copperhead-rust-puthon
+git clone https://github.com/unaveragetech/copperhead-rust-python.git
+cd copperhead-rust-python
 pip install -e ".[dev]"
 pytest copperhead/tests/
 ```
@@ -1009,18 +1009,18 @@ pytest copperhead/tests/
 
 ### Roadmap
 
-See [ROADMAP.md](https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/ROADMAP.md) for planned features.
+See [ROADMAP.md](https://github.com/unaveragetech/copperhead-rust-python/blob/main/ROADMAP.md) for planned features.
 
 ---
 
 ## Links
 
-- **GitHub:** https://github.com/unaveragetech/copperhead-rust-puthon
+- **GitHub:** https://github.com/unaveragetech/copperhead-rust-python
 - **Docs:** https://copperhead-ad8qypth.manus.space
-- **Issues:** https://github.com/unaveragetech/copperhead-rust-puthon/issues
-- **White Paper:** https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/WHITEPAPER.md
-- **Architecture:** https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/docs/ARCHITECTURE.md
-- **API Reference:** https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/docs/API_REFERENCE.md
+- **Issues:** https://github.com/unaveragetech/copperhead-rust-python/issues
+- **White Paper:** https://github.com/unaveragetech/copperhead-rust-python/blob/main/WHITEPAPER.md
+- **Architecture:** https://github.com/unaveragetech/copperhead-rust-python/blob/main/docs/ARCHITECTURE.md
+- **API Reference:** https://github.com/unaveragetech/copperhead-rust-python/blob/main/docs/API_REFERENCE.md
 
 ---
 
