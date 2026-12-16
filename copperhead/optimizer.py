@@ -1,0 +1,3796 @@
+"""Forward optimizer for Copperhead's generated Rust.
+
+The JIT's code generator is deliberately conservative: it emits a large
+shared prelude of Python-semantics helpers and, at every operation, the
+check that makes the operation exact for *all* inputs (checked integer
+arithmetic, floor-division helpers, bounds validation, range-loop
+scaffolding).  Most of those checks are load-bearing in general -- remove
+one without proof and ``3 * n + 1`` silently wraps where CPython would
+produce a big int, or ``-7 // 2`` truncates instead of flooring.
+
+This module evolves the generated Rust towards what a person would write
+by hand, but only along steps it can *prove* preserve exact CPython
+semantics for the specific function being compiled:
+
+* a small abstract interpreter (interval analysis + enclosing-guard facts
+  + allocation-length relations) establishes ranges and signs;
+* each transformation fires only when its proof obligation is discharged
+  by that analysis (see ``docs/OPTIMIZER.md`` for the catalog and the
+  safety argument for every transform);
+* transformations are explored with a beam search whose objective is a
+  complexity/runtime cost model (lines, helper definitions, checked
+  operations and helper calls remaining), optionally plus a measured
+  runtime supplied by the caller;
+* the caller (``copperhead.jit``) additionally verifies the winning
+  candidate against the unoptimized build on the first call's arguments
+  before accepting it, and falls back to the plain build on any mismatch
+  or build failure.
+
+The optimizer is opt-in (``@cp.jit(optimize="forward")``); the default
+code path is byte-for-byte unchanged.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
+
+OPTIMIZER_VERSION = "1"
+
+MIN_I64 = -(2 ** 63)
+MAX_I64 = 2 ** 63 - 1
+# mk_vec in the prelude refuses allocations above 2**28 elements (the call
+# re-runs in Python), so a successfully allocated local Vec has at most
+# that many elements.  Several proofs lean on this engine invariant.
+MK_VEC_CAP = 1 << 28
+
+Interval = Tuple[int, int]
+FULL: Interval = (MIN_I64, MAX_I64)
+
+
+# ---------------------------------------------------------------------------
+# Settings / results
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class OptimizerSettings:
+    """Knobs for the forward search.  ``enabled=None`` derives the
+    transform set from ``level`` (see LEVEL_TRANSFORMS).
+
+    Levels: 0 = plain generated Rust; 1 = readability/cleanup;
+    2 = + proven loop/float/floor-div idioms; 3 = + proven check
+    elision, iterator/memory forms, CSE/hoisting, DCE; 4 = + strict
+    algorithm substitutions (closed forms, iterator counts, fills);
+    5 = level 4 plus, *only* with the explicit permission flags below,
+    floating-point reassociation and approximate math.  Levels 0-4 and
+    level 5 without permissions preserve exact CPython semantics.
+    """
+
+    beam_width: int = 4
+    enabled: Optional[FrozenSet[str]] = None
+    level: int = 4
+    allow_float_reassoc: bool = False
+    allow_approx_math: bool = False
+    # Objective weights (lower is better).  Checked ops and helper calls
+    # dominate because they sit in hot loops; lines/helpers are the
+    # "least complicated" term.
+    w_line: float = 1.0
+    w_helper_def: float = 4.0
+    w_checked: float = 6.0
+    w_helper_call: float = 6.0
+    w_byte: float = 0.005
+    # Weight for a caller-supplied measured runtime (seconds), if any.
+    w_runtime: float = 1.0e6
+    # Credit per #[inline(always)] helper: the static proxy for the
+    # runtime term when no measured runtime is supplied.
+    w_inline: float = 3.0
+    # Penalty per remaining range-loop scaffold: hand-written feel and
+    # the per-iteration done-flag/checked-increment it carries.
+    w_scaffold: float = 15.0
+    w_loop: float = 40.0   # per remaining loop (drives substitutions)
+    w_copy: float = 8.0    # per entry copy/clone (drives readonly_slice)
+    w_cse: float = 4.0     # credit per hoisted shared expression
+
+    def fingerprint(self) -> str:
+        en = "all" if self.enabled is None else ",".join(sorted(self.enabled))
+        raw = (f"v{OPTIMIZER_VERSION}|level={self.level}|"
+               f"reassoc={self.allow_float_reassoc}|approx={self.allow_approx_math}|"
+               f"beam={self.beam_width}|{en}|"
+               f"{self.w_line},{self.w_helper_def},{self.w_checked},"
+               f"{self.w_helper_call},{self.w_byte},{self.w_runtime},{self.w_inline},{self.w_scaffold},{self.w_loop},{self.w_copy},{self.w_cse}")
+        return hashlib.sha256(raw.encode()).hexdigest()[:12]
+
+
+@dataclass
+class TransformRecord:
+    name: str
+    count: int
+    justification: str
+
+
+@dataclass
+class SourceStats:
+    lines: int
+    bytes: int
+    helper_defs: int
+    checked_ops: int
+    helper_calls: int
+    inline_attrs: int = 0
+    scaffolds: int = 0
+    loops: int = 0
+    copies: int = 0
+    cse_lets: int = 0
+    partial_lets: int = 0
+
+    def score(self, s: OptimizerSettings) -> float:
+        return (self.lines * s.w_line + self.helper_defs * s.w_helper_def
+                + self.checked_ops * s.w_checked
+                + self.helper_calls * s.w_helper_call
+                + self.bytes * s.w_byte
+                - self.inline_attrs * s.w_inline
+                + self.scaffolds * s.w_scaffold
+                + self.loops * s.w_loop
+                + self.copies * s.w_copy
+                - self.cse_lets * s.w_cse
+                - self.partial_lets * 25.0)
+
+
+@dataclass
+class OptimizeResult:
+    source: str
+    transforms: List[TransformRecord]
+    before: SourceStats
+    after: SourceStats
+    settings: OptimizerSettings = field(default_factory=OptimizerSettings)
+    verified: Optional[bool] = None  # set by the caller after differential check
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.transforms)
+
+    def summary(self) -> str:
+        parts = [f"{t.name}x{t.count}" for t in self.transforms]
+        return (f"optimizer v{OPTIMIZER_VERSION}: "
+                f"{self.before.lines}->{self.after.lines} lines, "
+                f"helpers {self.before.helper_defs}->{self.after.helper_defs}, "
+                f"checked {self.before.checked_ops}->{self.after.checked_ops}, "
+                f"helper calls {self.before.helper_calls}->{self.after.helper_calls}"
+                + (f" [{', '.join(parts)}]" if parts else " [no transforms]"))
+
+
+_HELPER_CALLS = ("fdiv_i", "mod_i", "fdiv_f", "mod_f", "div_f", "div_i",
+                 "ix", "ck", "pow_f", "f2i")
+
+
+_STATS_CACHE: Dict[str, "SourceStats"] = {}
+
+
+def source_stats(src: str) -> SourceStats:
+    key = hashlib.sha256(src.encode()).hexdigest()
+    if key in _STATS_CACHE:
+        return _STATS_CACHE[key]
+    stats = _source_stats_uncached(src)
+    if len(_STATS_CACHE) > 64:
+        _STATS_CACHE.clear()
+    _STATS_CACHE[key] = stats
+    return stats
+
+
+def _source_stats_uncached(src: str) -> SourceStats:
+    helpers = len([name for name in re.findall(
+        r"(?m)^(?:#\[[^\]]*\] )?(?:pub )?(?:fn|struct|type|const|static) ([A-Za-z_]\w*)", src)
+        if not name.startswith("cp_")])
+    return SourceStats(
+        lines=src.count("\n") + (0 if src.endswith("\n") else 1),
+        bytes=len(src.encode()),
+        helper_defs=helpers,
+        checked_ops=len(re.findall(r"\.checked_(?:add|sub|mul|neg|pow|div|shl|shr)\b", src)),
+        helper_calls=len(re.findall(
+            r"\b(?:" + "|".join(_HELPER_CALLS) + r")\s*\(", src)),
+        inline_attrs=len(re.findall(r"#\[inline\(always\)\]", src)),
+        scaffolds=len(re.findall(r"let mut __dn\d+ = false", src)),
+        loops=len(re.findall(r"(?m)^[ ]*(?:for |while |loop \{)", src)),
+        copies=len(re.findall(r"\.to_vec\(\)|\.clone\(\)",
+                              src[src.rfind("fn cp_entry"):]))
+        if "fn cp_entry" in src else 0,
+        cse_lets=len(re.findall(r"let __cse\d+ =", src)),
+        partial_lets=len(re.findall(r"let mut __partial\d+ =", src)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rust lexing utilities (strings / chars / comments / raw strings aware)
+# ---------------------------------------------------------------------------
+
+def _skip_atom(src: str, i: int) -> Optional[int]:
+    """If a string/char/comment/raw-string starts at i, return index past it."""
+    n = len(src)
+    c = src[i]
+    if c == "/" and i + 1 < n and src[i + 1] == "/":
+        j = src.find("\n", i)
+        return n if j < 0 else j
+    if c == "/" and i + 1 < n and src[i + 1] == "*":
+        depth, j = 1, i + 2
+        while j < n and depth:
+            if src.startswith("/*", j):
+                depth += 1
+                j += 2
+            elif src.startswith("*/", j):
+                depth -= 1
+                j += 2
+            else:
+                j += 1
+        return j
+    if c == '"':
+        j = i + 1
+        while j < n:
+            if src[j] == "\\":
+                j += 2
+            elif src[j] == '"':
+                return j + 1
+            else:
+                j += 1
+        return n
+    if c == "r" and i + 1 < n and src[i + 1] in '#"':
+        m = re.match(r'r(#+)"', src[i:])
+        if m:
+            end = '"' + m.group(1)
+            j = src.find(end, i + m.end())
+            return n if j < 0 else j + len(end)
+        if src[i + 1] == '"':
+            j = src.find('"', i + 2)
+            return n if j < 0 else j + 1
+    if c == "b" and i + 1 < n and src[i + 1] == '"':
+        return _skip_atom(src, i + 1)
+    if c == "'":
+        # Char literal vs lifetime: 'x', '\n', '\u{...}', b'=' vs 'a, 'static.
+        m = re.match(r"'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\])'", src[i:])
+        if m:
+            return i + m.end()
+    if c == "b" and i + 1 < n and src[i + 1] == "'":
+        m = re.match(r"b'(?:\\.|[^'\\])'", src[i:])
+        if m:
+            return i + m.end()
+    return None
+
+
+def _match_delim(src: str, i: int) -> int:
+    """Index of the delimiter matching src[i] in (){}[], or -1."""
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    open_c, close_c = src[i], pairs[src[i]]
+    depth, j, n = 0, i, len(src)
+    while j < n:
+        if src[j] in '/\"\'rb':
+            skipped = _skip_atom(src, j)
+            if skipped is not None:
+                j = skipped
+                continue
+        ch = src[j]
+        if ch == open_c:
+            depth += 1
+        elif ch == close_c:
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return -1
+
+
+def _split_top(text: str, sep: str = ",") -> List[str]:
+    """Split on sep at delimiter depth 0."""
+    out, depth, start, i, n = [], 0, 0, 0, len(text)
+    while i < n:
+        if text[i] in '/\"\'rb':
+            skipped = _skip_atom(text, i)
+            if skipped is not None:
+                i = skipped
+                continue
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and text.startswith(sep, i):
+            out.append(text[start:i])
+            i += len(sep)
+            start = i
+            continue
+        i += 1
+    out.append(text[start:])
+    return out
+
+
+def _find_top(text: str, needle: str) -> int:
+    """Index of needle at delimiter depth 0, or -1."""
+    depth, i, n = 0, 0, len(text)
+    while i < n:
+        if text[i] in '/\"\'rb':
+            skipped = _skip_atom(text, i)
+            if skipped is not None:
+                i = skipped
+                continue
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and text.startswith(needle, i):
+            return i
+        i += 1
+    return -1
+
+
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _idents(text: str) -> List[str]:
+    # Blank out strings/comments so their contents cannot keep items alive
+    # (keeping extra items would be safe, dropping needed ones would not;
+    # blanking is the accurate direction for reachability).
+    out, i, n = [], 0, len(text)
+    while i < n:
+        skipped = _skip_atom(text, i)
+        if skipped is not None:
+            out.append(" ")
+            i = skipped
+        else:
+            out.append(text[i])
+            i += 1
+    return _IDENT.findall("".join(out))
+
+
+def _strip_parens(expr: str) -> str:
+    e = expr.strip()
+    while len(e) >= 2 and e[0] == "(" and _match_delim(e, 0) == len(e) - 1:
+        inner = e[1:-1].strip()
+        # A parenthesised tuple stays a tuple; stripping one layer of a
+        # double-parenthesised tuple is fine, stripping the only layer
+        # would turn (a, b) into a comma expression -- refuse that.
+        if _find_top(inner, ",") >= 0 and not (
+                inner.startswith("(") and _match_delim(inner, 0) == len(inner) - 1):
+            break
+        e = inner
+    return e
+
+
+def _norm(expr: str) -> str:
+    """Normalise an expression for textual equality checks."""
+    e = _strip_parens(expr)
+    e = re.sub(r"\s+", "", e)
+    e = re.sub(r"\((\d+)i64\)", r"\1", e)
+    e = e.replace("(&", "(").replace("[..]).len()", ".len()")
+    return e
+
+
+_INT_LIT = re.compile(r"^(-?\d+)(?:i64|i32|usize|u32|u64)?$")
+_FLOAT_LIT = re.compile(r"^(-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)(?:f64|f32)?$")
+
+
+def _int_literal(expr: str) -> Optional[int]:
+    e = _strip_parens(re.sub(r"\s+as\s+(?:i64|f64|usize)$", "",
+                             _strip_parens(expr)))
+    m = re.match(r"^-\s*(\d+)(?:i64)?$", e)
+    if m:
+        return -int(m.group(1))
+    m = _INT_LIT.match(e)
+    return int(m.group(1)) if m else None
+
+
+def _float_literal(expr: str) -> Optional[float]:
+    e = _strip_parens(re.sub(r"\s+as\s+(?:f64|i64)$", "",
+                             _strip_parens(expr)))
+    if "." not in e and "e" not in e and "E" not in e:
+        return None
+    m = _FLOAT_LIT.match(e)
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Top-level item splitting (for dead-prelude elimination)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _Item:
+    start: int
+    end: int
+    text: str
+    kind: str          # fn/struct/type/const/static/macro/impl/invoke/other
+    name: str          # defined name ('' if none)
+    keep_always: bool = False
+
+
+def _split_items(src: str) -> List[_Item]:
+    items: List[_Item] = []
+    i, n = 0, len(src)
+    while i < n:
+        # Skip whitespace between items (attached to the following item so
+        # reconstruction is exact when everything is kept).
+        start = i
+        while i < n and src[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            if start < n:
+                items.append(_Item(start, n, src[start:n], "other", "", True))
+            break
+        # Inner attributes (#![...]) and comments are their own keep-always
+        # items; outer attributes (#[...]) belong to the next item.
+        if src.startswith("#![", i):
+            j = _match_delim(src, i + 2)
+            j = n if j < 0 else j + 1
+            items.append(_Item(start, j, src[start:j], "other", "", True))
+            i = j
+            continue
+        if src.startswith("//", i) or src.startswith("/*", i):
+            j = _skip_atom(src, i) or i + 1
+            items.append(_Item(start, j, src[start:j], "other", "", True))
+            i = j
+            continue
+        # Scan one item: ends at a top-level ';' or at the '}' closing its
+        # first top-level '{' (fn/struct/impl/macro bodies, const arrays
+        # end with ';' after the brace -- handled by the ';' rule when the
+        # brace is an initializer: see below).
+        j, depth, saw_brace = i, 0, False
+        end = n
+        while j < n:
+            skipped = _skip_atom(src, j)
+            if skipped is not None:
+                j = skipped
+                continue
+            ch = src[j]
+            if ch == "{":
+                depth += 1
+                saw_brace = True
+            elif ch == "}":
+                depth -= 1
+                if depth == 0 and saw_brace:
+                    # `const X: T = &[...];` / `static` initializers and
+                    # macro invocations may continue to ';'.  A fn/impl/
+                    # struct item ends here unless a ';' immediately
+                    # follows (tuple struct / invocation).
+                    k = j + 1
+                    while k < n and src[k] in " \t":
+                        k += 1
+                    end = k + 1 if k < n and src[k] == ";" else j + 1
+                    break
+            elif ch == ";" and depth == 0:
+                end = j + 1
+                break
+            j += 1
+        else:
+            end = n
+        text = src[start:end]
+        kind, name, keep = _classify_item(text)
+        items.append(_Item(start, end, text, kind, name, keep))
+        i = end
+    return items
+
+
+def _classify_item(text: str) -> Tuple[str, str, bool]:
+    t = text.strip()
+    # Strip leading attributes for classification.
+    while t.startswith("#["):
+        j = _match_delim(t, 1)
+        if j < 0:
+            break
+        t = t[j + 1:].lstrip()
+    keep = "#[no_mangle]" in text
+    m = re.match(r"(?:pub\s+)?(?:extern\s+\"C\"\s+)?fn\s+([A-Za-z_]\w*)", t)
+    if m:
+        return "fn", m.group(1), keep or m.group(1).startswith("cp_")
+    m = re.match(r"(?:pub\s+)?struct\s+([A-Za-z_]\w*)", t)
+    if m:
+        return "struct", m.group(1), keep
+    m = re.match(r"(?:pub\s+)?type\s+([A-Za-z_]\w*)", t)
+    if m:
+        return "type", m.group(1), keep
+    m = re.match(r"(?:pub\s+)?const\s+([A-Za-z_]\w*)", t)
+    if m:
+        return "const", m.group(1), keep
+    m = re.match(r"(?:pub\s+)?static\s+(?:mut\s+)?([A-Za-z_]\w*)", t)
+    if m:
+        return "static", m.group(1), keep
+    m = re.match(r"macro_rules!\s*([A-Za-z_]\w*)", t)
+    if m:
+        return "macro", m.group(1), keep
+    m = re.match(r"impl(?:\s*<[^>]*>)?\s+(?:[A-Za-z_]\w*\s+for\s+)?([A-Za-z_]\w*)", t)
+    if m:
+        return "impl", m.group(1), keep
+    m = re.match(r"([A-Za-z_]\w*)!\s*[({[]", t)
+    if m:
+        # Macro invocation, e.g. dict_i_impl!(DictII, i64); -- its target
+        # type is the first identifier inside the delimiters.
+        inner = _idents(t[m.end():])
+        return "invoke", inner[0] if inner else "", keep
+    return "other", "", True
+
+
+# ---------------------------------------------------------------------------
+# Analysis: intervals, guards, allocation lengths over the user functions
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _FnInfo:
+    name: str
+    start: int          # offset of 'fn' in source
+    body_start: int     # offset of '{'
+    body_end: int       # offset of matching '}'
+    params: List[Tuple[str, str]]   # (name, rust type)
+    decl_types: Dict[str, str]
+
+
+_ANALYSIS_CACHE: Dict[str, "_Analysis"] = {}
+
+
+def _analysis(src: str) -> "_Analysis":
+    key = hashlib.sha256(src.encode()).hexdigest()
+    hit = _ANALYSIS_CACHE.get(key)
+    if hit is None:
+        if len(_ANALYSIS_CACHE) > 32:
+            _ANALYSIS_CACHE.clear()
+        hit = _Analysis(src)
+        _ANALYSIS_CACHE[key] = hit
+    return hit
+
+
+class _Analysis:
+    """Facts about the generated user functions (``cp_*`` except cp_entry).
+
+    Intervals come from a widening fixpoint over assignments; guard facts
+    (enclosing ``if``/loop conditions, early-return/break guards, range
+    loop bounds) refine them at a specific program point; allocation
+    relations record ``len(v)`` for locals built by ``mk_vec``.
+    """
+
+    def __init__(self, src: str):
+        self.src = src
+        self.fns: List[_FnInfo] = []
+        for m in re.finditer(r"\bfn\s+(cp_\w+)\s*\(", src):
+            if m.group(1) == "cp_entry" or m.group(1).startswith("cp_free_"):
+                continue
+            paren = src.index("(", m.start())
+            close = _match_delim(src, paren)
+            if close < 0:
+                continue
+            brace = src.find("{", close)
+            if brace < 0:
+                continue
+            body_end = _match_delim(src, brace)
+            if body_end < 0:
+                continue
+            params = []
+            for part in _split_top(src[paren + 1:close]):
+                pm = re.match(r"\s*(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*(.+?)\s*$", part, re.S)
+                if pm:
+                    params.append((pm.group(1), pm.group(2)))
+            body = src[brace:body_end]
+            decl_types = {name: ty for name, ty in params}
+            for dm in re.finditer(r"\blet\s+mut\s+([A-Za-z_]\w*)\s*:\s*([^=;]+)=", body):
+                decl_types[dm.group(1)] = dm.group(2).strip()
+            self.fns.append(_FnInfo(m.group(1), m.start(), brace, body_end,
+                                    params, decl_types))
+        self._intervals: Dict[str, Dict[str, Interval]] = {}
+        self._alloc_len: Dict[str, Dict[str, str]] = {}
+        self._alloc_pos: Dict[str, Dict[str, int]] = {}
+        for fn in self.fns:
+            self._analyse_fn(fn)
+
+    # -- per-function fixpoint -------------------------------------------
+    def _analyse_fn(self, fn: _FnInfo) -> None:
+        body = self.src[fn.body_start:fn.body_end]
+        intervals: Dict[str, Interval] = {name: FULL for name, _ in fn.params}
+        assignments: List[Tuple[str, str]] = []
+        captured_starts = set()
+        alloc_len: Dict[str, str] = {}
+        alloc_pos: Dict[str, int] = {}
+        # Every assignment [let mut] NAME [: TYPE] = EXPR; at any nesting.
+        # Missing one would make intervals unsound (a loop variable whose
+        # only captured assignment is its 0 initialiser looks constant),
+        # so this scan is deliberately comprehensive and the evaluator
+        # is conservative on anything it does not understand.
+        for m in re.finditer(
+                r"(?<![\w.])(?:let\s+(?:mut\s+)?)?([A-Za-z_]\w*)"
+                r"(?:\s*:\s*[^=;]+?)?\s*=(?![=>])\s*([^;]+);", body):
+            name, rhs = m.group(1), m.group(2).strip()
+            if name in ("if", "while", "for", "match", "return"):
+                continue
+            if rhs.startswith("(") and "||" in rhs:
+                continue  # try/except closure, not a value assignment
+            assignments.append((name, rhs))
+            captured_starts.add(m.start(1))
+            mk = re.match(r"mk_vec\(.*,\s*(.+)\)\?$", rhs, re.S)
+            if mk and _split_top(rhs[rhs.index("(") + 1:-2]).__len__() >= 2:
+                # len(v) == max(n, 0) and n <= MK_VEC_CAP or the call
+                # already returned Err(10); record the length expression.
+                args = _split_top(rhs[rhs.index("(") + 1:rhs.rindex(")")])
+                if len(args) == 2:
+                    alloc_len[name] = args[1].strip()
+                    alloc_pos[name] = fn.body_start + m.end()
+            elif re.match(r"vec!\[", rhs):
+                inner = rhs[rhs.index("[") + 1:rhs.rindex("]")]
+                alloc_len[name] = str(len(_split_top(inner)) if inner.strip() else 0)
+                alloc_pos[name] = fn.body_start + m.end()
+        # A vec that is ever length-mutated loses its allocation relation.
+        for name in list(alloc_len):
+            if re.search(rf"\b{re.escape(name)}\.(?:push|pop|insert|remove|clear|"
+                         rf"extend|extend_from_slice|splice|truncate|resize|"
+                         rf"append|drain|retain)\b", body):
+                del alloc_len[name]
+        self._alloc_len[fn.name] = alloc_len
+        self._alloc_pos[fn.name] = alloc_pos
+
+        # Variables bound by patterns (for/closure/match/tuple-let),
+        # compound-assigned, or passed by &mut: unknown unless the
+        # binding itself gives a range.  Without this, e.g. a for-loop
+        # variable would keep only its declaration initialiser interval.
+        bound: Dict[str, Interval] = {}
+        for m in re.finditer(r"\bfor\s+&?([A-Za-z_]\w*)\s+in\s+([^\{]+)\{", body):
+            var, iterable = m.group(1), m.group(2).strip()
+            facts = _range_facts(var, iterable)
+            iv = FULL
+            for _v, op, rhs in facts:
+                riv = self._eval(rhs, intervals, fn, None)
+                if op == ">=":
+                    iv = (max(iv[0], riv[0]), iv[1])
+                elif op == "<":
+                    iv = (iv[0], min(iv[1], riv[1] - 1 if riv[1] > MIN_I64 else MIN_I64))
+                elif op == "<=":
+                    iv = (iv[0], min(iv[1], riv[1]))
+            bound[var] = iv
+        for m in re.finditer(r"\bfor\s+\(([^)]*)\)\s+in\b", body):
+            for var in _idents(m.group(1)):
+                bound.setdefault(var, FULL)
+        for m in re.finditer(r"\|([^|]*)\|", body):
+            for var in _idents(m.group(1)):
+                bound.setdefault(var, FULL)
+        for m in re.finditer(r"\b(?:Some|Ok|Err)\(([A-Za-z_]\w*)\)\s*=>", body):
+            bound.setdefault(m.group(1), FULL)
+        for m in re.finditer(r"\blet\s+\(([^)]*)\)\s*=", body):
+            for var in _idents(m.group(1)):
+                bound.setdefault(var, FULL)
+        for m in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*(?:\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=)", body):
+            bound[m.group(1)] = FULL
+        for m in re.finditer(r"&mut\s+([A-Za-z_]\w*)\b", body):
+            # Passed by mutable reference to a helper: may be rewritten.
+            # (Container params are &mut Vec; scalar &mut does not occur
+            # in generated code, but stay sound if it ever does.)
+            if fn.decl_types.get(m.group(1), "").startswith("Vec") is False and \
+                    "&mut Vec" not in fn.decl_types.get(m.group(1), ""):
+                bound.setdefault(m.group(1), FULL)
+        # Any assignment target not captured above (inside a try closure
+        # header span, tuple unpacking, ...) makes the variable unknown.
+        for m in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*=(?![=>])", body):
+            if m.start(1) not in captured_starts and \
+                    m.group(1) not in ("if", "while", "for", "match", "let"):
+                # Declaration `let mut x: T = ..` captures at the name too;
+                # a bare occurrence here is a real uncaptured assignment.
+                bound[m.group(1)] = FULL
+        self._bound = getattr(self, "_bound", {})
+        self._bound[fn.name] = bound
+
+        for _round in range(10):
+            changed = False
+            for name, iv in bound.items():
+                old = intervals.get(name)
+                joined = iv if old is None else (min(old[0], iv[0]),
+                                                 max(old[1], iv[1]))
+                if joined != old:
+                    intervals[name] = joined
+                    changed = True
+            for name, rhs in assignments:
+                if fn.decl_types.get(name) == "f64" or "f64" in rhs:
+                    iv = FULL  # float values: integer intervals do not apply
+                else:
+                    iv = self._eval(rhs, intervals, fn, None)
+                old = intervals.get(name)
+                if old is None:
+                    intervals[name] = iv
+                    changed = True
+                else:
+                    joined = (min(old[0], iv[0]), max(old[1], iv[1]))
+                    if joined != old:
+                        # Widen after a few rounds so counters converge:
+                        # a bound that is still moving jumps to the i64
+                        # extreme (sound: it only loses precision).
+                        if _round >= 4:
+                            joined = (MIN_I64 if joined[0] < old[0] else old[0],
+                                      MAX_I64 if joined[1] > old[1] else old[1])
+                        intervals[name] = joined
+                        changed = True
+            if not changed:
+                break
+        self._intervals[fn.name] = intervals
+        if not hasattr(self, "_assignments"):
+            self._assignments = {}
+        self._assignments[fn.name] = assignments
+
+    def fn_at(self, pos: int) -> Optional[_FnInfo]:
+        for fn in self.fns:
+            if fn.body_start <= pos <= fn.body_end:
+                return fn
+        return None
+
+    def alloc_len(self, fn: _FnInfo, vec: str) -> Optional[str]:
+        return self._alloc_len.get(fn.name, {}).get(vec)
+
+    # -- guard facts at a program point -----------------------------------
+    def guards_at(self, pos: int) -> List[Tuple[str, str, str]]:
+        """Inequalities (var, op, expr) known true at pos, var on the left."""
+        memo = getattr(self, "_guards_memo", None)
+        if memo is None:
+            memo = self._guards_memo = {}
+        if pos in memo:
+            return memo[pos]
+        result = self._guards_at_uncached(pos)
+        memo[pos] = result
+        return result
+
+    def _guards_at_uncached(self, pos: int) -> List[Tuple[str, str, str]]:
+        fn = self.fn_at(pos)
+        if fn is None:
+            return []
+        src = self.src
+        facts: List[Tuple[str, str, str]] = []
+        # Walk enclosing blocks from the function body to pos.
+        stack: List[Tuple[int, str]] = []  # (brace pos, header text)
+        i = fn.body_start
+        boundary = fn.body_start
+        while i < pos:
+            skipped = _skip_atom(src, i)
+            if skipped is not None:
+                i = min(skipped, pos)
+                continue
+            ch = src[i]
+            if ch == "{":
+                stack.append((i, src[boundary:i]))
+                boundary = i + 1
+            elif ch == "}":
+                if stack:
+                    stack.pop()
+                boundary = i + 1
+            elif ch == ";":
+                boundary = i + 1
+            i += 1
+        for depth, (brace, header) in enumerate(stack):
+            h = header.strip()
+            # if COND { ... } / else if COND { ... }
+            m = re.search(r"\bif\s+(.+)$", h, re.S)
+            if m and not h.startswith("else") or (m and "else" in h):
+                if m:
+                    facts += _condition_facts(m.group(1), True)
+            # while COND { ... }
+            m = re.search(r"\bwhile\s+(.+)$", h, re.S)
+            if m:
+                facts += _condition_facts(m.group(1), True)
+            # for VAR in START..END { ... }
+            m = re.search(r"\bfor\s+&?([A-Za-z_]\w*)\s+in\s+(.+)$", h, re.S)
+            if m:
+                facts += _range_facts(m.group(1), m.group(2))
+            # Range-loop scaffolding: the block before `loop {` declares
+            # __i/__e/__s and the loop body assigns VAR = __i.
+            if h == "loop" or h.endswith(" loop"):
+                facts += self._scaffold_facts(fn, brace, pos)
+            # Early-exit guards earlier in this block: statements before
+            # pos at this block's own nesting level.
+            facts += self._early_exit_facts(brace, pos)
+        return facts
+
+    def _scaffold_facts(self, fn: _FnInfo, loop_brace: int,
+                        pos: int) -> List[Tuple[str, str, str]]:
+        src = self.src
+        # The scaffolding lets sit just before `loop {`.
+        window = src[max(fn.body_start, loop_brace - 600):loop_brace]
+        m = re.search(r"let\s+mut\s+(__i\d+)\s*:\s*i64\s*=\s*([^;]+);\s*"
+                      r"let\s+(__e\d+)\s*:\s*i64\s*=\s*([^;]+);\s*"
+                      r"let\s+(__s\d+)\s*:\s*i64\s*=\s*([^;]+);", window)
+        if not m:
+            return []
+        start, end, step = m.group(2).strip(), m.group(4).strip(), m.group(6).strip()
+        if _int_literal(step) != 1:
+            return []
+        # Loop variable: `VAR = __iN;` at the top of the loop body.
+        body_head = src[loop_brace:pos]
+        vm = re.search(rf"\b([A-Za-z_]\w*)\s*=\s*{re.escape(m.group(1))}\s*;", body_head)
+        if not vm:
+            return []
+        var = vm.group(1)
+        return [(var, ">=", start), (var, "<", end)]
+
+    def _early_exit_facts(self, brace: int, pos: int) -> List[Tuple[str, str, str]]:
+        """`if COND { return/break/continue ... }` before pos in this block
+        (at the block's own level) means COND is false after it."""
+        src = self.src
+        facts: List[Tuple[str, str, str]] = []
+        i, depth = brace + 1, 0
+        seg_start = i
+        while i < pos:
+            skipped = _skip_atom(src, i)
+            if skipped is not None:
+                i = min(skipped, pos)
+                continue
+            ch = src[i]
+            if ch == "{":
+                if depth == 0:
+                    header = src[seg_start:i].strip()
+                    m = re.search(r"\bif\s+(.+)$", header, re.S)
+                    if m:
+                        close = _match_delim(src, i)
+                        if 0 <= close < pos:
+                            inner = src[i + 1:close].strip()
+                            if re.match(r"(return\b|break\s*;|continue\s*;)", inner):
+                                facts += _condition_facts(m.group(1), False)
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    seg_start = i + 1
+            elif ch == ";" and depth == 0:
+                seg_start = i + 1
+            i += 1
+        return facts
+
+    # -- interval evaluation ----------------------------------------------
+    def interval(self, expr: str, pos: Optional[int]) -> Interval:
+        fn = self.fn_at(pos) if pos is not None else None
+        base = dict(self._intervals.get(fn.name, {})) if fn else {}
+        if pos is not None and fn is not None:
+            # Allocation-cap bounds: a mk_vec allocation that already
+            # succeeded had length <= 2**28, bounding its size variable.
+            for vec, alloc in self._alloc_len.get(fn.name, {}).items():
+                if self._alloc_pos.get(fn.name, {}).get(vec, 0) > pos:
+                    continue
+                var = None
+                cap = None
+                a = _norm(alloc)
+                m = re.fullmatch(r"ck\((\w+)\.checked_add\((\d+)\)\)\?", a)
+                if m:
+                    var, cap = m.group(1), MK_VEC_CAP - int(m.group(2))
+                m = re.fullmatch(r"ck\((\w+)\.checked_mul\(\1\)\)\?", a)
+                if m:
+                    var, cap = m.group(1), int(MK_VEC_CAP ** 0.5)
+                m = re.fullmatch(r"(\w+)\+(\d+)", a)
+                if m:
+                    var, cap = m.group(1), MK_VEC_CAP - int(m.group(2))
+                if var is not None and cap is not None:
+                    lo, hi = base.get(var, FULL)
+                    # Only the upper bound follows (negative sizes make
+                    # mk_vec return an empty vec, no lower bound).
+                    base[var] = (lo, min(hi, cap))
+            # Refine variable bounds with numeric guard facts.
+            # Single-assignment temps (__e2 = n + 1) recomputed with the
+            # refined environment, so bounds through them are usable.
+            counts: Dict[str, int] = {}
+            for name, _rhs in self._assignments.get(fn.name, []):
+                counts[name] = counts.get(name, 0) + 1
+            for name, rhs in self._assignments.get(fn.name, []):
+                if name.startswith("__") and counts[name] == 1:
+                    base[name] = self._eval(rhs, base, fn, pos, depth=1)
+            for var, op, rhs in self.guards_at(pos):
+                riv = self._eval(rhs, base, fn, pos, depth=1)
+                lo, hi = base.get(var, FULL)
+                if op == ">=":
+                    lo = max(lo, riv[0])
+                elif op == ">":
+                    lo = max(lo, riv[0] + 1 if riv[0] < MAX_I64 else MAX_I64)
+                elif op == "<=":
+                    hi = min(hi, riv[1])
+                elif op == "<":
+                    hi = min(hi, riv[1] - 1 if riv[1] > MIN_I64 else MIN_I64)
+                base[var] = (lo, hi)
+        return self._eval(expr, base, fn, pos)
+
+    def _eval(self, expr: str, env: Dict[str, Interval],
+              fn: Optional[_FnInfo], pos: Optional[int], depth: int = 0) -> Interval:
+        if depth > 24:
+            return FULL
+        e = expr.strip()
+        for _ in range(4):
+            e2 = _strip_parens(e)
+            if e2.endswith("?"):
+                e2 = e2[:-1].strip()
+            if e2 == e:
+                break
+            e = e2
+        lit = _int_literal(e)
+        if lit is not None:
+            return (lit, lit)
+        if re.fullmatch(r"[A-Za-z_]\w*", e):
+            return env.get(e, FULL)
+        # Casts: EXPR as i64 / usize / u32 (f64 handled by callers).
+        m = re.match(r"^(.+?)\s+as\s+(i64|usize|u32|u64|i32)$", e, re.S)
+        if m and _find_top(e, " as ") == len(m.group(1)):
+            inner = self._eval(m.group(1), env, fn, pos, depth + 1)
+            if m.group(2) in ("usize", "u32", "u64"):
+                return (max(inner[0], 0), inner[1])
+            return inner
+        # len() of a Vec/slice: non-negative; mk_vec locals are capped.
+        m = re.fullmatch(r"(?:&)?([A-Za-z_]\w*)(?:\[\.\.\])?\.len\(\)", _norm(e).replace(" ", ""))
+        if m or re.search(r"\.len\(\)$", e):
+            vec = m.group(1) if m else None
+            if fn is not None and vec and self.alloc_len(fn, vec) is not None:
+                return (0, MK_VEC_CAP)
+            return (0, MAX_I64)
+        # Helper calls with known result ranges.
+        m = re.match(r"^(mod_i|fdiv_i|ix|ck)\s*\(", e)
+        if m:
+            open_i = e.index("(")
+            close = _match_delim(e, open_i)
+            if close == len(e) - 1:
+                args = _split_top(e[open_i + 1:close])
+                if m.group(1) == "ck" and len(args) == 1:
+                    return self._eval(args[0], env, fn, pos, depth + 1)
+                if m.group(1) == "ix":
+                    return (0, MAX_I64)
+                if len(args) == 2:
+                    a = self._eval(args[0], env, fn, pos, depth + 1)
+                    b = self._eval(args[1], env, fn, pos, depth + 1)
+                    if m.group(1) == "mod_i" and b[0] > 0:
+                        return (0, b[1] - 1)
+                    if m.group(1) == "mod_i" and b[1] < 0:
+                        return (b[0] + 1, 0)
+                    if m.group(1) == "fdiv_i" and b[0] > 0 and a[0] >= 0:
+                        return (0, a[1] // b[0])
+                    return FULL
+        # Checked arithmetic: on the success path the result fits i64.
+        # The outermost checked op is the one whose argument list closes
+        # at the end of the expression.
+        m = None
+        for cand in re.finditer(r"\.checked_(add|sub|mul|neg)\s*\(", e):
+            open_c = e.index("(", cand.start())
+            if _match_delim(e, open_c) == len(e) - 1:
+                m = cand
+                break
+        if m:
+            recv = e[:m.start()]
+            open_i = e.index("(", m.start())
+            close = _match_delim(e, open_i)
+            if close == len(e) - 1:
+                a = self._eval(recv, env, fn, pos, depth + 1)
+                if m.group(1) == "neg":
+                    return _clamp_i64((-a[1], -a[0]))
+                b = self._eval(e[open_i + 1:close], env, fn, pos, depth + 1)
+                return _clamp_i64(_arith(m.group(1), a, b))
+        # Unary minus / not.
+        if e.startswith("-"):
+            inner = self._eval(e[1:], env, fn, pos, depth + 1)
+            return _clamp_i64((-inner[1], -inner[0]))
+        # Binary operators, lowest precedence first.
+        for ops in (("<<", ">>"), ("+", "-"), ("*", "/", "%"), ("&", "|", "^")):
+            split = _split_binary(e, ops)
+            if split:
+                lhs, op, rhs = split
+                a = self._eval(lhs, env, fn, pos, depth + 1)
+                b = self._eval(rhs, env, fn, pos, depth + 1)
+                if op == "+":
+                    return _arith("add", a, b)
+                if op == "-":
+                    return _arith("sub", a, b)
+                if op == "*":
+                    # Symbolic cap: x * n with x < n and an n*n mk_vec
+                    # allocation already succeeded => product < 2**28.
+                    cap = self._product_cap(lhs, rhs, fn, pos)
+                    if cap is not None:
+                        return (0, cap)
+                    return _arith("mul", a, b)
+                if op == "%" and b[0] > 0 and a[0] >= 0:
+                    return (0, b[1] - 1)
+                if op == "&" and b[0] >= 0 and a[0] >= 0:
+                    return (0, b[1])
+                if op == ">>" and a[0] >= 0 and b[0] >= 0:
+                    return (0, a[1] >> min(b[0], 62) if a[1] < (1 << 62) else MAX_I64)
+                return FULL
+        return FULL
+
+    def _product_cap(self, lhs: str, rhs: str, fn: Optional[_FnInfo],
+                     pos: Optional[int]) -> Optional[int]:
+        """x * n (or n * x) where a guard gives 0 <= x < n and some local
+        Vec was allocated with length n*n via mk_vec (so n*n <= 2**28 on
+        any path reaching here): the product is < 2**28."""
+        if fn is None or pos is None:
+            return None
+        x, n = _strip_parens(lhs), _strip_parens(rhs)
+        for a, b in ((x, n), (n, x)):
+            if not (re.fullmatch(r"[A-Za-z_]\w*", a) and re.fullmatch(r"[A-Za-z_]\w*", b)):
+                continue
+            allocs = self._alloc_len.get(fn.name, {})
+            if not any(_is_product_of(expr, b)
+                       and self._alloc_pos.get(fn.name, {}).get(vec, 0) < pos
+                       for vec, expr in allocs.items()):
+                continue
+            facts = self.guards_at(pos)
+            if (a, "<", b) in [(v, o, _strip_parens(r)) for v, o, r in facts] and \
+                    self.interval(a, pos)[0] >= 0:
+                return MK_VEC_CAP
+        return None
+
+    # -- proof obligations --------------------------------------------------
+    def prove_nonneg(self, expr: str, pos: int) -> bool:
+        return self.interval(expr, pos)[0] >= 0
+
+    def prove_positive(self, expr: str, pos: int) -> bool:
+        return self.interval(expr, pos)[0] > 0
+
+    def prove_lt_len(self, expr: str, vec: str, pos: int) -> bool:
+        """0 <= expr < len(vec) at pos."""
+        if not self.prove_nonneg(expr, pos):
+            return False
+        fn = self.fn_at(pos)
+        if fn is None:
+            return False
+        e = _strip_parens(expr)
+        facts = [(v, o, _norm(r)) for v, o, r in self.guards_at(pos)]
+        # Resolve single-assignment temps in bounds: i < __e2 where
+        # __e2 = ck(n.checked_add(1))? and len(flags) == that expression.
+        body = self.src[fn.body_start:fn.body_end]
+        resolved = []
+        for v, o, r in facts:
+            if re.fullmatch(r"__\w+", r):
+                defs = re.findall(rf"(?<![\w.]){re.escape(r)}"
+                                  rf"(?:\s*:\s*[^=;]+?)?\s*=(?![=>])\s*([^;]+);",
+                                  body)
+                if len(defs) == 1:
+                    r = _norm(defs[0])
+            resolved.append((v, o, r))
+        facts = resolved
+        alloc = self.alloc_len(fn, vec)
+        # Direct guard: expr < len(vec) (in either spelling).
+        len_forms = {_norm(f"{vec}.len() as i64"), _norm(f"(&{vec}[..]).len() as i64"),
+                     _norm(f"{vec}.len()")}
+        if re.fullmatch(r"[A-Za-z_]\w*", e):
+            for v, o, r in facts:
+                if v == e and o == "<" and r in len_forms:
+                    return True
+                # expr <= bound and len(vec) == bound + 1 (allocation).
+                if v == e and o == "<=" and alloc is not None \
+                        and _is_plus_one(alloc, r):
+                    return True
+                if v == e and o == "<" and alloc is not None \
+                        and _norm(alloc) == r:
+                    return True
+            # Numeric: interval hi below a literal allocation length.
+            if alloc is not None:
+                lit = _int_literal(alloc)
+                if lit is not None and self.interval(e, pos)[1] < lit:
+                    return True
+        # Index arithmetic i*n + j into an n*n allocation, i,j in [0, n).
+        m = re.match(r"^(.+?)\s*\+\s*([A-Za-z_]\w*)$", e, re.S)
+        if m and alloc is not None:
+            prod = _strip_parens(m.group(1))
+            # prod may be ck(i.checked_mul(n))? or (i * n)
+            pm = re.match(r"^(?:ck\()?([A-Za-z_]\w*)(?:\.checked_mul\((\w+)\)\)\?|\s*\*\s*(\w+))$",
+                          prod)
+            if pm:
+                i_var, n_var = pm.group(1), pm.group(2) or pm.group(3)
+                j_var = m.group(2)
+                if _is_product_of(alloc, n_var):
+                    fact_set = {(v, o, r) for v, o, r in facts}
+                    if (i_var, "<", n_var) in fact_set and \
+                            (j_var, "<", n_var) in fact_set and \
+                            self.prove_nonneg(i_var, pos) and \
+                            self.prove_nonneg(j_var, pos):
+                        return True
+        return False
+
+    def prove_no_overflow(self, op: str, a: str, b: Optional[str],
+                          pos: int, site_var: Optional[str] = None) -> bool:
+        """checked_op(a, b) cannot overflow at pos."""
+        ia = self.interval(a, pos)
+        if op == "neg":
+            return ia[0] > MIN_I64
+        assert b is not None
+        ib = self.interval(b, pos)
+        if op == "mul":
+            cap = self._product_cap(a, b, self.fn_at(pos), pos)
+            if cap is not None:
+                return True
+        result = _arith(op, ia, ib)
+        if MIN_I64 <= result[0] and result[1] <= MAX_I64:
+            return True
+        # var + 1 / var - 1 with a guard var < end (end is i64, so
+        # var <= MAX-1) or var > start (var >= MIN+1).
+        if _int_literal(b) == 1 and re.fullmatch(r"[A-Za-z_]\w*",
+                                                 _strip_parens(a)):
+            var = _strip_parens(a)
+            for v, o, _r in self.guards_at(pos):
+                if v == var and ((op == "add" and o == "<")
+                                 or (op == "sub" and o == ">")):
+                    return True
+            # Counter rule: var starts at a non-negative constant, its
+            # only mutation is this +1, and it sits inside a range loop
+            # with non-negative start executed at most once (not nested
+            # in another loop): increments <= trip count <= MAX, and the
+            # value before the last increment is at most MAX-1.
+            if op == "add" and site_var == var:
+                return self._counter_proof(var, pos)
+        return False
+
+    def _counter_proof(self, var: str, pos: int) -> bool:
+        fn = self.fn_at(pos)
+        if fn is None:
+            return False
+        body = self.src[fn.body_start:fn.body_end]
+        # Mutations of var: assignments other than a constant init and
+        # the checked +1 itself disqualify.
+        inits = 0
+        for m in re.finditer(rf"(?m)^[ \t]*(?:let\s+mut\s+)?{re.escape(var)}"
+                             rf"(?:\s*:\s*[^=;]+)?\s*=\s*(.+);[ \t]*$", body):
+            rhs = m.group(1).strip()
+            if re.fullmatch(rf"ck\({re.escape(var)}\.checked_add\(\(?1(?:i64)?\)?\)\)\?",
+                            rhs):
+                continue
+            lit = _int_literal(rhs)
+            if lit is not None and lit >= 0:
+                inits += 1
+                continue
+            if re.fullmatch(r"0(?:i64)?", rhs):
+                inits += 1
+                continue
+            return False
+        if inits == 0:
+            return False
+        # Enclosing loops: exactly one range loop (scaffold or for-range)
+        # with non-negative start, and no enclosing while/loop besides it.
+        facts = self.guards_at(pos)
+        starts = [r for v, o, r in facts if o == ">=" and v != var]
+        if not starts:
+            return False
+        # Count loop headers enclosing pos.
+        loops = 0
+        i = fn.body_start
+        stack: List[str] = []
+        boundary = fn.body_start
+        while i < pos:
+            skipped = _skip_atom(self.src, i)
+            if skipped is not None:
+                i = min(skipped, pos)
+                continue
+            ch = self.src[i]
+            if ch == "{":
+                stack.append(self.src[boundary:i].strip())
+                boundary = i + 1
+            elif ch == "}":
+                if stack:
+                    stack.pop()
+                boundary = i + 1
+            elif ch == ";":
+                boundary = i + 1
+            i += 1
+        for header in stack:
+            if re.search(r"\bloop\s*$", header) or re.search(r"\bfor\s+.+\bin\b", header) \
+                    or re.search(r"\bwhile\b", header):
+                loops += 1
+        if loops != 1:
+            return False
+        # The range start must be provably non-negative.
+        return any(self.interval(s, pos)[0] >= 0 for s in starts)
+
+
+def _clamp_i64(iv: Interval) -> Interval:
+    return (max(iv[0], MIN_I64), min(iv[1], MAX_I64))
+
+
+def _arith(op: str, a: Interval, b: Interval) -> Interval:
+    if op == "add":
+        return (a[0] + b[0], a[1] + b[1])
+    if op == "sub":
+        return (a[0] - b[1], a[1] - b[0])
+    if op == "mul":
+        vals = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]]
+        return (min(vals), max(vals))
+    return FULL
+
+
+def _split_binary(e: str, ops: Sequence[str]) -> Optional[Tuple[str, str, str]]:
+    """Split at the rightmost top-level operator in ops (left-assoc)."""
+    depth, i, n = 0, 0, len(e)
+    best: Optional[Tuple[int, str]] = None
+    while i < n:
+        if e[i] in '/\"\'rb':
+            skipped = _skip_atom(e, i)
+            if skipped is not None:
+                i = skipped
+                continue
+        ch = e[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0:
+            for op in ops:
+                if e.startswith(op, i):
+                    # Not part of ==, <=, >=, !=, ->, =>, &&, ||.
+                    nxt = e[i + len(op):i + len(op) + 1]
+                    prv = e[i - 1:i]
+                    if nxt == "=" or prv in "<>=!&|":
+                        continue
+                    if op == "-" and (i == 0 or prv in "(,"):
+                        continue  # unary
+                    if op == "*" and prv in "(,":
+                        continue  # deref
+                    if op == "&" and (prv in "(," or nxt == "&"):
+                        continue
+                    best = (i, op)
+        i += 1
+    if best is None:
+        return None
+    i, op = best
+    lhs, rhs = e[:i].strip(), e[i + len(op):].strip()
+    if not lhs or not rhs:
+        return None
+    return lhs, op, rhs
+
+
+def _condition_facts(cond: str, truth: bool) -> List[Tuple[str, str, str]]:
+    """Inequality facts from a condition known true (or false)."""
+    c = _strip_parens(cond.strip())
+    if c.startswith("!"):
+        return _condition_facts(c[1:], not truth)
+    # a && b true => both; a || b false => both false.
+    for sep, need in (("&&", True), ("||", False)):
+        idx = _find_top(c, sep)
+        if idx >= 0:
+            if truth == need:
+                return (_condition_facts(c[:idx], truth)
+                        + _condition_facts(c[idx + 2:], truth))
+            return []
+    m = re.match(r"^(.+?)\s*(<=|>=|==|!=|<|>)\s*(.+)$", c, re.S)
+    if not m or _find_top(c, m.group(2)) != len(m.group(1)):
+        # Ensure the operator is top-level (not inside a call/parens).
+        for op in ("<=", ">=", "==", "!=", "<", ">"):
+            idx = _find_top(c, op)
+            if idx > 0:
+                m = re.match(r"^(.+?)\s*(<=|>=|==|!=|<|>)\s*(.+)$",
+                             c[:idx] + " " + op + " " + c[idx + len(op):], re.S)
+                break
+        else:
+            return []
+    lhs, op, rhs = m.group(1).strip(), m.group(2), m.group(3).strip()
+    flip = {"<": ">=", ">": "<=", "<=": ">", ">=": "<", "==": "!=", "!=": "=="}
+    if not truth:
+        op = flip[op]
+    if op in ("==", "!="):
+        return []
+    swap = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
+    if re.fullmatch(r"[A-Za-z_]\w*", _strip_parens(lhs)):
+        return [(_strip_parens(lhs), op, rhs)]
+    if re.fullmatch(r"[A-Za-z_]\w*", _strip_parens(rhs)):
+        return [(_strip_parens(rhs), swap[op], lhs)]
+    return []
+
+
+def _range_facts(var: str, iterable: str) -> List[Tuple[str, str, str]]:
+    it = _strip_parens(iterable.strip())
+    idx = _find_top(it, "..=")
+    if idx >= 0:
+        return [(var, ">=", it[:idx].strip()), (var, "<=", it[idx + 3:].strip())]
+    idx = _find_top(it, "..")
+    if idx >= 0 and not it[idx:].startswith("..."):
+        return [(var, ">=", it[:idx].strip()), (var, "<", it[idx + 2:].strip())]
+    return []
+
+
+def _is_plus_one(alloc: str, bound_norm: str) -> bool:
+    """alloc == bound + 1 (in checked or plain spelling)?"""
+    a = _norm(alloc)
+    if a == f"ck({bound_norm}.checked_add(1))?":
+        return True
+    if a == f"{bound_norm}+1":
+        return True
+    return False
+
+
+def _is_product_of(alloc: str, var: str) -> bool:
+    a = _norm(alloc)
+    return a in (f"ck({var}.checked_mul({var}))?", f"{var}*{var}",
+                 f"ck({var}.checked_mul({var}))")
+
+
+# ---------------------------------------------------------------------------
+# Transformation plumbing
+# ---------------------------------------------------------------------------
+
+# name -> (what it does, why it is safe).  Mirrored in docs/OPTIMIZER.md.
+TRANSFORM_CATALOG: Dict[str, Tuple[str, str]] = {
+    "dead_prelude": (
+        "Remove prelude helpers unreachable from the compiled functions",
+        "Reachability closure from cp_entry/cp_free_* exports; an item is "
+        "kept if any kept item names it (impl blocks and macro invocations "
+        "are kept when their target type is reachable)."),
+    "loop_idiom": (
+        "Range-loop scaffolding -> for-range; list iteration -> for-&x; "
+        "loop+break-guard -> while",
+        "Only for literal step 1 (or -1 with literal end), where the "
+        "scaffolding's step-0 error and overflow-done flag are provably "
+        "unreachable; the loop variable is still assigned each iteration "
+        "when it is used after the loop or mutated in the body."),
+    "iterator_zip": (
+        "Index loop over range(len(a)) reading a[i]/b[i] -> iter()/zip()",
+        "Loop variable used only in those reads, lists unmutated in the "
+        "body, element types Copy; a length guard reproduces the "
+        "IndexError (Err(4)) a shorter second list would raise. Skipped "
+        "inside try/except, where error timing is observable."),
+    "bounds_elision": (
+        "ix(i, v.len())? -> i as usize where 0 <= i < len(v) is proven",
+        "Proof from range-loop bounds, allocation-length relations "
+        "(len(flags) == n+1 with j <= n), or i*n+j into an n*n allocation "
+        "with i,j < n. Otherwise ix stays: it is what turns a bad index "
+        "into a Python IndexError."),
+    "floor_div_mod_native": (
+        "mod_i/fdiv_i -> % / / & >> where signs are proven",
+        "Floor and truncating division agree when dividend and divisor "
+        "have the same sign (or dividend is 0); divisor proven non-zero "
+        "drops the ZeroDivision check. Power-of-two divisors become "
+        "mask/shift. Unproven signs keep the helper: -7 // 2 == -4."),
+    "overflow_elision": (
+        "ck(x.checked_op(y))? -> x op y where overflow is proven impossible",
+        "Interval analysis (e.g. state in [0, 2**31) so "
+        "1103515245*state+12345 < i64::MAX), guard facts (n >= 2 after "
+        "the fib base case), the mk_vec 2**28 allocation cap, and the "
+        "counter rule (a +1 counter inside one non-negative range loop "
+        "cannot reach i64::MAX). Unproven checks stay: they are what "
+        "hands big-int results back to CPython."),
+    "float_div_native": (
+        "div_f(x, const) -> x / const (or x * 2**-k for power-of-two const)",
+        "div_f only adds a zero-divisor check; a non-zero constant "
+        "discharges it. Scaling by a power of two is exact, so "
+        "multiplication by the reciprocal is bit-identical."),
+    "const_propagation": (
+        "Literal folding, redundant casts/parens, dead initialisers, "
+        "unreachable Err(1), len() spelling",
+        "Each rewrite is a syntactic identity in Rust; dead-init removal "
+        "requires the same literal re-assigned before any read."),
+    "depth_param_elision": (
+        "Remove the __d recursion-depth parameter when the call graph is acyclic",
+        "Depth is then bounded by the number of compiled functions "
+        "(< 1500), so the Err(5) guard can never fire. Recursive "
+        "functions keep it: it reproduces RecursionError."),
+    "inline_helpers": (
+        "#[inline(always)] on small non-recursive helpers",
+        "Inlining hint only; no semantic change."),
+    "dce": (
+        "Dead declaration/store elimination",
+        "Only pure right-hand sides with no later read before "
+        "reassignment or function end."),
+    "cse_hoisting": (
+        "Common-subexpression elimination and loop-invariant hoisting",
+        "Pure int/len/cast expressions only; float arithmetic is not "
+        "reassociated. Invariants must not be assigned or mutated in "
+        "the loop."),
+    "readonly_slice": (
+        "Read-only list parameter &mut Vec<T> -> &[T]",
+        "Parameter never mutated, never passed by &mut/value, every use "
+        "slice-compatible; entry then skips the input copy and the "
+        "copyback clone. The caller is told which containers are "
+        "read-only so it does not apply the empty copyback."),
+    "algorithm_substitution": (
+        "Closed forms and iterator algorithms for accumulation loops",
+        "Arithmetic series / sum of squares / geometric power in i128 "
+        "with Err(1) CPython fallback on overflow; iterator count/min/"
+        "max/position, slice fill, extend_from_slice copy. Skipped "
+        "inside try/except where error timing is observable."),
+    "float_reassoc": (
+        "Float reduction into 4 partial sums (level 5 + permission)",
+        "Reassociation changes rounding; only with explicit permission."),
+    "approx_math": (
+        "Approximate reciprocal-sqrt / pow-to-sqrt (level 5 + permission)",
+        "Changes results beyond last-ulp; only with explicit permission."),
+    "readable_names": (
+        "cp_<name>_<n> and generated temps renamed to meaningful names",
+        "Renaming only, collision-checked per scope; runs last."),
+    "type_narrowing": (
+        "Index loop variable i64 -> usize; 0/1 Vec<i64> -> Vec<bool>",
+        "usize: variable only indexes the vec whose length bounds the "
+        "loop. bool: every write is a 0/1 literal and every read is a "
+        "truthiness test, so the narrower element type is unobservable "
+        "except in memory bandwidth."),
+}
+
+
+def _apply_replacements(src: str, reps: List[Tuple[int, int, str]]) -> str:
+    reps = sorted(reps)
+    out, last = [], 0
+    for start, end, text in reps:
+        if start < last:
+            continue  # overlapping: first (leftmost) wins; caller re-runs
+        out.append(src[last:start])
+        out.append(text)
+        last = end
+    out.append(src[last:])
+    return "".join(out)
+
+
+def _call_sites(src: str, name: str) -> List[Tuple[int, int, List[str], bool]]:
+    """(start, end, args, has_question) for `name(args)` / `name(args)?`."""
+    out = []
+    for m in re.finditer(rf"\b{name}\s*\(", src):
+        open_i = src.index("(", m.start())
+        close = _match_delim(src, open_i)
+        if close < 0:
+            continue
+        end = close + 1
+        has_q = end < len(src) and src[end] == "?"
+        if has_q:
+            end += 1
+        args = _split_top(src[open_i + 1:close]) if src[open_i + 1:close].strip() else []
+        out.append((m.start(), end, [a.strip() for a in args], has_q))
+    return out
+
+
+def _receiver_span(src: str, dot: int) -> Optional[Tuple[int, int]]:
+    """Span of the primary expression ending just before src[dot] == '.'."""
+    i = dot - 1
+    while i >= 0 and src[i] in " \t":
+        i -= 1
+    if i < 0:
+        return None
+    end = i + 1
+    if src[i] == "?":
+        i -= 1
+    if i >= 0 and src[i] in ")]}":
+        # Scan backwards for the matching opener.
+        pairs = {")": "(", "]": "[", "}": "{"}
+        depth, j = 0, i
+        while j >= 0:
+            ch = src[j]
+            if ch in ")]}":
+                depth += 1
+            elif ch in "([{":
+                depth -= 1
+                if depth == 0:
+                    break
+            j -= 1
+        if j < 0:
+            return None
+        i = j - 1
+        # Include a preceding callee name / path: ck(...), a.b(...), vec![...]
+        while i >= 0 and (src[i].isalnum() or src[i] in "_.!:"):
+            i -= 1
+        return (i + 1, end)
+    while i >= 0 and (src[i].isalnum() or src[i] in "_."):
+        i -= 1
+    if i + 1 >= end:
+        return None
+    return (i + 1, end)
+
+
+def _in_user_fn(analysis: _Analysis, pos: int) -> bool:
+    return analysis.fn_at(pos) is not None
+
+
+# ---------------------------------------------------------------------------
+# Individual transformations.  Each returns (new_source, count, justification)
+# and must only fire under its proof obligation.
+# ---------------------------------------------------------------------------
+
+def _t_dead_prelude(src: str) -> Tuple[str, int, str]:
+    items = _split_items(src)
+    kept = [it.keep_always for it in items]
+    # cp_free_<kind> is only needed when cp_entry actually hands out a
+    # buffer of that kind; the caller tolerates missing free functions
+    # for kinds it never receives.
+    entry = src[src.rfind("fn cp_entry"):] if "fn cp_entry" in src else ""
+    buffer_kinds = set(re.findall(r"\*mut \*mut (\w+)", entry))
+    for idx, it in enumerate(items):
+        if it.name.startswith("cp_free_") and \
+                it.name[len("cp_free_"):] not in buffer_kinds:
+            kept[idx] = False
+    referenced = set()
+    for it, k in zip(items, kept):
+        if k:
+            referenced.update(_idents(it.text))
+    changed = True
+    while changed:
+        changed = False
+        for idx, it in enumerate(items):
+            if kept[idx] or not it.name:
+                continue
+            if it.name.startswith("cp_free_"):
+                continue
+            if it.name in referenced:
+                kept[idx] = True
+                referenced.update(_idents(it.text))
+                changed = True
+    # Standalone comments belong to the item that follows them; drop
+    # comments whose item was removed (orphaned helper explanations).
+    for idx, it in enumerate(items):
+        if it.kind == "other" and it.text.strip().startswith("//"):
+            following = next((kept[j] for j in range(idx + 1, len(items))
+                              if items[j].kind != "other"), False)
+            if not following:
+                kept[idx] = False
+    removed = [it for it, k in zip(items, kept) if not k]
+    if not removed:
+        return src, 0, ""
+    out = "".join(it.text for it, k in zip(items, kept) if k)
+    if not out.endswith("\n"):
+        out += "\n"
+    return out, len(removed), (
+        f"{len(removed)} unreachable prelude items removed "
+        f"(reachability closure from cp_entry/cp_free_* exports)")
+
+
+_RANGE_SCAFFOLD = re.compile(
+    r"(?P<indent>[ ]*)\{\n"
+    r"[ ]*let mut (?P<iv>__i\d+): i64 = (?P<start>[^;]+); "
+    r"let (?P<ev>__e\d+): i64 = (?P<end>[^;]+); "
+    r"let (?P<sv>__s\d+): i64 = (?P<step>[^;]+);\n"
+    r"[ ]*if (?P=sv) == 0 \{ return Err\(2\); \}\n"
+    r"[ ]*let mut (?P<dn>__dn\d+) = false;\n"
+    r"[ ]*loop \{\n"
+    r"[ ]*if (?P=dn) \|\| !\(if (?P=sv) > 0 \{ (?P=iv) < (?P=ev) \} "
+    r"else \{ (?P=iv) > (?P=ev) \}\) \{ break; \}\n"
+    r"[ ]*(?P<var>[A-Za-z_]\w*) = (?P=iv);\n"
+    r"[ ]*match (?P=iv)\.checked_add\((?P=sv)\) "
+    r"\{ Some\(v\) => (?P=iv) = v, None => (?P=dn) = true \}\n")
+
+
+def _reindent(body: str, indent: str) -> str:
+    """Re-indent a loop body so its shallowest line sits at indent."""
+    lines = body.split("\n")
+    indents = [len(l) - len(l.lstrip(" ")) for l in lines if l.strip()]
+    if not indents:
+        return body
+    shift = min(indents) - len(indent)
+    if shift <= 0:
+        return body
+    return "\n".join(l[shift:] if len(l) >= shift else l for l in lines)
+
+
+def _t_loop_idiom(src: str) -> Tuple[str, int, str]:
+    total = 0
+    for _ in range(64):  # nested loops: one scaffold per pass
+        analysis = _analysis(src)
+        m = None
+        for cand in _RANGE_SCAFFOLD.finditer(src):
+            if _in_user_fn(analysis, cand.start()):
+                m = cand
+                break
+        if m is None:
+            break
+        step = _int_literal(m.group("step"))
+        loop_brace = src.index("loop {", m.start()) + len("loop ")
+        loop_close = _match_delim(src, loop_brace)
+        scaffold_close = loop_close + 1
+        while scaffold_close < len(src) and src[scaffold_close] in " \t\n":
+            scaffold_close += 1
+        if loop_close < 0 or scaffold_close >= len(src) \
+                or src[scaffold_close] != "}":
+            break
+        body = src[m.end():loop_close]
+        temps = [m.group(g) for g in ("iv", "ev", "sv", "dn")]
+        if any(re.search(rf"\b{t}\b", body) for t in temps):
+            break
+        indent = m.group("indent")
+        var = m.group("var")
+        fn = analysis.fn_at(m.start())
+        after = src[scaffold_close + 1:fn.body_end] if fn else ""
+        var_used_after = bool(re.search(rf"\b{re.escape(var)}\b", after))
+        var_assigned = bool(re.search(
+            rf"(?m)^[ ]*{re.escape(var)}\s*=(?!=)", body))
+        start, end = m.group("start").strip(), m.group("end").strip()
+        hoist = ""
+        if "?" in end:
+            hoist += f"{indent}let {m.group('ev')}: i64 = {end};\n"
+            end = m.group("ev")
+        if "?" in start:
+            hoist += f"{indent}let {m.group('iv')}: i64 = {start};\n"
+            start = m.group("iv")
+        if step == 1:
+            iterable = f"{start}..{end}"
+        elif step == -1 and _int_literal(end) is not None:
+            iterable = f"({_int_literal(end) + 1}..={start}).rev()"
+        else:
+            break  # unproven step: scaffolding is load-bearing
+        if var_used_after or var_assigned:
+            header = f"{indent}for {m.group('iv')} in {iterable} {{\n"
+            assign = f"{indent}    {var} = {m.group('iv')};\n"
+            replacement = hoist + header + assign + _reindent(body, indent + "    ").rstrip() + f"\n{indent}}}"
+        else:
+            header = f"{indent}for {var} in {iterable} {{\n"
+            replacement = hoist + header + _reindent(body, indent + "    ").rstrip() + f"\n{indent}}}"
+        src = src[:m.start()] + replacement + src[scaffold_close + 1:]
+        total += 1
+    # List iteration: { let __w = &v[..]; for __k in 0..__w.len() {
+    #     x = unsafe { *__w.get_unchecked(__k) }; BODY } }
+    src, n = _list_iter_idiom(src)
+    total += n
+    src, n = _while_idiom(src)
+    total += n
+    if not total:
+        return src, 0, ""
+    return src, total, ("range scaffolding/list-index/while-guard loops "
+                        "rewritten as for/while idioms (literal step proven)")
+
+
+_LIST_ITER = re.compile(
+    r"(?P<indent>[ ]*)\{ let (?P<w>__w\d+) = &(?P<vec>[A-Za-z_]\w*)\[\.\.\];\n"
+    r"[ ]*for (?P<k>__k\d+) in 0\.\.(?P=w)\.len\(\) \{\n"
+    r"[ ]*(?P<var>[A-Za-z_]\w*) = unsafe \{ \*(?P=w)\.get_unchecked\((?P=k)\) \};\n")
+
+
+def _list_iter_idiom(src: str) -> Tuple[str, int]:
+    total = 0
+    for _ in range(64):
+        analysis = _analysis(src)
+        m = None
+        for cand in _LIST_ITER.finditer(src):
+            if _in_user_fn(analysis, cand.start()):
+                m = cand
+                break
+        if m is None:
+            break
+        for_brace = src.index("{", src.index("for ", m.start()))
+        for_close = _match_delim(src, for_brace)
+        block_close = for_close + 1
+        while block_close < len(src) and src[block_close] in " \t\n":
+            block_close += 1
+        if for_close < 0 or block_close >= len(src) or src[block_close] != "}":
+            break
+        body = src[m.end():for_close]
+        vec, var = m.group("vec"), m.group("var")
+        fn = analysis.fn_at(m.start())
+        decl = fn.decl_types.get(var, "") if fn else ""
+        if decl not in ("i64", "f64", "bool", "u32"):
+            break  # non-Copy element: &x pattern would change semantics
+        if re.search(rf"\b{m.group('w')}\b|\b{m.group('k')}\b", body):
+            break
+        if _vec_mutated(body, vec):
+            break  # iterator borrows vec; mutation would not compile
+        after = src[block_close + 1:fn.body_end] if fn else ""
+        indent = m.group("indent")
+        if re.search(rf"\b{re.escape(var)}\b", after) or re.search(
+                rf"(?m)^[ ]*{re.escape(var)}\s*=(?!=)", body):
+            replacement = (f"{indent}for &__opt_item in {vec}.iter() {{\n"
+                           f"{indent}    {var} = __opt_item;\n"
+                           + _reindent(body, indent + "    ").rstrip() + f"\n{indent}}}")
+        else:
+            replacement = (f"{indent}for &{var} in {vec}.iter() {{\n"
+                           + _reindent(body, indent + "    ").rstrip() + f"\n{indent}}}")
+        src = src[:m.start()] + replacement + src[block_close + 1:]
+        total += 1
+    return src, total
+
+
+def _vec_mutated(body: str, vec: str) -> bool:
+    v = re.escape(vec)
+    return bool(re.search(
+        rf"\b{v}\s*\.\s*(?:push|pop|insert|remove|clear|extend|sort|reverse|"
+        rf"splice|truncate|resize|append|drain|retain)\b"
+        rf"|&mut\s+{v}\b"
+        rf"|^[ ]*{v}\s*(?:\[[^\]]*\]\s*)?=(?!=)", body, re.M))
+
+
+def _while_idiom(src: str) -> Tuple[str, int]:
+    total = 0
+    for _ in range(64):
+        analysis = _analysis(src)
+        found = None
+        for m in re.finditer(r"(?m)^(?P<indent>[ ]*)loop \{\n"
+                             r"[ ]*if !\((?P<cond>.+)\) \{ break; \}\n", src):
+            if not _in_user_fn(analysis, m.start()):
+                continue
+            cond = m.group("cond")
+            # cond must be one balanced expression on this line.
+            if _match_delim("(" + cond + ")", 0) != len(cond) + 1:
+                continue
+            # Not a range scaffold (handled above / load-bearing there).
+            if "__dn" in cond or "__s" in cond:
+                continue
+            found = m
+            break
+        if found is None:
+            break
+        m = found
+        cond = _strip_parens(m.group("cond"))
+        replacement = f"{m.group('indent')}while {cond} {{\n"
+        src = src[:m.start()] + replacement + src[m.end():]
+        total += 1
+    return src, total
+
+
+def _t_iterator_zip(src: str) -> Tuple[str, int, str]:
+    total = 0
+    for _ in range(32):
+        analysis = _analysis(src)
+        done = False
+        for m in re.finditer(r"(?m)^(?P<indent>[ ]*)for (?P<var>[A-Za-z_]\w*) "
+                             r"in 0\.\.(?P<end>[^\n{]+) \{\n", src):
+            if not _in_user_fn(analysis, m.start()):
+                continue
+            fn = analysis.fn_at(m.start())
+            fn_text = src[fn.body_start:fn.body_end]
+            if "__flow" in fn_text or "__res" in fn_text:
+                continue  # try/except: error timing is observable
+            end_norm = _norm(m.group("end"))
+            base_vec = None
+            for vec in fn.decl_types:
+                if end_norm in (_norm(f"{vec}.len() as i64"),
+                                _norm(f"(&{vec}[..]).len() as i64")):
+                    base_vec = vec
+                    break
+            if base_vec is None:
+                continue
+            brace = src.index("{", m.start())
+            close = _match_delim(src, brace)
+            if close < 0:
+                continue
+            body = src[m.end():close]
+            var = m.group("var")
+            # Index-read patterns using var.
+            pat = re.compile(
+                r"unsafe \{ \*(?P<vec>[A-Za-z_]\w*)\.get_unchecked\("
+                r"(?:ix\(" + re.escape(var) + r", (?P=vec)\.len\(\)\)\?|"
+                r"\(?" + re.escape(var) + r"\)? as usize)\) \}"
+                r"|(?P<vec2>[A-Za-z_]\w*)\[(?:ix\(" + re.escape(var) +
+                r", (?P=vec2)\.len\(\)\)\?|\(?" + re.escape(var) +
+                r"\)? as usize)\]")
+            reads = list(pat.finditer(body))
+            if not reads:
+                continue
+            vecs: List[str] = []
+            for r in reads:
+                v = r.group("vec") or r.group("vec2")
+                if v not in vecs:
+                    vecs.append(v)
+            if base_vec not in vecs:
+                vecs.insert(0, base_vec)
+            # Every use of var must be inside a read pattern.
+            masked = pat.sub(" ", body)
+            if re.search(rf"\b{re.escape(var)}\b", masked):
+                continue
+            if any(_vec_mutated(body, v) for v in vecs):
+                continue
+            # Element types must be Copy.
+            copy_elems = ("Vec<i64>", "Vec<f64>", "Vec<bool>", "Vec<u32>",
+                          "&mut Vec<i64>", "&mut Vec<f64>", "&mut Vec<bool>",
+                          "&mut Vec<u32>", "&[i64]", "&[f64]", "&[bool]",
+                          "&[u32]")
+            if any(fn.decl_types.get(v, "") not in copy_elems for v in vecs):
+                continue
+            after = src[close + 1:fn.body_end]
+            if re.search(rf"\b{re.escape(var)}\b", after):
+                continue
+            new_body = pat.sub(
+                lambda r: f"__opt_{(r.group('vec') or r.group('vec2'))}", body)
+            indent = m.group("indent")
+            guards = "".join(
+                f"{indent}if {v}.len() < {base_vec}.len() "
+                f"{{ return Err(4); }}\n"
+                for v in vecs if v != base_vec)
+            if len(vecs) == 1:
+                binding = f"&__opt_{vecs[0]}"
+                iterable = f"{vecs[0]}.iter()"
+            else:
+                binding = "(" + ", ".join(f"&__opt_{v}" for v in vecs) + ")"
+                iterable = ".zip(".join(f"{v}.iter()" for v in vecs) + \
+                    ")" * (len(vecs) - 1)
+                if len(vecs) > 2:
+                    # zip chains nest: ((a, b), c)
+                    binding = "(" * (len(vecs) - 2) + \
+                        f"&__opt_{vecs[0]}, &__opt_{vecs[1]}" + \
+                        "".join(f"), &__opt_{v}" for v in vecs[2:]) + ")"
+            replacement = (guards + f"{indent}for {binding} in {iterable} {{\n"
+                           + _reindent(new_body, indent + "    ").rstrip() + f"\n{indent}}}")
+            src = src[:m.start()] + replacement + src[close + 1:]
+            total += 1
+            done = True
+            break
+        if not done:
+            break
+    if not total:
+        return src, 0, ""
+    return src, total, ("index loops rewritten as iter()/zip() with an "
+                        "Err(4) length guard for shorter lists")
+
+
+def _t_bounds_elision(src: str) -> Tuple[str, int, str]:
+    total = 0
+    for _ in range(32):
+        analysis = _analysis(src)
+        reps: List[Tuple[int, int, str]] = []
+        for start, end, args, has_q in _call_sites(src, "ix"):
+            if not has_q or len(args) != 2 or not _in_user_fn(analysis, start):
+                continue
+            expr, len_expr = args
+            lm = re.fullmatch(r"([A-Za-z_]\w*)\.len\(\)", len_expr.strip())
+            if not lm:
+                continue
+            vec = lm.group(1)
+            if not analysis.prove_lt_len(expr, vec, start):
+                continue
+            # let __iN = ix(..)?; vec[__iN] = ..  ->  vec[expr as usize] = ..
+            let_m = re.search(rf"let (__i\d+) = $", src[max(0, start - 40):start])
+            if let_m:
+                temp = let_m.group(1)
+                tail = src[end:end + 200]
+                use_m = re.match(rf";\n([ ]*){re.escape(vec)}\[{temp}\] = ", tail)
+                if use_m:
+                    stmt_start = start - len(let_m.group(0))
+                    reps.append((stmt_start, end + use_m.end(),
+                                 f"unsafe {{ *{vec}"
+                                 f".get_unchecked_mut(({expr}) as usize) }} = "))
+                    continue
+            reps.append((start, end,
+                         f"{expr} as usize" if re.fullmatch(r"[A-Za-z_]\w*", expr)
+                         else f"({expr}) as usize"))
+        if not reps:
+            break
+        # Bare vec[(expr) as usize] reads/writes become get_unchecked
+        # only via the ix replacement above when already inside
+        # get_unchecked; plain indexing keeps rustc's own check, which
+        # the proof shows never fires and LLVM elides.
+        new_src = _apply_replacements(src, reps)
+        if new_src == src:
+            break
+        total += len(reps)
+        src = new_src
+    if not total:
+        return src, 0, ""
+    return src, total, ("ix() bounds validation elided where "
+                        "0 <= index < len(vec) is proven")
+
+
+def _t_floor_div_mod(src: str) -> Tuple[str, int, str]:
+    total = 0
+    for _ in range(32):
+        analysis = _analysis(src)
+        reps = []
+        for name in ("mod_i", "fdiv_i"):
+            for start, end, args, has_q in _call_sites(src, name):
+                if not has_q or len(args) != 2 or not _in_user_fn(analysis, start):
+                    continue
+                a, b = args
+                b_lit = _int_literal(b)
+                ia = analysis.interval(a, start)
+                if b_lit is not None and b_lit > 0 and ia[0] >= 0:
+                    if name == "mod_i" and b_lit & (b_lit - 1) == 0:
+                        text = f"(({a}) & {b_lit - 1}i64)" if b_lit > 1 else "0i64"
+                    elif name == "fdiv_i" and b_lit & (b_lit - 1) == 0:
+                        k = b_lit.bit_length() - 1
+                        text = f"(({a}) >> {k})" if k else f"({a})"
+                    elif name == "mod_i":
+                        text = f"(({a}) % {b_lit}i64)"
+                    else:
+                        text = f"(({a}) / {b_lit}i64)"
+                elif b_lit is not None and b_lit < 0 and ia[1] <= 0:
+                    op = "%" if name == "mod_i" else "/"
+                    text = f"(({a}) {op} ({b_lit}i64))"
+                elif analysis.prove_nonneg(a, start) and \
+                        analysis.prove_positive(b, start):
+                    op = "%" if name == "mod_i" else "/"
+                    text = f"(({a}) {op} ({b}))"
+                else:
+                    continue  # sign unproven: helper is load-bearing
+                reps.append((start, end, text))
+        if not reps:
+            break
+        new_src = _apply_replacements(src, reps)
+        if new_src == src:
+            break
+        total += len(reps)
+        src = new_src
+    if not total:
+        return src, 0, ""
+    return src, total, ("floor-div/mod helpers replaced by native ops "
+                        "where operand signs are proven")
+
+
+def _t_overflow_elision(src: str) -> Tuple[str, int, str]:
+    total = 0
+    for _ in range(64):
+        analysis = _analysis(src)
+        reps = []
+        for m in re.finditer(r"\.checked_(add|sub|mul|neg)\s*\(", src):
+            if not _in_user_fn(analysis, m.start()):
+                continue
+            recv_span = _receiver_span(src, m.start())
+            if recv_span is None:
+                continue
+            open_i = src.index("(", m.start())
+            close = _match_delim(src, open_i)
+            if close < 0:
+                continue
+            # Must be ck(RECV.checked_op(ARG))? wrapped.
+            before = src[max(0, recv_span[0] - 3):recv_span[0]]
+            after = src[close + 1:close + 3]
+            if before != "ck(" or after != ")?":
+                continue
+            op = m.group(1)
+            recv = src[recv_span[0]:recv_span[1]]
+            arg = src[open_i + 1:close].strip()
+            start, end = recv_span[0] - 3, close + 3
+            # Assignment target on this statement, for the counter rule.
+            stmt_start = max(src.rfind(";", 0, start), src.rfind("{", 0, start),
+                             src.rfind("\n", 0, start))
+            tm = re.search(r"([A-Za-z_]\w*)\s*=(?!=)",
+                           src[stmt_start + 1:start])
+            site_var = tm.group(1) if tm else None
+            recv_lit, arg_lit = _int_literal(recv), _int_literal(arg)
+            text = None
+            if op == "neg" and recv_lit is not None and recv_lit > MIN_I64:
+                text = f"({-recv_lit}i64)"
+            elif recv_lit is not None and arg_lit is not None:
+                val = {"add": recv_lit + arg_lit, "sub": recv_lit - arg_lit,
+                       "mul": recv_lit * arg_lit}.get(op)
+                if val is not None and MIN_I64 <= val <= MAX_I64:
+                    text = f"({val}i64)"
+            elif op in ("add", "sub") and arg_lit == 0:
+                text = f"({recv})"
+            elif op == "mul" and arg_lit == 1:
+                text = f"({recv})"
+            elif op == "mul" and recv_lit == 1:
+                text = f"({arg})"
+            elif op == "mul" and arg_lit == 0 and "?" not in recv \
+                    and "(" not in recv:
+                text = "(0i64)"
+            elif analysis.prove_no_overflow(
+                    op, recv, arg if op != "neg" else None, start,
+                    site_var=site_var):
+                sym = {"add": "+", "sub": "-", "mul": "*"}[op] \
+                    if op != "neg" else None
+                text = f"(-({recv}))" if op == "neg" else f"({recv} {sym} {arg})"
+            if text is not None:
+                reps.append((start, end, text))
+        if not reps:
+            break
+        # Innermost first: drop reps that contain another rep.
+        reps.sort(key=lambda r: (r[1] - r[0]))
+        chosen: List[Tuple[int, int, str]] = []
+        for r in reps:
+            if any(r[0] < c[1] and c[0] < r[1] for c in chosen):
+                continue
+            chosen.append(r)
+        new_src = _apply_replacements(src, chosen)
+        if new_src == src:
+            break
+        total += len(chosen)
+        src = new_src
+    if not total:
+        return src, 0, ""
+    return src, total, ("checked arithmetic replaced by plain ops where "
+                        "overflow is proven impossible (intervals/guards/"
+                        "allocation cap/counter rule)")
+
+
+def _t_float_div(src: str) -> Tuple[str, int, str]:
+    total = 0
+    for _ in range(32):
+        analysis = _analysis(src)
+        reps = []
+        for start, end, args, has_q in _call_sites(src, "div_f"):
+            if not has_q or len(args) != 2 or not _in_user_fn(analysis, start):
+                continue
+            a, b = args
+            b_lit = _float_literal(b)
+            if b_lit is None or b_lit == 0.0 or not math.isfinite(b_lit):
+                continue
+            mantissa, _exp = math.frexp(abs(b_lit))
+            if mantissa == 0.5:
+                inv = 1.0 / b_lit
+                inv_text = repr(inv)
+                if "." not in inv_text and "e" not in inv_text:
+                    inv_text += ".0"
+                text = f"(({a}) * {inv_text}f64)"
+            else:
+                text = f"(({a}) / ({b}))"
+            reps.append((start, end, text))
+        if not reps:
+            break
+        new_src = _apply_replacements(src, reps)
+        if new_src == src:
+            break
+        total += len(reps)
+        src = new_src
+    if not total:
+        return src, 0, ""
+    return src, total, ("div_f by a non-zero constant inlined "
+                        "(power-of-two divisors become exact scaling)")
+
+
+def _t_const_propagation(src: str) -> Tuple[str, int, str]:
+    total = 0
+    analysis = _analysis(src)
+    for fn in analysis.fns:
+        body = src[fn.body_start:fn.body_end]
+        new = body
+        # ((expr)) -> (expr)
+        for _ in range(16):
+            reps = []
+            i = 0
+            while i < len(new) - 1:
+                skipped = _skip_atom(new, i)
+                if skipped is not None:
+                    i = skipped
+                    continue
+                if new[i] == "(" and new[i + 1] == "(":
+                    outer = _match_delim(new, i)
+                    inner = _match_delim(new, i + 1)
+                    if outer > 0 and inner == outer - 1:
+                        reps.append((i, i + 1, ""))
+                        reps.append((outer, outer + 1, ""))
+                        i = outer + 1
+                        continue
+                i += 1
+            if not reps:
+                break
+            total += len(reps) // 2
+            new = _apply_replacements(new, reps)
+        # Redundant casts and len() spelling.
+        for pat, repl in (
+                (r"\(([^()]+ as f64)\) as f64", r"(\1)"),
+                (r"\(([^()]+ as i64)\) as i64", r"(\1)"),
+                (r"\((\d+\.\d+f64)\) as f64", r"(\1)"),
+                (r"\(\(&([A-Za-z_]\w*)\[\.\.\]\)\.len\(\) as i64\)",
+                 r"(\1.len() as i64)"),
+                (r"\(&([A-Za-z_]\w*)\[\.\.\]\)\.len\(\)", r"\1.len()"),
+                # Strip literal parens, but never when they are a call's
+                # argument parens: checked_add(1i64) must not become
+                # checked_add1i64.
+                (r"(?<![A-Za-z0-9_])\((\d+(?:\.\d+)?(?:i64|f64))\)", r"\1"),
+        ):
+            new, n = re.subn(pat, repl, new)
+            total += n
+        # (EXPR as f64) as f64 -> (EXPR as f64), balanced version.
+        for _ in range(8):
+            reps = []
+            for m in re.finditer(r"\) as (f64|i64)\b", new):
+                close = m.start()
+                # matching opener
+                depth, j = 0, close
+                while j >= 0:
+                    if new[j] == ")":
+                        depth += 1
+                    elif new[j] == "(":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j -= 1
+                if j < 0:
+                    continue
+                inner = new[j + 1:close].strip()
+                if _strip_parens(inner).endswith("as " + m.group(1)) or \
+                        _float_literal(inner) is not None:
+                    reps.append((close, m.end(), ""))
+            if not reps:
+                break
+            total += len(reps)
+            new = _apply_replacements(new, reps)
+        # if (cond) { -> if cond {
+        def _if_strip(m: re.Match) -> str:
+            cond = m.group(2)
+            if _match_delim("(" + cond + ")", 0) != len(cond) + 1:
+                return m.group(0)
+            return f"{m.group(1)} {_strip_parens(cond)} {{"
+        new, n = re.subn(r"(?m)^([ ]*(?:if|while)) \((.*)\) \{$",
+                         _if_strip, new)
+        total += n
+        # Dead initialiser: let mut v: T = LIT; ... v = (LIT); with no
+        # read of v in between.
+        for dm in list(re.finditer(
+                r"(?m)^[ ]*let mut ([A-Za-z_]\w*): [^=;]+ = ([^;]+);\n", new)):
+            var, lit = dm.group(1), dm.group(2).strip()
+            am = None
+            for cand in re.finditer(
+                    rf"(?m)^[ ]*{re.escape(var)} = ([^;]+);\n", new[dm.end():]):
+                rhs = cand.group(1).strip()
+                if _norm(rhs) == _norm(lit) or (
+                        _int_literal(rhs) is not None
+                        and _int_literal(rhs) == _int_literal(lit)) or (
+                        _float_literal(rhs) is not None
+                        and _float_literal(rhs) == _float_literal(lit)):
+                    am = cand
+                    break
+            if not am:
+                continue
+            between = new[dm.end():dm.end() + am.start()]
+            # Other declarations don't read var; any other mention does.
+            between_no_decls = re.sub(r"(?m)^[ ]*let mut [^;]+;\n", "", between)
+            if re.search(rf"\b{re.escape(var)}\b", between_no_decls):
+                continue
+            start = dm.end() + am.start()
+            new = new[:start] + new[dm.end() + am.end():]
+            total += 1
+        # Unreachable trailing Err(1) after a plain return.
+        new, n = re.subn(r"(?m)^([ ]*return (?:Ok|Err)\(.*;\n)[ ]*Err\(1\)\n?$",
+                         r"\1", new)
+        total += n
+        if new != body:
+            src = src[:fn.body_start] + new + src[fn.body_end:]
+            analysis = _analysis(src)
+    if not total:
+        return src, 0, ""
+    return src, total, ("syntactic identities: paren/cast simplification, "
+                        "dead initialisers, unreachable Err(1)")
+
+
+def _t_depth_param(src: str) -> Tuple[str, int, str]:
+    analysis = _analysis(src)
+    names = [fn.name for fn in analysis.fns]
+    if not names or len(names) >= 1500:
+        return src, 0, ""
+    graph: Dict[str, List[str]] = {}
+    for fn in analysis.fns:
+        body = src[fn.body_start:fn.body_end]
+        graph[fn.name] = [n for n in names
+                          if re.search(rf"\b{re.escape(n)}\s*\(", body)]
+    # Cycle check (DFS colours).
+    colour: Dict[str, int] = {}
+
+    def visit(node: str) -> bool:
+        colour[node] = 1
+        for nxt in graph.get(node, []):
+            if colour.get(nxt) == 1:
+                return False
+            if colour.get(nxt, 0) == 0 and not visit(nxt):
+                return False
+        colour[node] = 2
+        return True
+
+    if not all(colour.get(n, 0) != 0 or visit(n) for n in names):
+        return src, 0, ""  # recursive: depth guard is load-bearing
+    total = 0
+    # Remove call-site depth arguments first (user fns + cp_entry).
+    for name in names:
+        for _ in range(64):
+            sites = _call_sites(src, name)
+            changed = False
+            for start, end, args, has_q in sites:
+                if not args:
+                    continue
+                last = _norm(args[-1])
+                if last in ("__d+1", "0"):
+                    # Rebuild the call without the last argument.
+                    open_i = src.index("(", start)
+                    new_args = ", ".join(args[:-1])
+                    text = f"{name}({new_args})" + ("?" if has_q else "")
+                    src = src[:start] + text + src[end:]
+                    total += 1
+                    changed = True
+                    break
+            if not changed:
+                break
+    # Remove the parameter and the guard line.
+    src, n = re.subn(r", __d: u32\)", ")", src)
+    total += n
+    src, n = re.subn(r"(?m)^[ ]*if __d > 1500 \{ return Err\(5\); \}\n", "", src)
+    total += n
+    if "__d" in src:
+        return src, 0, ""  # something still references it; bail out whole
+    if not total:
+        return src, 0, ""
+    return src, total, ("acyclic call graph: recursion-depth parameter "
+                        "and guard removed (depth bounded by fn count)")
+
+
+def _t_inline_helpers(src: str) -> Tuple[str, int, str]:
+    items = _split_items(src)
+    entry = next((it for it in items if it.name == "cp_entry"), None)
+    root_names = set(_idents(entry.text)) if entry else set()
+    reps = []
+    for it in items:
+        if it.kind != "fn" or "#[inline" in it.text or "#[no_mangle]" in it.text:
+            continue
+        if it.name in root_names:
+            continue  # called once from cp_entry
+        body_lines = it.text.count("\n")
+        recursive = len(re.findall(rf"\b{re.escape(it.name)}\s*\(", it.text)) > 1
+        if recursive:
+            continue
+        if it.name.startswith("cp_") and body_lines <= 14:
+            reps.append((it.start, it.start, "#[inline(always)]\n"))
+        elif not it.name.startswith("cp_") and body_lines <= 3:
+            reps.append((it.start, it.start, "#[inline(always)]\n"))
+    if not reps:
+        return src, 0, ""
+    # Insert after leading whitespace of the item.
+    fixed = []
+    for start, _end, text in reps:
+        i = start
+        while i < len(src) and src[i] in " \t\r\n":
+            i += 1
+        fixed.append((i, i, text))
+    return _apply_replacements(src, fixed), len(fixed), (
+        "small non-recursive helpers marked #[inline(always)]")
+
+
+def _t_type_narrowing(src: str) -> Tuple[str, int, str]:
+    total = 0
+    # usize index loop variable.
+    for _ in range(32):
+        analysis = _analysis(src)
+        done = False
+        for m in re.finditer(r"(?m)^(?P<indent>[ ]*)for (?P<var>[A-Za-z_]\w*) "
+                             r"in 0\.\.\(?(?:&)?(?P<vec>[A-Za-z_]\w*)(?:\[\.\.\]\))?\.len\(\) as i64\)? \{\n",
+                             src):
+            if not _in_user_fn(analysis, m.start()):
+                continue
+            fn = analysis.fn_at(m.start())
+            brace = src.index("{", m.start())
+            close = _match_delim(src, brace)
+            if close < 0:
+                continue
+            body = src[m.end():close]
+            var, vec = m.group("var"), m.group("vec")
+            masked = re.sub(rf"\b{re.escape(var)} as usize\b", " ", body)
+            masked = re.sub(rf"ix\({re.escape(var)}, {re.escape(vec)}\.len\(\)\)\?",
+                            " ", masked)
+            if re.search(rf"\b{re.escape(var)}\b", masked):
+                continue  # var used as i64 somewhere: keep i64
+            if re.search(rf"\b{re.escape(var)}\b", src[close + 1:fn.body_end]):
+                continue
+            new_body = re.sub(rf"\b{re.escape(var)} as usize\b", var, body)
+            new_body = re.sub(
+                rf"ix\({re.escape(var)}, {re.escape(vec)}\.len\(\)\)\?",
+                var, new_body)
+            indent = m.group("indent")
+            replacement = (f"{indent}for {var} in 0..{vec}.len() {{\n"
+                           + _reindent(new_body, indent + "    ").rstrip() + f"\n{indent}}}")
+            src = src[:m.start()] + replacement + src[close + 1:]
+            total += 1
+            done = True
+            break
+        if not done:
+            break
+    # Vec<i64> of 0/1 -> Vec<bool>.
+    src, n = _bool_narrowing(src)
+    total += n
+    if not total:
+        return src, 0, ""
+    return src, total, ("index variable narrowed to usize / 0-1 vec "
+                        "narrowed to Vec<bool> where proven")
+
+
+def _bool_narrowing(src: str) -> Tuple[str, int]:
+    analysis = _analysis(src)
+    total = 0
+    for fn in analysis.fns:
+        body = src[fn.body_start:fn.body_end]
+        for var, decl in list(fn.decl_types.items()):
+            if decl != "Vec<i64>":
+                continue
+            v = re.escape(var)
+            # Allocation must be mk_vec(0/1 literal, n).
+            alloc = re.search(rf"\b{v} = mk_vec\(\(?([01])(?:i64)?\)?,", body)
+            if not alloc:
+                continue
+            # Every element write is a 0/1 literal; no other mutation;
+            # var never escapes (return/pass/assign elsewhere).
+            writes = re.findall(rf"(?m)^[ ]*(?:unsafe \{{ \*{v}\.get_unchecked_mut"
+                                rf"\([^)]*\) \}}|{v}\[[^\]]*\]) = ([^;]+);", body)
+            if any(_int_literal(w) not in (0, 1) for w in writes):
+                continue
+            if _vec_mutated(body, var):
+                continue
+            if re.search(rf"return Ok\([^)]*\b{v}\b|&mut {v}\b|"
+                         rf"\b\w+ = {v}\b(?!\[)", body):
+                continue
+            # Every read is a truthiness/comparison-to-zero test.
+            reads = re.findall(rf"unsafe \{{ \*{v}\.get_unchecked\([^)]*\) \}}"
+                               rf"(?:\s*(!=|==)\s*0(?:i64)?)?", body)
+            plain_reads = len(re.findall(rf"\b{v}\[", body))
+            if plain_reads:
+                continue
+            if any(op == "" for op in reads):
+                continue
+            new = body
+            new = re.sub(rf"(let mut {v}: )Vec<i64>", r"\1Vec<bool>", new)
+            new = re.sub(rf"(\b{v} = mk_vec\()\(?([01])(?:i64)?\)?,",
+                         lambda mm: mm.group(1) + ("true" if mm.group(2) == "1"
+                                                   else "false") + ",", new)
+            new = re.sub(rf"(unsafe \{{ \*{v}\.get_unchecked_mut\([^)]*\) \}} = )"
+                         rf"\(?([01])(?:i64)?\)?;",
+                         lambda mm: mm.group(1) + ("true" if mm.group(2) == "1"
+                                                   else "false") + ";", new)
+            new = re.sub(rf"(unsafe \{{ \*{v}\.get_unchecked\([^)]*\) \}})"
+                         rf"\s*!=\s*0(?:i64)?", r"\1", new)
+            new = re.sub(rf"(unsafe \{{ \*{v}\.get_unchecked\([^)]*\) \}})"
+                         rf"\s*==\s*0(?:i64)?", r"!\1", new)
+            if new != body and not re.search(rf"\b{v}\b[^;]*\b(?:0i64|1i64)\b", new):
+                src = src[:fn.body_start] + new + src[fn.body_end:]
+                analysis = _analysis(src)
+                total += 1
+    return src, total
+
+
+_TRANSFORMS: Dict[str, Callable[[str], Tuple[str, int, str]]] = {
+    "dead_prelude": _t_dead_prelude,
+    "loop_idiom": _t_loop_idiom,
+    "iterator_zip": _t_iterator_zip,
+    "bounds_elision": _t_bounds_elision,
+    "floor_div_mod_native": _t_floor_div_mod,
+    "overflow_elision": _t_overflow_elision,
+    "float_div_native": _t_float_div,
+    "const_propagation": _t_const_propagation,
+    "depth_param_elision": _t_depth_param,
+    "inline_helpers": _t_inline_helpers,
+    "type_narrowing": _t_type_narrowing,
+}
+
+# Sensible default exploration order (beam search still tries subsets and
+# other orders; this only breaks ties).
+_DEFAULT_ORDER = [
+    # dead_prelude first: it is orthogonal to the other transforms and
+    # its large score win would otherwise prune every path that has not
+    # applied it yet.  Helpers orphaned by later transforms are removed
+    # by the polish phase.
+    "dead_prelude", "loop_idiom", "iterator_zip", "bounds_elision",
+    "floor_div_mod_native", "overflow_elision", "float_div_native",
+    "type_narrowing", "const_propagation", "depth_param_elision",
+    "inline_helpers",
+]
+# ---------------------------------------------------------------------------
+# Beam search over transformation sequences
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _State:
+    source: str
+    applied: Tuple[str, ...]
+    records: List[TransformRecord]
+    score: float
+    last_index: int = -1
+
+
+def optimize_source(src: str,
+                    settings: Optional[OptimizerSettings] = None,
+                    measure: Optional[Callable[[str], float]] = None
+                    ) -> OptimizeResult:
+    """Evolve generated Rust towards the least complicated / most
+    optimized form reachable by proof-guarded transformations.
+
+    Beam search over transformation subsets/orders.  The objective is
+    the static cost model in :class:`OptimizerSettings` (lines, helper
+    definitions, checked ops, helper calls, bytes, inline credit) plus,
+    when ``measure`` is supplied, ``w_runtime * measure(source)`` --
+    the measured-runtime term used by offline benchmarking, where
+    compiling and timing every candidate is affordable.  The JIT path
+    uses the static model only (compiling every candidate on first call
+    would cost far more than it saves) and verifies the winner
+    differentially instead.
+    """
+    settings = settings or OptimizerSettings()
+    before = source_stats(src)
+    if settings.level <= 0 and settings.enabled is None:
+        return OptimizeResult(src, [], before, before, settings)
+    level_set = LEVEL_TRANSFORMS.get(max(0, min(5, settings.level)),
+                                     LEVEL_TRANSFORMS[4])
+    enabled = [name for name in _DEFAULT_ORDER
+               if (name in level_set if settings.enabled is None
+                   else name in settings.enabled)]
+
+    def score_of(source: str) -> float:
+        score = source_stats(source).score(settings)
+        if measure is not None:
+            score += settings.w_runtime * measure(source)
+        return score
+
+    initial = _State(src, (), [], score_of(src))
+    best = initial
+    beam = [initial]
+    seen = {hashlib.sha256(src.encode()).hexdigest()}
+    for _depth in range(len(enabled)):
+        candidates: List[_State] = []
+        for state in beam:
+            for idx, name in enumerate(enabled):
+                # Subsets in the canonical order: interactions that need
+                # a second pass (dead helpers orphaned by later
+                # transforms, parens introduced by inlining) are handled
+                # by the polish phase below, so the search itself stays
+                # a beam over subsets rather than permutations.
+                if idx <= state.last_index:
+                    continue
+                try:
+                    if name in _SETTINGS_TRANSFORMS:
+                        new_src, count, justification = \
+                            _TRANSFORMS[name](state.source, settings)
+                    else:
+                        new_src, count, justification = \
+                            _TRANSFORMS[name](state.source)
+                except Exception:
+                    continue  # a transform that cannot prove itself is skipped
+                if not count or new_src == state.source:
+                    continue
+                digest = hashlib.sha256(new_src.encode()).hexdigest()
+                if digest in seen:
+                    continue
+                seen.add(digest)
+                candidates.append(_State(
+                    new_src, state.applied + (name,),
+                    state.records + [TransformRecord(name, count, justification)],
+                    score_of(new_src), idx))
+        if not candidates:
+            break
+        candidates.sort(key=lambda s: (s.score, s.applied))
+        if candidates[0].score < best.score:
+            best = candidates[0]
+        # Beam with diversity: top states overall, plus the best state
+        # at each pipeline position.  Without this, a transform with a
+        # large immediate win (overflow elision) prunes paths that took
+        # a smaller early win (loop idiom) but enable more later.
+        beam = candidates[:max(1, settings.beam_width)]
+        seen_idx = {s.last_index for s in beam}
+        for cand in candidates:
+            if cand.last_index not in seen_idx:
+                beam.append(cand)
+                seen_idx.add(cand.last_index)
+    # Polish phase: re-apply cleanup transforms that later transforms
+    # may have re-enabled (orphaned helpers, introduced parens, dead
+    # stores), until fixpoint.
+    polish = [n for n in ("const_propagation", "dce", "dead_prelude")
+              if n in enabled]
+    for _ in range(4):
+        changed = False
+        for name in polish:
+            try:
+                new_src, count, justification = _TRANSFORMS[name](best.source)
+            except Exception:
+                continue
+            if count and new_src != best.source:
+                best = _State(new_src, best.applied + (name,),
+                              best.records + [TransformRecord(
+                                  name, count, justification)],
+                              score_of(new_src), best.last_index)
+                changed = True
+        if not changed:
+            break
+    if best is initial or not best.records:
+        return OptimizeResult(src, [], before, before, settings)
+    # Readable renaming runs last (analysis keys on the cp_ prefix).
+    if settings.enabled is None and "readable_names" in level_set or \
+            settings.enabled is not None and "readable_names" in settings.enabled:
+        try:
+            new_src, count, justification = _t_readable_names(best.source)
+        except Exception:
+            count = 0
+        if count and new_src != best.source:
+            best = _State(new_src, best.applied + ("readable_names",),
+                          best.records + [TransformRecord(
+                              "readable_names", count, justification)],
+                          score_of(new_src), best.last_index)
+    header = (f"// Optimized by copperhead forward optimizer "
+              f"v{OPTIMIZER_VERSION} ({settings.fingerprint()}): "
+              + ", ".join(f"{r.name}x{r.count}" for r in best.records) + "\n")
+    out = header + best.source
+    return OptimizeResult(out, best.records, before, source_stats(out), settings)
+
+
+# ---------------------------------------------------------------------------
+# Differential verification helper (used by tests / offline proof)
+# ---------------------------------------------------------------------------
+
+def differential_check(reference: Callable, candidate: Callable,
+                       cases: Sequence[Tuple]) -> List[Tuple[Tuple, object, object]]:
+    """Run both callables on each argument tuple; return mismatches as
+    (args, reference_outcome, candidate_outcome) where an outcome is
+    ('ok', value) or ('err', exception_type_name).  Floats compare
+    exactly (bit-for-bit via repr, so -0.0 != 0.0 and NaN == NaN)."""
+    def outcome(fn, args):
+        # Deep-copy mutable args so each side sees the same input.
+        import copy
+        try:
+            return ("ok", fn(*copy.deepcopy(args)))
+        except Exception as e:  # noqa: BLE001 - comparing exception types
+            return ("err", type(e).__name__)
+
+    def same(a, b) -> bool:
+        if a[0] != b[0]:
+            return False
+        if a[0] == "err":
+            return a[1] == b[1]
+        return _values_equal(a[1], b[1])
+
+    mismatches = []
+    for args in cases:
+        ref, cand = outcome(reference, args), outcome(candidate, args)
+        if not same(ref, cand):
+            mismatches.append((args, ref, cand))
+    return mismatches
+
+
+def _values_equal(a, b) -> bool:
+    if isinstance(a, float) or isinstance(b, float):
+        return repr(a) == repr(b)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_values_equal(a[k], b[k]) for k in a)
+    return type(a) is type(b) and a == b
+
+
+# ---------------------------------------------------------------------------
+# Expanded transforms: DCE, CSE/hoisting, readonly slices, algorithm
+# substitution, level-5 float transforms, readable renaming
+# ---------------------------------------------------------------------------
+
+def _t_dce(src: str) -> Tuple[str, int, str]:
+    total = 0
+    for _ in range(16):
+        analysis = _analysis(src)
+        changed = False
+        for fn in analysis.fns:
+            body = src[fn.body_start:fn.body_end]
+            params = {name for name, _ in fn.params}
+            new = body
+            # Unused local declarations with literal initialisers.
+            for m in list(re.finditer(
+                    r"(?m)^[ ]*let mut ([A-Za-z_]\w*): [^=;]+ = [^;]+;\n", new)):
+                var = m.group(1)
+                if len(re.findall(rf"\b{re.escape(var)}\b", new)) == 1:
+                    new = new[:m.start()] + new[m.end():]
+                    total += 1
+                    changed = True
+                    break
+            if changed:
+                src = src[:fn.body_start] + new + src[fn.body_end:]
+                break
+            # Dead stores: V = PURE; where V is not read before its next
+            # assignment or the end of the function.
+            for m in re.finditer(r"(?m)^(?P<indent>[ ]*)([A-Za-z_]\w*) = ([^;]+);\n",
+                                 new):
+                var, rhs = m.group(2), m.group(3)
+                if var in params or var not in fn.decl_types:
+                    continue
+                if "?" in rhs or "(" in rhs.replace(" as ", ""):
+                    continue  # only pure literal/var/arithmetic stores
+                rest = new[m.end():]
+                occurrences = list(re.finditer(rf"\b{re.escape(var)}\b", rest))
+                dead = not occurrences
+                if occurrences:
+                    first = occurrences[0]
+                    if re.match(rf"{re.escape(var)}\s*=(?!=)",
+                                rest[first.start():]):
+                        # Reassigned before any read -- unless the
+                        # reassigning statement's RHS reads the old
+                        # value (state = f(state)), which keeps it live.
+                        stmt_end = rest.find(";", first.start())
+                        stmt = rest[first.start():stmt_end]
+                        dead = len(re.findall(rf"\b{re.escape(var)}\b",
+                                              stmt)) == 1
+                if dead:
+                    new = new[:m.start()] + new[m.end():]
+                    total += 1
+                    changed = True
+                    break
+            if changed:
+                src = src[:fn.body_start] + new + src[fn.body_end:]
+                break
+        if not changed:
+            break
+    if not total:
+        return src, 0, ""
+    return src, total, "dead declarations/stores removed (pure RHS, no later read)"
+
+
+_CSE_PATTERNS = [
+    re.compile(r"\(\(&[A-Za-z_]\w*\[\.\.\]\)\.len\(\) as i64\)"),
+    re.compile(r"\b[A-Za-z_]\w*\.len\(\)(?: as i64)?"),
+    re.compile(r"\b[A-Za-z_]\w* \* [A-Za-z_]\w* \+ [A-Za-z_]\w*\b"),
+    re.compile(r"\b[A-Za-z_]\w* \* [A-Za-z_]\w*\b"),
+    re.compile(r"\([A-Za-z_]\w* as f64\)"),
+]
+
+
+def _cse_candidates(body: str, fn: _FnInfo) -> List[str]:
+    found: Dict[str, int] = {}
+    for pat in _CSE_PATTERNS:
+        for m in pat.finditer(body):
+            cand = m.group(0)
+            vars_ = [v for v in _idents(cand)
+                     if v not in ("len", "as", "i64", "f64")]
+            # Arithmetic candidates only over i64 variables (float CSE
+            # within a statement is exact too, but reassociation risk
+            # across occurrences makes us conservative).
+            if " * " in cand or " + " in cand:
+                if any(fn.decl_types.get(v) != "i64" for v in vars_):
+                    continue
+            found[cand] = found.get(cand, 0) + 1
+    return [c for c, n in found.items() if n >= 2 and len(c) >= 7]
+
+
+def _t_cse_hoisting(src: str) -> Tuple[str, int, str]:
+    total = 0
+    counter = [0]
+
+    def fresh() -> str:
+        counter[0] += 1
+        return f"__cse{counter[0]}"
+
+    for _ in range(32):
+        analysis = _analysis(src)
+        applied = False
+        for fn in analysis.fns:
+            body = src[fn.body_start:fn.body_end]
+            for cand in _cse_candidates(body, fn):
+                vars_ = [v for v in _idents(cand)
+                         if v not in ("len", "as", "i64", "f64")]
+                # Mode A: twice in one statement -> hoist above it.
+                for line_m in re.finditer(r"(?m)^(?P<indent>[ ]*)(?P<line>[^\n]*;\n)",
+                                          body):
+                    line = line_m.group("line")
+                    if line.strip().startswith(("if ", "while ", "for ", "let __cse")):
+                        continue
+                    if line.count(cand) >= 2:
+                        name = fresh()
+                        indent = line_m.group("indent")
+                        new_line = line.replace(cand, name)
+                        new_body = (body[:line_m.start()]
+                                    + f"{indent}let {name} = {cand};\n"
+                                    + indent + new_line
+                                    + body[line_m.end():])
+                        src = src[:fn.body_start] + new_body + src[fn.body_end:]
+                        total += 1
+                        applied = True
+                        break
+                if applied:
+                    break
+                # Mode B: loop-invariant -> hoist before the loop.
+                for loop_m in re.finditer(
+                        r"(?m)^(?P<indent>[ ]*)(?:for [^\n]*|while [^\n]*) \{\n",
+                        body):
+                    brace = body.index("{", loop_m.start())
+                    close = _match_delim(body, brace)
+                    if close < 0:
+                        continue
+                    loop_body = body[loop_m.end():close]
+                    if cand not in loop_body:
+                        continue
+                    if any(re.search(rf"(?m)^[ ]*{re.escape(v)}\s*=(?!=)",
+                                     loop_body) for v in vars_):
+                        continue
+                    if any(_vec_mutated(loop_body, v) for v in vars_
+                           if ".len()" in cand):
+                        continue
+                    # Loop variable must not feed the candidate.
+                    header = loop_m.group(0)
+                    if any(re.search(rf"\bfor &?{re.escape(v)}\b", header)
+                           for v in vars_):
+                        continue
+                    name = fresh()
+                    indent = loop_m.group("indent")
+                    new_loop_body = loop_body.replace(cand, name)
+                    new_body = (body[:loop_m.start()]
+                                + f"{indent}let {name} = {cand};\n"
+                                + body[loop_m.start():loop_m.end()]
+                                + new_loop_body + body[close:])
+                    src = src[:fn.body_start] + new_body + src[fn.body_end:]
+                    total += 1
+                    applied = True
+                    break
+                if applied:
+                    break
+            if applied:
+                break
+        if not applied:
+            break
+    if not total:
+        return src, 0, ""
+    return src, total, ("common subexpressions / loop invariants hoisted "
+                        "(pure int/len/cast expressions only)")
+
+
+def readonly_containers(src: str) -> Tuple[int, ...]:
+    """Container parameter indices the optimizer proved read-only and
+    converted to slices (entry setup binds them as &[T], copyback is an
+    empty buffer the caller must not apply)."""
+    entry = src.rfind("fn cp_entry")
+    if entry < 0:
+        return ()
+    return tuple(int(i) for i in re.findall(
+        r"let c(\d+): &\[", src[entry:]))
+
+
+def _t_readonly_slice(src: str) -> Tuple[str, int, str]:
+    analysis = _analysis(src)
+    entry_m = re.search(r"fn cp_entry\(", src)
+    if entry_m is None or not analysis.fns:
+        return src, 0, ""
+    # Root function: the one cp_entry calls.
+    entry_text = src[entry_m.start():]
+    root = None
+    for fn in analysis.fns:
+        if re.search(rf"\b{re.escape(fn.name)}\s*\(", entry_text):
+            root = fn
+            break
+    if root is None:
+        return src, 0, ""
+    body = src[root.body_start:root.body_end]
+    total = 0
+    for idx, (name, ty) in enumerate(root.params):
+        m = re.fullmatch(r"&mut Vec<(\w+)>", ty)
+        if not m:
+            continue
+        elem = m.group(1)
+        if _vec_mutated(body, name):
+            continue
+        # Every use must be a slice-compatible read: name.method,
+        # name[index], &name[..].  Anything else (passing by value,
+        # &name as &Vec, clone) disqualifies.
+        uses = list(re.finditer(rf"\b{re.escape(name)}\b", body))
+        ok = True
+        for use in uses:
+            tail = body[use.end():use.end() + 12]
+            if tail.startswith(".clone()"):
+                ok = False
+                break
+            if tail.startswith(".") or tail.startswith("["):
+                continue
+            ok = False
+            break
+        if not ok:
+            continue
+        setup_pat = re.compile(
+            rf"let mut c{idx}: Vec<{elem}> = (unsafe \{{ std::slice::"
+            rf"from_raw_parts\([^\n]*?\}})\.to_vec\(\);")
+        if not setup_pat.search(src):
+            continue
+        src = setup_pat.sub(rf"let c{idx}: &[{elem}] = \1;", src, count=1)
+        # Signature: mut name: &mut Vec<T> -> name: &[T]
+        src = re.sub(rf"\bmut {re.escape(name)}: &mut Vec<{elem}>",
+                     f"{name}: &[{elem}]", src, count=1)
+        # Entry call argument &mut c{idx} -> c{idx}
+        src = src.replace(f"&mut c{idx},", f"c{idx},").replace(
+            f"&mut c{idx})", f"c{idx})")
+        # Copyback writes become empty buffers (caller skips applying).
+        cb_pat = re.compile(
+            rf"\{{ let mut b = c{idx}\.clone\(\); unsafe \{{ "
+            rf"\*m{idx}_0_ptr = b\.as_mut_ptr\(\); \*m{idx}_0_len = b\.len\(\); "
+            rf"\*m{idx}_0_cap = b\.capacity\(\); \}} std::mem::forget\(b\); \}}")
+        src, n = cb_pat.subn(
+            f"{{ unsafe {{ *m{idx}_0_ptr = std::ptr::null_mut(); "
+            f"*m{idx}_0_len = 0; *m{idx}_0_cap = 0; }} }}", src)
+        if n == 0:
+            continue
+        total += 1
+        analysis = _analysis(src)
+        root = next((f for f in analysis.fns if f.name == root.name), root)
+        body = src[root.body_start:root.body_end]
+    if not total:
+        return src, 0, ""
+    return src, total, ("read-only list parameters become slices: no "
+                        "input copy, no copyback clone per call")
+
+
+def _series_replacement(indent: str, acc: str, var: str, start: str,
+                        end: str, expr_kind: str, a: int, b: int,
+                        var_used_after: bool) -> str:
+    lines = [
+        f"{indent}// Algorithm substitution: O(n) accumulation loop -> "
+        f"O(1) closed form",
+        f"{indent}// in i128; overflow returns Err(1) so CPython "
+        f"recomputes the exact result.",
+        f"{indent}let __series_start: i64 = {start};",
+        f"{indent}let __series_end: i64 = {end};",
+    ]
+    if expr_kind == "squares":
+        lines += [
+            f"{indent}{acc} = {{",
+            f"{indent}    let __f = |__m: i128| -> Option<i128> {{",
+            f"{indent}        __m.checked_mul(__m + 1)?.checked_mul(2 * __m + 1)"
+            f".map(|__p| __p / 6)",
+            f"{indent}    }};",
+            f"{indent}    let __sum = if __series_end > __series_start {{",
+            f"{indent}        __f(__series_end as i128 - 1)"
+            f".and_then(|__hi| __f(__series_start as i128 - 1)"
+            f".map(|__lo| __hi - __lo)).ok_or(1)?",
+            f"{indent}    }} else {{ 0 }};",
+            f"{indent}    i64::try_from({acc} as i128 + __sum)"
+            f".map_err(|_| 1)?",
+            f"{indent}}};",
+        ]
+    else:
+        lines += [
+            f"{indent}{acc} = {{",
+            f"{indent}    let __count: i128 = (__series_end as i128 "
+            f"- __series_start as i128).max(0);",
+            f"{indent}    let __sum_i: i128 = __count"
+            f".checked_mul(__series_start as i128 + __series_end as i128 - 1)"
+            f".ok_or(1)? / 2;",
+            f"{indent}    let __sum: i128 = {a}i128.checked_mul(__sum_i)"
+            f".and_then(|__v| __v.checked_add({b}i128.checked_mul(__count)?))"
+            f".ok_or(1)?;",
+            f"{indent}    i64::try_from({acc} as i128 + __sum)"
+            f".map_err(|_| 1)?",
+            f"{indent}}};",
+        ]
+    if var_used_after:
+        lines.append(f"{indent}if __series_end > __series_start "
+                     f"{{ {var} = __series_end - 1; }}")
+    return "\n".join(lines) + "\n"
+
+
+def _t_algorithm_substitution(src: str) -> Tuple[str, int, str]:
+    total = 0
+    notes: List[str] = []
+    for _ in range(32):
+        analysis = _analysis(src)
+        applied = False
+        for fn in analysis.fns:
+            body = src[fn.body_start:fn.body_end]
+            if "__flow" in body or "__res" in body:
+                continue  # try/except: error timing/type is observable
+            # --- arithmetic series / sum of squares / geometric ---
+            m = re.search(
+                r"(?m)^(?P<indent>[ ]*)for (?P<var>[A-Za-z_]\w*) in "
+                r"(?P<start>[^\n]+?)\.\.(?P<end>[^\n{]+) \{\n"
+                r"[ ]*(?P<acc>[A-Za-z_]\w*) = (?P<rhs>[^\n]+);\n"
+                r"[ ]*\}\n", body)
+            if m and fn.decl_types.get(m.group("acc")) == "i64":
+                var, acc, rhs = m.group("var"), m.group("acc"), m.group("rhs")
+                indent = m.group("indent")
+                start, end = m.group("start").strip(), m.group("end").strip()
+                after = body[m.end():]
+                var_used_after = bool(re.search(rf"\b{re.escape(var)}\b", after))
+                replacement = None
+                note = ""
+                add_m = re.fullmatch(
+                    rf"ck\({re.escape(acc)}\.checked_add\((.+)\)\)\?", rhs)
+                mul_m = re.fullmatch(
+                    rf"ck\({re.escape(acc)}\.checked_mul\((.+)\)\)\?", rhs)
+                if add_m:
+                    expr = _strip_parens(add_m.group(1))
+                    kind, a, b = None, 1, 0
+                    if expr == var:
+                        kind = "linear"
+                    elif re.fullmatch(rf"{re.escape(var)} \* {re.escape(var)}", expr) \
+                            or re.fullmatch(
+                                rf"ck\({re.escape(var)}\.checked_mul"
+                                rf"\({re.escape(var)}\)\)\?", expr):
+                        kind = "squares"
+                    else:
+                        lm = re.fullmatch(
+                            rf"(?:(-?\d+)(?:i64)? \* {re.escape(var)}|"
+                            rf"{re.escape(var)} \* (-?\d+)(?:i64)?)"
+                            rf"(?: \+ (-?\d+)(?:i64)?)?", expr)
+                        cm = re.fullmatch(rf"{re.escape(var)} \+ (-?\d+)(?:i64)?",
+                                          expr)
+                        const = _int_literal(expr)
+                        if lm:
+                            kind = "linear"
+                            a = int(lm.group(1) or lm.group(2))
+                            b = int(lm.group(3) or 0)
+                        elif cm:
+                            kind, a, b = "linear", 1, int(cm.group(1))
+                        elif const is not None:
+                            kind, a, b = "linear", 0, const
+                    if kind and abs(a) <= 10 ** 6 and abs(b) <= 10 ** 12:
+                        replacement = _series_replacement(
+                            indent, acc, var, start, end, kind, a, b,
+                            var_used_after)
+                        note = ("arithmetic series" if kind == "linear"
+                                else "sum of squares")
+                elif mul_m:
+                    const = _int_literal(mul_m.group(1))
+                    if const is not None and abs(const) > 1:
+                        replacement = (
+                            f"{indent}// Algorithm substitution: repeated "
+                            f"multiplication -> checked power in i128;\n"
+                            f"{indent}// overflow returns Err(1) for CPython "
+                            f"fallback.\n"
+                            f"{indent}let __series_start: i64 = {start};\n"
+                            f"{indent}let __series_end: i64 = {end};\n"
+                            f"{indent}{acc} = {{\n"
+                            f"{indent}    let __count: i128 = "
+                            f"(__series_end as i128 - __series_start as i128)"
+                            f".max(0);\n"
+                            f"{indent}    if {acc} == 0 || __count == 0 "
+                            f"{{ {acc} }}\n"
+                            f"{indent}    else if __count > 127 "
+                            f"{{ return Err(1); }}\n"
+                            f"{indent}    else {{ i64::try_from({acc} as i128 "
+                            f"* ({const}i128).checked_pow(__count as u32)"
+                            f".ok_or(1)?).map_err(|_| 1)? }}\n"
+                            f"{indent}}};\n")
+                        if var_used_after:
+                            replacement += (
+                                f"{indent}if __series_end > __series_start "
+                                f"{{ {var} = __series_end - 1; }}\n")
+                        note = "geometric power"
+                if replacement is not None:
+                    new_body = body[:m.start()] + replacement + body[m.end():]
+                    src = src[:fn.body_start] + new_body + src[fn.body_end:]
+                    total += 1
+                    notes.append(note)
+                    applied = True
+                    break
+            # --- count / min / max / copy over an iterator ---
+            m = re.search(
+                r"(?m)^(?P<indent>[ ]*)for &(?P<var>[A-Za-z_]\w*) in "
+                r"(?P<vec>[A-Za-z_]\w*)\.iter\(\) \{\n", body)
+            if m:
+                var, vec, indent = m.group("var"), m.group("vec"), m.group("indent")
+                _close = _match_delim(body, body.index("{", m.start()))
+                inner = body[m.end():_close].strip() if _close > 0 else ""
+                m_end = _close + 2 if _close > 0 else m.end()
+                replacement = None
+                note = ""
+                cm = re.fullmatch(
+                    rf"if (.+) \{{\n[ ]*([A-Za-z_]\w*) = "
+                    rf"ck\(\2\.checked_add\(\(?1i64\)?\)\)\?;\n[ ]*\}}", inner, re.S)
+                if cm and re.search(rf"\b{re.escape(var)}\b", cm.group(1)) \
+                        and "?" not in cm.group(1):
+                    cond = _strip_parens(cm.group(1))
+                    replacement = (
+                        f"{indent}// Algorithm substitution: counting loop "
+                        f"-> iterator count.\n"
+                        f"{indent}{cm.group(2)} = ck({cm.group(2)}"
+                        f".checked_add({vec}.iter()"
+                        f".filter(|&&{var}| {cond}).count() as i64))?;\n")
+                    note = "iterator count"
+                mm = re.fullmatch(
+                    rf"if \(*{re.escape(var)} (<|>) ([A-Za-z_]\w*)\)* \{{\n"
+                    rf"[ ]*\2 = {re.escape(var)};\n[ ]*\}}", inner)
+                if mm and fn.decl_types.get(mm.group(2)) == "i64":
+                    which = "min" if mm.group(1) == "<" else "max"
+                    replacement = (
+                        f"{indent}// Algorithm substitution: {which} loop "
+                        f"-> iterator {which}.\n"
+                        f"{indent}if let Some(&__opt_{which}) = {vec}.iter()"
+                        f".{which}() {{ if __opt_{which} {mm.group(1)} "
+                        f"{mm.group(2)} {{ {mm.group(2)} = __opt_{which}; }} }}\n")
+                    note = f"iterator {which}"
+                pm = re.fullmatch(
+                    r"(?:let _ = \{ )?([A-Za-z_]\w*)\.push\("
+                    + re.escape(var) + r"\);(?: \(\) ?;? ?\};?)?", inner)
+                if pm and fn.decl_types.get(pm.group(1), "").startswith("Vec"):
+                    replacement = (
+                        f"{indent}// Algorithm substitution: copy loop -> "
+                        f"extend_from_slice (pre-sized by the source).\n"
+                        f"{indent}{pm.group(1)}.extend_from_slice(&{vec});\n")
+                    note = "extend_from_slice copy"
+                if replacement is not None:
+                    new_body = body[:m.start()] + replacement + body[m_end:]
+                    src = src[:fn.body_start] + new_body + src[fn.body_end:]
+                    total += 1
+                    notes.append(note)
+                    applied = True
+                    break
+            # --- fill / linear search over an index loop ---
+            m = re.search(
+                r"(?m)^(?P<indent>[ ]*)for (?P<var>[A-Za-z_]\w*) in 0\.\."
+                r"\(+&?(?P<vec>[A-Za-z_]\w*)(?:\[\.\.\]\))?\.len\(\) as i64\)+ \{\n", body)
+            if m:
+                var, vec, indent = m.group("var"), m.group("vec"), m.group("indent")
+                _close = _match_delim(body, body.index("{", m.start()))
+                inner = body[m.end():_close].strip() if _close > 0 else ""
+                m_end = _close + 2 if _close > 0 else m.end()
+                after = body[m_end:]
+                replacement = None
+                note = ""
+                fm = re.fullmatch(
+                    rf"(?:unsafe \{{ \*{re.escape(vec)}\.get_unchecked_mut"
+                    rf"\(\(?{re.escape(var)}\)? as usize\) \}}|"
+                    rf"{re.escape(vec)}\[(?:\(?{re.escape(var)}\)? as usize)\]|"
+                    rf"let __i\d+ = ix\({re.escape(var)}, "
+                    rf"{re.escape(vec)}\.len\(\)\)\?;\n[ ]*"
+                    rf"{re.escape(vec)}\[(?:__i\d+)\]) = ([^;]+);",
+                    inner)
+                if fm and not re.search(rf"\b{re.escape(var)}\b", fm.group(1)) \
+                        and not re.search(rf"\b{re.escape(var)}\b", after):
+                    replacement = (
+                        f"{indent}// Algorithm substitution: fill loop -> "
+                        f"slice fill.\n"
+                        f"{indent}{vec}.fill({fm.group(1)});\n")
+                    note = "slice fill"
+                sm = re.fullmatch(
+                    rf"if \(*unsafe \{{ \*{re.escape(vec)}\.get_unchecked"
+                    rf"\(ix\({re.escape(var)}, {re.escape(vec)}\.len\(\)\)\?\) \}}"
+                    rf" == ([A-Za-z_]\w*|-?\d+(?:i64)?)\)* \{{\n"
+                    rf"[ ]*return Ok\({re.escape(var)}\);\n[ ]*\}}", inner)
+                if sm:
+                    replacement = (
+                        f"{indent}// Algorithm substitution: linear search "
+                        f"-> iterator position.\n"
+                        f"{indent}if let Some(__pos) = {vec}.iter()"
+                        f".position(|&__item| __item == {sm.group(1)}) "
+                        f"{{ return Ok(__pos as i64); }}\n")
+                    note = "iterator position search"
+                if replacement is not None:
+                    new_body = body[:m.start()] + replacement + body[m_end:]
+                    src = src[:fn.body_start] + new_body + src[fn.body_end:]
+                    total += 1
+                    notes.append(note)
+                    applied = True
+                    break
+        if not applied:
+            break
+    if not total:
+        return src, 0, ""
+    return src, total, ("algorithm substitutions: " + ", ".join(notes)
+                        + " (i128 closed forms, Err(1) CPython fallback "
+                          "on overflow; skipped inside try/except)")
+
+
+def _t_float_reassoc(src: str, settings: OptimizerSettings) -> Tuple[str, int, str]:
+    if settings.level < 5 or not settings.allow_float_reassoc:
+        return src, 0, ""
+    total = 0
+    for _ in range(16):
+        analysis = _analysis(src)
+        applied = False
+        for fn in analysis.fns:
+            body = src[fn.body_start:fn.body_end]
+            # Dot product over zip.
+            m = re.search(
+                r"(?m)^(?P<indent>[ ]*)for \(&(?P<x>[A-Za-z_]\w*), "
+                r"&(?P<y>[A-Za-z_]\w*)\) in (?P<a>[A-Za-z_]\w*)\.iter\(\)"
+                r"\.zip\((?P<b>[A-Za-z_]\w*)\.iter\(\)\) \{\n"
+                r"[ ]*(?P<acc>[A-Za-z_]\w*) = \(\6 \+ \(\2 \* \3\)\);\n"
+                r"[ ]*\}\n", body)
+            if m and fn.decl_types.get(m.group("acc")) == "f64":
+                indent, acc = m.group("indent"), m.group("acc")
+                a, b = m.group("a"), m.group("b")
+                replacement = (
+                    f"{indent}// Level 5 (permission granted): float "
+                    f"reassociation into 4 partial sums.\n"
+                    f"{indent}let mut __partial0 = {acc};\n"
+                    f"{indent}let mut __partial1 = 0.0f64;\n"
+                    f"{indent}let mut __partial2 = 0.0f64;\n"
+                    f"{indent}let mut __partial3 = 0.0f64;\n"
+                    f"{indent}for (__chunk_a, __chunk_b) in {a}.chunks_exact(4)"
+                    f".zip({b}.chunks_exact(4)) {{\n"
+                    f"{indent}    __partial0 += __chunk_a[0] * __chunk_b[0];\n"
+                    f"{indent}    __partial1 += __chunk_a[1] * __chunk_b[1];\n"
+                    f"{indent}    __partial2 += __chunk_a[2] * __chunk_b[2];\n"
+                    f"{indent}    __partial3 += __chunk_a[3] * __chunk_b[3];\n"
+                    f"{indent}}}\n"
+                    f"{indent}for (&__x, &__y) in {a}.chunks_exact(4).remainder()"
+                    f".iter().zip({b}.chunks_exact(4).remainder().iter()) {{\n"
+                    f"{indent}    __partial0 += __x * __y;\n"
+                    f"{indent}}}\n"
+                    f"{indent}{acc} = (__partial0 + __partial1) "
+                    f"+ (__partial2 + __partial3);\n")
+                # Remainder zip is only correct when b is at least as
+                # long as a; the zip guard from iterator_zip guarantees
+                # that when present.  Require it.
+                if f"if {b}.len() < {a}.len()" not in body:
+                    continue
+                new_body = body[:m.start()] + replacement + body[m.end():]
+                src = src[:fn.body_start] + new_body + src[fn.body_end:]
+                total += 1
+                applied = True
+                break
+            # Plain float sum over an iterator.
+            m = re.search(
+                r"(?m)^(?P<indent>[ ]*)for &(?P<x>[A-Za-z_]\w*) in "
+                r"(?P<a>[A-Za-z_]\w*)\.iter\(\) \{\n"
+                r"[ ]*(?P<acc>[A-Za-z_]\w*) = \(\4 \+ \2\);\n"
+                r"[ ]*\}\n", body)
+            if m and fn.decl_types.get(m.group("acc")) == "f64":
+                indent, acc, a = m.group("indent"), m.group("acc"), m.group("a")
+                replacement = (
+                    f"{indent}// Level 5 (permission granted): float "
+                    f"reassociation into 4 partial sums.\n"
+                    f"{indent}let mut __partial0 = {acc};\n"
+                    f"{indent}let mut __partial1 = 0.0f64;\n"
+                    f"{indent}let mut __partial2 = 0.0f64;\n"
+                    f"{indent}let mut __partial3 = 0.0f64;\n"
+                    f"{indent}for __chunk in {a}.chunks_exact(4) {{\n"
+                    f"{indent}    __partial0 += __chunk[0];\n"
+                    f"{indent}    __partial1 += __chunk[1];\n"
+                    f"{indent}    __partial2 += __chunk[2];\n"
+                    f"{indent}    __partial3 += __chunk[3];\n"
+                    f"{indent}}}\n"
+                    f"{indent}for &__x in {a}.chunks_exact(4).remainder() {{\n"
+                    f"{indent}    __partial0 += __x;\n"
+                    f"{indent}}}\n"
+                    f"{indent}{acc} = (__partial0 + __partial1) "
+                    f"+ (__partial2 + __partial3);\n")
+                new_body = body[:m.start()] + replacement + body[m.end():]
+                src = src[:fn.body_start] + new_body + src[fn.body_end:]
+                total += 1
+                applied = True
+                break
+        if not applied:
+            break
+    if not total:
+        return src, 0, ""
+    return src, total, ("float reduction reassociated into 4 partial sums "
+                        "(level 5, explicit permission; results may differ "
+                        "in last ulps from CPython order)")
+
+
+def _t_approx_math(src: str, settings: OptimizerSettings) -> Tuple[str, int, str]:
+    if settings.level < 5 or not settings.allow_approx_math:
+        return src, 0, ""
+    total = 0
+    analysis = _analysis(src)
+    for fn in analysis.fns:
+        body = src[fn.body_start:fn.body_end]
+        new = body
+        # 1/sqrt(x) -> f32 reciprocal sqrt (approx, ~1e-7 relative).
+        new, n = re.subn(
+            r"div_f\(1\.0f64, \(\{ let \w+: f64 = ([^;]+); "
+            r"mc\(.+?\)\? \}\) as f64\)\?",
+            r"((\1 as f32).sqrt().recip() as f64)", new)
+        total += n
+        new, n = re.subn(
+            r"div_f\(1\.0f64, \(([^()]+)\)\.sqrt\(\)\)\?",
+            r"((\1 as f32).sqrt().recip() as f64)", new)
+        total += n
+        new, n = re.subn(
+            r"\(1\.0f64 / \(([^()]+)\)\.sqrt\(\)\)",
+            r"((\1 as f32).sqrt().recip() as f64)", new)
+        total += n
+        # pow_f(x, 0.5) -> sqrt(x) (differs in last ulp from powf).
+        new, n = re.subn(r"pow_f\(([^,]+), 0\.5f64\)\?",
+                         r"((\1).sqrt())", new)
+        total += n
+        if new != body:
+            src = src[:fn.body_start] + new + src[fn.body_end:]
+            analysis = _analysis(src)
+    if not total:
+        return src, 0, ""
+    return src, total, ("approximate math: f32 reciprocal-sqrt / pow-to-sqrt "
+                        "(level 5, explicit permission)")
+
+
+_RUST_KEYWORDS = {
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+    "move", "mut", "pub", "ref", "return", "self", "Self", "static",
+    "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "async", "await", "dyn",
+}
+
+
+def _t_readable_names(src: str) -> Tuple[str, int, str]:
+    """Final polish: cp_<name>_<n> -> <name>, generated temps -> words.
+
+    Runs last because earlier analysis keys user functions by the cp_
+    prefix."""
+    total = 0
+    analysis = _analysis(src)
+    # Function names first (global).
+    taken = set(_idents(src))
+    for fn in analysis.fns:
+        m = re.fullmatch(r"cp_(.+)_\d+", fn.name)
+        if not m:
+            continue
+        base = m.group(1)
+        if base in _RUST_KEYWORDS:
+            base = base + "_fn"
+        name, suffix = base, 2
+        while name in taken and name != fn.name:
+            name = f"{base}_{suffix}"
+            suffix += 1
+        if name != fn.name:
+            src = re.sub(rf"\b{re.escape(fn.name)}\b", name, src)
+            taken.add(name)
+            total += 1
+    # Temp names inside each user function (now renamed; find by body
+    # search for the new names is fragile, so re-derive spans from the
+    # renamed source by matching fn definitions that return R<...>).
+    temp_rules = [
+        (r"__opt_item", lambda m: "item"),
+        (r"__opt_([A-Za-z_]\w*)", lambda m: m.group(1) + "_item"),
+        (r"__e\d+", lambda m: "end"),
+        (r"__s\d+", lambda m: "step"),
+        (r"__dn\d+", lambda m: "done"),
+        (r"__w\d+", lambda m: "slice"),
+        (r"__k\d+", lambda m: "index"),
+        (r"__i\d+", lambda m: "index"),
+        (r"__v\d+", lambda m: "value"),
+        (r"__t\d+", lambda m: "temp"),
+        (r"__res\d+", lambda m: "result"),
+        (r"__flow\d+", lambda m: "flow"),
+        (r"__excmsg", lambda m: "exception_message"),
+        (r"__exc\d+", lambda m: "exception_code"),
+        (r"__ret\d+", lambda m: "return_value"),
+        (r"__yielded", lambda m: "yielded"),
+        (r"__cse(\d+)", lambda m: "shared_" + m.group(1)),
+        (r"__series_([A-Za-z_]\w*)", lambda m: "series_" + m.group(1)),
+        (r"__partial(\d+)", lambda m: "partial_" + m.group(1)),
+        (r"__chunk_([A-Za-z_]\w*)", lambda m: "chunk_" + m.group(1)),
+        (r"__chunk", lambda m: "chunk"),
+        (r"__pos", lambda m: "position"),
+        (r"__item", lambda m: "item"),
+        (r"__x", lambda m: "x_value"),
+        (r"__y", lambda m: "y_value"),
+        (r"__f", lambda m: "square_sum_to"),
+        (r"__m", lambda m: "m"),
+        (r"__hi", lambda m: "hi"),
+        (r"__lo", lambda m: "lo"),
+        (r"__sum_i", lambda m: "sum_of_indices"),
+        (r"__sum", lambda m: "series_sum"),
+        (r"__count", lambda m: "count"),
+        (r"__d", lambda m: "depth"),
+        (r"__([A-Za-z_]\w*)", lambda m: m.group(1)),
+    ]
+    # Rename temps per function body to avoid collisions across scopes.
+    for item in _split_items(src):
+        if item.kind != "fn" or item.name in ("cp_entry",) \
+                or item.name.startswith("cp_free_"):
+            continue
+        if "-> R<" not in item.text:
+            continue  # prelude helper: leave its internals alone
+        text = item.text
+        used = set(_idents(text))
+        mapping: Dict[str, str] = {}
+        for temp in sorted(set(re.findall(r"__[A-Za-z_]\w*", text))):
+            for pat, make in temp_rules:
+                m = re.fullmatch(pat, temp)
+                if m:
+                    base = make(m)
+                    break
+            else:
+                base = temp[2:]
+            if base in _RUST_KEYWORDS:
+                base += "_value"
+            name, suffix = base, 2
+            while name in used and mapping.get(temp) != name:
+                name = f"{base}_{suffix}"
+                suffix += 1
+            mapping[temp] = name
+            used.add(name)
+        if mapping:
+            new_text = re.sub(r"__[A-Za-z_]\w*",
+                              lambda m: mapping.get(m.group(0), m.group(0)),
+                              text)
+            if new_text != text:
+                src = src[:item.start] + new_text + src[item.end:]
+                total += len(mapping)
+                # Item offsets shifted; restart with fresh splitting.
+                return _t_readable_names_continue(src, total)
+    if not total:
+        return src, 0, ""
+    return src, total, "generated names replaced with meaningful names"
+
+
+def _t_readable_names_continue(src: str, already: int) -> Tuple[str, int, str]:
+    # Function names are already renamed; only temps remain.  Re-run the
+    # temp pass by treating the source as-is (fn rename finds no cp_).
+    src2, n, _ = _t_readable_names(src)
+    return src2, already + n, "generated names replaced with meaningful names"
+
+
+_TRANSFORMS.update({
+    "dce": _t_dce,
+    "cse_hoisting": _t_cse_hoisting,
+    "readonly_slice": _t_readonly_slice,
+    "algorithm_substitution": _t_algorithm_substitution,
+    "float_reassoc": _t_float_reassoc,
+    "approx_math": _t_approx_math,
+    "readable_names": _t_readable_names,
+})
+_DEFAULT_ORDER = [
+    "dead_prelude", "loop_idiom", "algorithm_substitution",
+    "iterator_zip", "bounds_elision", "floor_div_mod_native",
+    "overflow_elision", "float_div_native", "type_narrowing",
+    "readonly_slice", "cse_hoisting", "const_propagation", "dce",
+    "depth_param_elision", "inline_helpers", "float_reassoc",
+    "approx_math",
+]
+# readable_names is applied as a final polish, not searched.
+
+LEVEL_TRANSFORMS: Dict[int, List[str]] = {
+    0: [],
+    1: ["dead_prelude", "const_propagation", "dce",
+        "depth_param_elision", "inline_helpers", "readable_names"],
+    2: ["dead_prelude", "loop_idiom", "floor_div_mod_native",
+        "float_div_native", "const_propagation", "dce",
+        "depth_param_elision", "inline_helpers", "readable_names"],
+    3: ["dead_prelude", "loop_idiom", "iterator_zip", "bounds_elision",
+        "floor_div_mod_native", "overflow_elision", "float_div_native",
+        "type_narrowing", "readonly_slice", "cse_hoisting",
+        "const_propagation", "dce", "depth_param_elision",
+        "inline_helpers", "readable_names"],
+    4: list(_DEFAULT_ORDER) + ["readable_names"],
+    5: list(_DEFAULT_ORDER) + ["readable_names"],
+}
+_SETTINGS_TRANSFORMS = {"float_reassoc", "approx_math"}
+
+
+# ---------------------------------------------------------------------------
+# Standalone Rust export: copperhead optimize simulation.py --level 5
+# --export-rust  ->  optimized/{simulation.rs, Cargo.toml,
+# optimization-report.json, benchmark-results.json, equivalence-tests.rs,
+# README.md}
+# ---------------------------------------------------------------------------
+
+def _annotation_sample(ann) -> Tuple[object, str]:
+    """(sample value, copperhead argtype) for a parameter annotation."""
+    import ast as _ast
+    if ann is None:
+        return 3, "int"
+    text = _ast.unparse(ann).replace(" ", "")
+    table = {
+        "int": (3, "int"), "float": (1.5, "float"), "bool": (True, "bool"),
+        "str": ("banana", "str"),
+        "list[int]": ([1, 2, 3], "list[int]"),
+        "list[float]": ([1.0, 2.0, 3.0], "list[float]"),
+        "list[str]": (["a", "bb"], "list[str]"),
+        "dict[int,int]": ({1: 2, 3: 4}, "dict[int,int]"),
+        "dict[str,int]": ({"a": 1}, "dict[str,int]"),
+        "dict[int,float]": ({1: 1.5}, "dict[int,float]"),
+        "dict[str,float]": ({"a": 1.5}, "dict[str,float]"),
+    }
+    return table.get(text, (3, "int"))
+
+
+def _load_export_functions(py_path: str):
+    """Extract functions/constants/math imports from a Python file and
+    exec only those (module-level application code does not run)."""
+    import ast as _ast
+    with open(py_path, encoding="utf-8") as f:
+        source = f.read()
+    tree = _ast.parse(source, filename=py_path)
+    kept, decorated, warnings = [], [], []
+    for node in tree.body:
+        if isinstance(node, _ast.Import) and all(
+                a.name == "math" for a in node.names):
+            kept.append(node)
+        elif isinstance(node, _ast.ImportFrom) and node.module == "math":
+            kept.append(node)
+        elif isinstance(node, (_ast.Assign, _ast.AnnAssign)):
+            kept.append(node)  # module constants (inlined by the JIT)
+        elif isinstance(node, _ast.FunctionDef):
+            dec_names = [_ast.unparse(d) for d in node.decorator_list]
+            if any(d.startswith(("cp.jit", "cp.compile", "copperhead.jit",
+                                 "copperhead.compile")) for d in dec_names):
+                decorated.append(node.name)
+            node.decorator_list = []
+            kept.append(node)
+        else:
+            warnings.append(
+                f"skipped module-level {type(node).__name__} at line "
+                f"{getattr(node, 'lineno', '?')} (not exported)")
+    module = _ast.Module(body=kept, type_ignores=[])
+    _ast.fix_missing_locations(module)
+    import copperhead as _cp
+    namespace = {"__name__": "__copperhead_export__", "cp": _cp,
+                 "copperhead": _cp}
+    exec(compile(module, py_path, "exec"), namespace)  # noqa: S102
+    names = decorated or [n.name for n in kept
+                          if isinstance(n, _ast.FunctionDef)]
+    functions = []
+    for name in names:
+        fn = namespace.get(name)
+        if fn is None:
+            continue
+        tree_fn = next(n for n in kept
+                       if isinstance(n, _ast.FunctionDef) and n.name == name)
+        params = [a.arg for a in tree_fn.args.posonlyargs + tree_fn.args.args]
+        anns = {a.arg: a.annotation
+                for a in tree_fn.args.posonlyargs + tree_fn.args.args}
+        samples, argtypes = [], []
+        for param in params:
+            sample, argtype = _annotation_sample(anns.get(param))
+            samples.append(sample)
+            argtypes.append(argtype)
+        functions.append({
+            "name": name, "py_func": fn, "params": params,
+            "samples": samples, "argtypes": tuple(argtypes),
+            "annotated": all(anns.get(p) is not None for p in params),
+        })
+    return functions, warnings
+
+
+def _rust_literal(value, rust_type: str) -> Optional[str]:
+    if rust_type == "i64":
+        return f"{value}i64"
+    if rust_type == "f64":
+        return f"{value!r}f64"
+    if rust_type == "bool":
+        return "true" if value else "false"
+    if rust_type in ("&[i64]", "&[f64]", "&[u32]"):
+        elem = rust_type[2:-1]
+        if isinstance(value, str):
+            items = [f"{ord(c)}u32" for c in value]
+        else:
+            items = [_rust_literal(v, elem) for v in value]
+        return "&[" + ", ".join(items) + "]"
+    if rust_type in ("Vec<i64>", "Vec<f64>", "Vec<u32>", "Vec<bool>"):
+        elem = rust_type[4:-1]
+        if isinstance(value, str):
+            items = [f"{ord(c)}u32" for c in value]
+        else:
+            items = [_rust_literal(v, elem) for v in value]
+        return "vec![" + ", ".join(items) + "]"
+    return None
+
+
+def _equivalence_cases(fn_info) -> List[Tuple]:
+    pools = {
+        "int": [0, 1, 2, 3, 10, -1, -7, 100],
+        "float": [0.0, 1.5, -2.5, 10.0],
+        "bool": [True, False],
+        "str": ["", "a", "banana", "Hello"],
+        "list[int]": [[1], [1, 2, 3], [-5, 0, 5], [7, 7, 7]],
+        "list[float]": [[1.0], [1.0, 2.0, 3.0], [-1.5, 0.5]],
+        "list[str]": [["a"], ["a", "bb"]],
+    }
+    argtypes = fn_info["argtypes"]
+    if not argtypes:
+        return [()]
+    if any(t not in pools for t in argtypes):
+        return [tuple(fn_info["samples"])]
+    if len(argtypes) == 1:
+        return [(v,) for v in pools[argtypes[0]]]
+    cases = []
+    size = max(len(pools[t]) for t in argtypes)
+    for i in range(size):
+        cases.append(tuple(pools[t][i % len(pools[t])] for t in argtypes))
+    cases.append(tuple(fn_info["samples"]))
+    return cases
+
+
+def export_project(py_path: str, out_dir: str, level: int = 5,
+                   allow_float_reassoc: bool = False,
+                   allow_approx_math: bool = False,
+                   verify: bool = True, benchmark: bool = True) -> dict:
+    """Export optimized standalone Rust for the functions in py_path.
+
+    Writes simulation.rs / Cargo.toml / optimization-report.json /
+    benchmark-results.json / equivalence-tests.rs / README.md into
+    out_dir (file stem follows the input), optionally runs
+    ``cargo test`` there, and returns the report dict."""
+    import copy as _copy
+    import json as _json
+    import os as _os
+    import subprocess as _subprocess
+    import time as _time
+
+    from .jit import _build_rust, jit as _jit
+
+    stem = _os.path.splitext(_os.path.basename(py_path))[0]
+    package = re.sub(r"[^A-Za-z0-9_]", "_", stem)
+    functions, warnings = _load_export_functions(py_path)
+    if not functions:
+        raise ValueError(f"no exportable functions found in {py_path}")
+    settings = OptimizerSettings(
+        level=level, allow_float_reassoc=allow_float_reassoc,
+        allow_approx_math=allow_approx_math)
+
+    merged_items: List[str] = []
+    seen_items = set()
+    report_functions = []
+    test_blocks: List[str] = []
+    benchmarks = []
+
+    for info in functions:
+        jf = _jit(info["py_func"])
+        src, root, _crate = _build_rust(jf, info["argtypes"])
+        result = optimize_source(src, settings)
+        # Merge items, dropping the ctypes entry/free functions and
+        # deduplicating shared helpers across functions.
+        fn_signature = None
+        for item in _split_items(result.source):
+            if item.name == "cp_entry" or item.name.startswith("cp_free_"):
+                continue
+            if item.text.strip().startswith("#!["):
+                continue  # one inner attribute is emitted in the header
+            if "Optimized by copperhead forward optimizer" in item.text:
+                continue  # per-function header; report carries the detail
+            key = (item.kind, item.name, item.text.strip()[:80])
+            if item.name and (item.kind, item.name) in seen_items:
+                continue
+            if item.name:
+                seen_items.add((item.kind, item.name))
+            text = item.text
+            if item.kind in ("fn", "struct", "type") and "pub " not in text:
+                text = re.sub(r"(?m)^(\#\[inline\(always\)\]\n)?(fn |struct |type )",
+                              r"\1pub \2", text, count=1)
+            merged_items.append(text)
+            if item.kind == "fn" and item.name.startswith(info["name"]):
+                sig_m = re.search(r"pub fn \w+\(([^)]*)\) -> ([^{]+)\{", text)
+                if sig_m:
+                    fn_signature = (item.name, sig_m.group(1), sig_m.group(2).strip())
+        report_functions.append({
+            "name": info["name"],
+            "params": info["params"],
+            "argtypes": list(info["argtypes"]),
+            "annotated": info["annotated"],
+            "return_type": root.ret,
+            "before": vars(result.before),
+            "after": vars(result.after),
+            "transforms": [{"name": r.name, "count": r.count,
+                            "justification": r.justification}
+                           for r in result.transforms],
+        })
+        # Equivalence tests from CPython-computed expected values.
+        if fn_signature is not None:
+            rust_name, params_text, _ret = fn_signature
+            param_types = []
+            for part in _split_top(params_text):
+                pm = re.match(r"\s*(?:mut\s+)?\w+\s*:\s*(.+?)\s*$", part, re.S)
+                param_types.append(pm.group(1) if pm else "")
+            # Drop a trailing depth parameter if present.
+            if param_types and param_types[-1] == "u32" and \
+                    len(param_types) > len(info["params"]):
+                param_types = param_types[:-1]
+                depth_arg = ", 0"
+            else:
+                depth_arg = ""
+            lines = [f"#[test]\nfn equivalence_{info['name']}() {{"]
+            for case in _equivalence_cases(info):
+                args_copy = _copy.deepcopy(list(case))
+                try:
+                    expected = info["py_func"](*_copy.deepcopy(list(case)))
+                    expected_err = None
+                except Exception as e:  # noqa: BLE001
+                    expected, expected_err = None, type(e).__name__
+                bindings, call_args, ok = [], [], True
+                for i, (value, rust_type) in enumerate(
+                        zip(case, param_types)):
+                    if rust_type.startswith("&mut Vec<"):
+                        lit = _rust_literal(value, rust_type[5:])
+                        if lit is None:
+                            ok = False
+                            break
+                        bindings.append(f"    let mut arg{i} = {lit};")
+                        call_args.append(f"&mut arg{i}")
+                    else:
+                        lit = _rust_literal(value, rust_type)
+                        if lit is None:
+                            ok = False
+                            break
+                        call_args.append(lit)
+                if not ok:
+                    continue
+                lines.extend(bindings)
+                call = f"{package}::{rust_name}({', '.join(call_args)}{depth_arg})"
+                if expected_err is not None:
+                    lines.append(f"    assert!({call}.is_err(), "
+                                 f"\"expected {expected_err}\");")
+                elif isinstance(expected, float):
+                    import struct as _struct
+                    bits = _struct.unpack("<Q", _struct.pack("<d", expected))[0]
+                    lines.append(
+                        f"    assert_eq!({call}.map(|v| v.to_bits()), "
+                        f"Ok({bits}u64));")
+                elif isinstance(expected, bool):
+                    lines.append(f"    assert_eq!({call}, "
+                                 f"Ok({'true' if expected else 'false'}));")
+                elif isinstance(expected, int):
+                    lines.append(f"    assert_eq!({call}, Ok({expected}i64));")
+                elif isinstance(expected, list) and all(
+                        isinstance(v, int) and not isinstance(v, bool)
+                        for v in expected):
+                    lit = _rust_literal(expected, "Vec<i64>")
+                    lines.append(f"    assert_eq!({call}, Ok({lit}));")
+                elif isinstance(expected, list) and all(
+                        isinstance(v, float) for v in expected):
+                    lit = _rust_literal(expected, "Vec<f64>")
+                    lines.append(f"    assert_eq!({call}, Ok({lit}));")
+                elif isinstance(expected, str):
+                    lit = _rust_literal(expected, "Vec<u32>")
+                    lines.append(f"    assert_eq!({call}, Ok({lit}));")
+                elif expected is None:
+                    lines.append(f"    assert_eq!({call}, Ok(()));")
+                else:
+                    lines.append(f"    assert!({call}.is_ok());")
+                # Mutated container check.
+                for i, (value, rust_type) in enumerate(
+                        zip(case, param_types)):
+                    if rust_type.startswith("&mut Vec<") and \
+                            isinstance(args_copy[i], list):
+                        # args_copy was not passed to Python; recompute
+                        # mutation by running Python on a fresh copy.
+                        probe = _copy.deepcopy(list(case))
+                        try:
+                            info["py_func"](*probe)
+                        except Exception:
+                            continue
+                        lit = _rust_literal(probe[i], rust_type[5:])
+                        if lit is not None:
+                            lines.append(f"    assert_eq!(arg{i}, {lit});")
+            lines.append("}")
+            test_blocks.append("\n".join(lines))
+        # Benchmark: Python vs plain JIT vs optimized JIT, same args.
+        if benchmark:
+            bench_args = []
+            for sample, argtype in zip(info["samples"], info["argtypes"]):
+                if argtype == "int":
+                    bench_args.append(1000)
+                elif argtype == "list[int]":
+                    bench_args.append(list(range(1000)))
+                elif argtype == "list[float]":
+                    bench_args.append([float(i) for i in range(1000)])
+                else:
+                    bench_args.append(_copy.deepcopy(sample))
+            try:
+                info["py_func"](*_copy.deepcopy(bench_args))
+            except Exception:
+                bench_args = _copy.deepcopy(info["samples"])
+
+            def _time_calls(fn, args):
+                fn(*_copy.deepcopy(args))  # warm up / compile
+                calls = 1
+                while True:
+                    start = _time.perf_counter()
+                    for _ in range(calls):
+                        fn(*_copy.deepcopy(args))
+                    elapsed = _time.perf_counter() - start
+                    if elapsed >= 0.05 or calls >= 1_000_000:
+                        return elapsed / calls, calls
+                    calls *= 4
+
+            plain = _jit(info["py_func"])
+            optimized = _jit(info["py_func"], optimize=level,
+                             allow_float_reassoc=allow_float_reassoc,
+                             allow_approx_math=allow_approx_math)
+            entry = {"name": info["name"], "args": repr(bench_args)[:120]}
+            for label, fn in (("python", info["py_func"]),
+                              ("copperhead_plain", plain),
+                              ("copperhead_optimized", optimized)):
+                try:
+                    per_call, calls = _time_calls(fn, bench_args)
+                    entry[label] = {"seconds_per_call": per_call,
+                                    "calls_timed": calls}
+                except Exception as e:  # noqa: BLE001
+                    entry[label] = {"error": f"{type(e).__name__}: {e}"}
+            if "seconds_per_call" in entry.get("python", {}) and \
+                    "seconds_per_call" in entry.get("copperhead_optimized", {}):
+                entry["optimized_speedup_vs_python"] = (
+                    entry["python"]["seconds_per_call"]
+                    / entry["copperhead_optimized"]["seconds_per_call"])
+            benchmarks.append(entry)
+
+    header = (
+        f"//! Optimized Rust exported from `{stem}.py` by Copperhead's\n"
+        f"//! forward optimizer (level {level}"
+        + (", float reassociation permitted" if allow_float_reassoc else "")
+        + (", approximate math permitted" if allow_approx_math else "")
+        + ").\n"
+        "//! Standalone: no Copperhead or Python needed.\n"
+        "//!\n"
+        "//! Functions return `Result<T, i32>`; the error code mirrors\n"
+        "//! the CPython exception the original would raise (1 overflow,\n"
+        "//! 2 ValueError, 3 ZeroDivisionError, 4 IndexError,\n"
+        "//! 5 RecursionError, 6 KeyError, 10 fallback).  Under the JIT\n"
+        "//! those codes re-run the call in CPython for the exact result;\n"
+        "//! standalone callers should handle them as errors.\n"
+        "//! Strings cross as `Vec<u32>` code points, matching CPython\n"
+        "//! string indexing exactly.\n"
+        "#![allow(unused, non_snake_case, unused_mut, unused_parens, "
+        "unused_assignments, unused_variables, dead_code, "
+        "unreachable_code, overflowing_literals)]\n\n")
+    rust_source = header + "".join(
+        item if item.endswith("\n") else item + "\n"
+        for item in merged_items)
+    # Format with rustfmt when available (readable Rust is the product).
+    formatted = _rustfmt(rust_source)
+    if formatted is not None:
+        rust_source = formatted
+
+    _os.makedirs(out_dir, exist_ok=True)
+    files = {
+        f"{stem}.rs": rust_source,
+        "Cargo.toml": (
+            f"[package]\nname = \"{package}\"\nversion = \"0.1.0\"\n"
+            f"edition = \"2021\"\n\n[lib]\npath = \"{stem}.rs\"\n\n"
+            f"[[test]]\nname = \"equivalence-tests\"\n"
+            f"path = \"equivalence-tests.rs\"\n\n"
+            f"[profile.release]\nopt-level = 3\n"),
+        "equivalence-tests.rs": (
+            "// Equivalence tests: expected values computed by CPython\n"
+            "// from the original Python functions.\n\n"
+            + "\n\n".join(test_blocks) + "\n"),
+    }
+    report = {
+        "source": py_path, "level": level,
+        "allow_float_reassoc": allow_float_reassoc,
+        "allow_approx_math": allow_approx_math,
+        "optimizer_version": OPTIMIZER_VERSION,
+        "settings_fingerprint": settings.fingerprint(),
+        "functions": report_functions,
+        "warnings": warnings,
+        "verified": None,
+    }
+    files["optimization-report.json"] = _json.dumps(report, indent=2) + "\n"
+    files["benchmark-results.json"] = _json.dumps(
+        {"method": "best adaptive timing, same arguments for Python, "
+                   "plain Copperhead JIT and optimized JIT; compile time "
+                   "excluded (warm-up call first)",
+         "results": benchmarks}, indent=2) + "\n"
+    files["README.md"] = _export_readme(stem, package, level, report,
+                                        benchmarks)
+    for name, content in files.items():
+        with open(_os.path.join(out_dir, name), "w", encoding="utf-8") as f:
+            f.write(content)
+    if verify:
+        cargo = _shutil_which("cargo")
+        if cargo is None:
+            report["verified"] = {"cargo_test": "cargo not found"}
+        else:
+            proc = _subprocess.run(
+                [cargo, "test", "--quiet"], cwd=out_dir,
+                capture_output=True, text=True, timeout=900)
+            report["verified"] = {
+                "cargo_test_returncode": proc.returncode,
+                "stdout_tail": proc.stdout[-2000:],
+                "stderr_tail": proc.stderr[-2000:],
+            }
+        with open(_os.path.join(out_dir, "optimization-report.json"),
+                  "w", encoding="utf-8") as f:
+            f.write(_json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def _shutil_which(name: str) -> Optional[str]:
+    import os as _os
+    import shutil as _shutil
+    found = _shutil.which(name)
+    if found:
+        return found
+    cand = _os.path.join(_os.path.expanduser("~"), ".cargo", "bin", name)
+    return cand if _os.path.exists(cand) else None
+
+
+def _rustfmt(source: str) -> Optional[str]:
+    import subprocess as _subprocess
+    rustfmt = _shutil_which("rustfmt")
+    if rustfmt is None:
+        return None
+    try:
+        proc = _subprocess.run(
+            [rustfmt, "--edition", "2021"], input=source,
+            capture_output=True, text=True, timeout=60)
+    except Exception:
+        return None
+    return proc.stdout if proc.returncode == 0 and proc.stdout else None
+
+
+def _export_readme(stem: str, package: str, level: int, report: dict,
+                   benchmarks: list) -> str:
+    lines = [
+        f"# {stem} — optimized Rust export",
+        "",
+        f"Generated by Copperhead's forward optimizer at level {level} "
+        f"from `{stem}.py`. Standalone: build and test with Cargo, no "
+        "Python or Copperhead needed.",
+        "",
+        "```sh",
+        "cargo test          # equivalence tests vs CPython expected values",
+        "cargo build --release",
+        "```",
+        "",
+        "## Functions",
+        "",
+    ]
+    for fn in report["functions"]:
+        transforms = ", ".join(
+            f"{t['name']}x{t['count']}" for t in fn["transforms"]) or "none"
+        lines.append(
+            f"- `{fn['name']}({', '.join(fn['params'])})` — "
+            f"{fn['before']['lines']} -> {fn['after']['lines']} lines of "
+            f"Rust; transforms: {transforms}")
+    lines += [
+        "",
+        "Functions return `Result<T, i32>`; error codes mirror the "
+        "CPython exception (1 overflow, 2 ValueError, "
+        "3 ZeroDivisionError, 4 IndexError, 5 RecursionError, "
+        "6 KeyError, 10 fallback). Strings are `Vec<u32>` code points.",
+        "",
+        "## Benchmarks",
+        "",
+        "See `benchmark-results.json` (Python vs plain Copperhead JIT vs "
+        "optimized, same arguments, compile time excluded).",
+        "",
+    ]
+    for bench in benchmarks:
+        if "optimized_speedup_vs_python" in bench:
+            lines.append(
+                f"- `{bench['name']}`: optimized is "
+                f"{bench['optimized_speedup_vs_python']:.1f}x the Python "
+                "speed on the benchmark arguments.")
+    lines += [
+        "",
+        "## Verification",
+        "",
+        "`equivalence-tests.rs` asserts CPython-computed expected values "
+        "(including error cases) against the exported Rust. "
+        "`optimization-report.json` records every transformation and its "
+        "justification. Strict levels (0-4, and 5 without permissions) "
+        "preserve exact CPython semantics; level-5 float reassociation / "
+        "approximate math require explicit permission flags.",
+        "",
+    ]
+    return "\n".join(lines)

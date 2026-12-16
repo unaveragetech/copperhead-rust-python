@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Forward optimizer (`copperhead/optimizer.py`, docs in
+  `docs/OPTIMIZER.md`): opt-in via `@cp.jit(optimize="forward")` or
+  `optimize=1..5`; the default code path is unchanged. A beam search over
+  proof-guarded transformations evolves the generated Rust towards
+  hand-written form: dead-prelude elimination, loop idioms and iterator
+  zip, bounds/overflow elision and floor-div/mod native forms where
+  interval/guard/allocation analysis proves the check cannot fire,
+  strength reduction, type narrowing, read-only slices (no input copy or
+  copyback clone), CSE/hoisting, DCE, constant propagation, inline hints,
+  recursion-depth elision for acyclic call graphs, and readable names.
+  Levels 0-4 preserve exact CPython semantics; level 5 adds float
+  reassociation and approximate math only with the explicit
+  `allow_float_reassoc` / `allow_approx_math` permissions. The winning
+  candidate is differentially verified against the plain build on the
+  first call and discarded on any mismatch or build failure; the compile
+  cache key includes the optimizer version and settings fingerprint.
+- Algorithm substitutions at level 4+: arithmetic series and sum of
+  squares to O(1) closed forms in checked `i128` with `i64::try_from`
+  and CPython fallback (`Err(1)`) on overflow, geometric power, iterator
+  count/min/max/position, slice fill, and `extend_from_slice` copy.
+  Substitutions are skipped inside `try`/`except`.
+- Export CLI: `copperhead optimize simulation.py --level 5
+  --export-rust` writes a standalone Cargo project (`simulation.rs`,
+  `Cargo.toml`, `optimization-report.json`, `benchmark-results.json`,
+  `equivalence-tests.rs`, `README.md`), formatted with rustfmt when
+  available and verified with `cargo test` unless `--no-verify` is
+  given. Without `--export-rust` it prints the optimization report JSON.
+
 ## 1.1.0 — 2026-12-16
 
 ### Added

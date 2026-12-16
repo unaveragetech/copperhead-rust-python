@@ -5043,7 +5043,7 @@ def _prune_cache(d: str, keep: str) -> None:
         pass
 
 
-def build_library(rust_src: str) -> str:
+def build_library(rust_src: str, key_extra: str = "") -> str:
     """Compile Rust source to a shared library (content-hash cached). Returns its path.
 
     Cache key covers source + rustc version + flags, so editing a function
@@ -5059,7 +5059,11 @@ def build_library(rust_src: str) -> str:
     # measured earlier, compile cost small for these tiny crates).
     flags = ["-C", "opt-level=3", "-C", "panic=abort", "-C", "debuginfo=0",
              "-C", "codegen-units=1", "-C", "strip=symbols", "--edition", "2021"]
-    h = hashlib.sha256((rust_src + _rustc_version(rustc) + " ".join(flags)).encode()).hexdigest()[:24]
+    # key_extra carries the optimizer version/settings for optimized
+    # builds, so an optimizer change never reuses a stale library even
+    # if two optimizer versions happen to emit identical source.
+    h = hashlib.sha256((rust_src + _rustc_version(rustc) + " ".join(flags)
+                        + key_extra).encode()).hexdigest()[:24]
     d = cache_dir()
     out = os.path.join(d, f"cp_{h}{_lib_ext()}")
     if os.path.exists(out):
@@ -5301,7 +5305,8 @@ class _Spec:
     """A compiled specialisation ready to call."""
 
     def __init__(self, lib_path, argtypes, ret, guards, rust_src,
-                 is_generator=False, yield_type=None):
+                 is_generator=False, yield_type=None,
+                 readonly_containers=()):
         self.lib = ctypes.CDLL(lib_path)  # CDLL => GIL released while Rust runs
         self.argtypes = argtypes
         self.ret = ret
@@ -5309,6 +5314,9 @@ class _Spec:
         self.rust_src = rust_src
         self.is_generator = is_generator
         self.yield_type = yield_type
+        # Container params proven read-only by the optimizer: their
+        # copyback buffer is empty and must not be applied.
+        self.readonly_containers = tuple(readonly_containers)
         self._yield_bufs = ({INT: ["i64"], NONE: ["i64"], BOOL: ["i64"],
                              FLOAT: ["f64"], STR: ["u32", "i64"]}
                             .get(yield_type, []) if is_generator else [])
@@ -5364,9 +5372,13 @@ class _Spec:
         self.fn = fn
         self._frees = {}
         for kind in ("i64", "f64", "u32", "u8"):
-            free = getattr(self.lib, f"cp_free_{kind}")
-            free.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
-            free.restype = None
+            # Optimized builds may omit cp_free_<kind> for buffer kinds
+            # the entry point never hands out.
+            free = getattr(self.lib, f"cp_free_{kind}", None)
+            if free is not None:
+                free.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
+                                 ctypes.c_size_t]
+                free.restype = None
             self._frees[kind] = free
 
     def _read_buf(self, buf, kind):
@@ -5378,7 +5390,7 @@ class _Spec:
                   "f64": ctypes.c_double, "u8": ctypes.c_ubyte}[kind]
             return list((tc * n).from_address(ptr))
         finally:
-            if cap:
+            if cap and self._frees.get(kind) is not None:
                 self._frees[kind](ptr, n, cap)
 
     def call(self, args):
@@ -5705,12 +5717,24 @@ class JitFunction:
     """Callable wrapper: native Rust when possible, original Python otherwise."""
 
     def __init__(self, func: Callable, strict: bool = False, no_gil: bool = False,
-                 warn: bool = True, eager: bool = False):
+                 warn: bool = True, eager: bool = False, optimize=None,
+                 allow_float_reassoc: bool = False,
+                 allow_approx_math: bool = False):
         functools.update_wrapper(self, func)
         self._py = func
         _REGISTRY[id(func)] = self
         self._strict = strict
         self._warn = warn
+        # Forward optimizer (opt-in): None/False/0 = plain generated
+        # Rust (default, unchanged); True/"forward" = level 4 (all
+        # strict transforms incl. algorithm substitution); int 1-5 =
+        # that level.  Level 5 float reassociation / approximate math
+        # additionally require the explicit permission flags.
+        self._optimize_level = _parse_optimize(optimize)
+        self._allow_float_reassoc = allow_float_reassoc
+        self._allow_approx_math = allow_approx_math
+        self._optimizer_report = None
+        self._optimizer_reports: Dict[Tuple[str, ...], Any] = {}
         self._no_gil = no_gil
         self._specs: Dict[Tuple[str, ...], Any] = {}
         self._reasons: Dict[Tuple[str, ...], str] = {}
@@ -5788,6 +5812,13 @@ class JitFunction:
         if self._tree is None:
             raise Unsupported(self._reasons.get((), "no source"))
         src, _, _ = _build_rust(self, at)
+        if self._optimize_level:
+            from .optimizer import OptimizerSettings, optimize_source
+            result = optimize_source(src, OptimizerSettings(
+                level=self._optimize_level,
+                allow_float_reassoc=self._allow_float_reassoc,
+                allow_approx_math=self._allow_approx_math))
+            return result.source
         return src
 
     def explain(self, *args) -> str:
@@ -5798,7 +5829,14 @@ class JitFunction:
                     "non-empty dict[int|str, int|float]/tuple-of-scalars: runs in Python")
         spec = self._get_spec(at)
         if spec is not None:
-            return f"compiled to Rust ({', '.join(at)})"
+            msg = f"compiled to Rust ({', '.join(at)})"
+            report = self._optimizer_reports.get(at)
+            if report is not None:
+                msg += f"; {report.summary()}"
+                if report.verified is not None:
+                    msg += f"; differential check vs plain build: " \
+                           f"{'passed' if report.verified else 'FAILED (plain build used)'}"
+            return msg
         return "runs in Python: " + self._reasons.get(at, self._reasons.get((), "unknown"))
 
     # -- machinery --
@@ -5811,7 +5849,89 @@ class JitFunction:
             out.append(t)
         return tuple(out)
 
-    def _get_spec(self, at: Tuple[str, ...]):
+    def _build_spec(self, src, root, crate, at, sample):
+        """Build the plain spec, or the forward-optimized spec when
+        opted in.  The optimized candidate is accepted only after a
+        differential check against the plain build on the first call's
+        arguments (when available); any mismatch or build failure uses
+        the plain build.  Level-5 permission transforms are exempt from
+        exact comparison by definition."""
+        def plain_spec():
+            lib = build_library(src)
+            return _Spec(lib, at, root.ret, list(crate.guards), src,
+                         is_generator=getattr(self, "_is_generator", False),
+                         yield_type=getattr(root, "yield_type", None))
+
+        if not self._optimize_level:
+            return plain_spec()
+        from .optimizer import (OPTIMIZER_VERSION, OptimizerSettings,
+                                optimize_source, readonly_containers,
+                                _values_equal)
+        settings = OptimizerSettings(
+            level=self._optimize_level,
+            allow_float_reassoc=self._allow_float_reassoc,
+            allow_approx_math=self._allow_approx_math)
+        try:
+            result = optimize_source(src, settings)
+        except Exception:
+            return plain_spec()
+        self._optimizer_report = result
+        self._optimizer_reports[at] = result
+        if not result.changed:
+            return plain_spec()
+        key_extra = (f"optimizer:{OPTIMIZER_VERSION}:"
+                     f"{settings.fingerprint()}")
+        try:
+            opt_lib = build_library(result.source, key_extra=key_extra)
+        except (BuildError, OSError):
+            result.verified = False
+            return plain_spec()
+        readonly = readonly_containers(result.source)
+        opt_spec = _Spec(opt_lib, at, root.ret, list(crate.guards),
+                         result.source,
+                         is_generator=getattr(self, "_is_generator", False),
+                         yield_type=getattr(root, "yield_type", None),
+                         readonly_containers=readonly)
+        permissioned = self._optimize_level >= 5 and (
+            self._allow_float_reassoc or self._allow_approx_math)
+        if sample is None or permissioned:
+            return opt_spec
+        # Differential verification on the first call's arguments.
+        import copy as _copy
+        plain = plain_spec()
+        try:
+            expected = plain.call(_copy.deepcopy(list(sample)))
+            got = opt_spec.call(_copy.deepcopy(list(sample)))
+        except Exception:
+            result.verified = False
+            return plain
+        if expected is _FALLBACK or got is _FALLBACK:
+            result.verified = expected is got
+            return opt_spec if result.verified else plain
+        if getattr(self, "_is_generator", False):
+            e_yield, e_val, e_cb, e_err = expected
+            g_yield, g_val, g_cb, g_err = got
+            ok = (_values_equal(e_yield, g_yield)
+                  and _values_equal(e_val, g_val) and e_err == g_err)
+        else:
+            e_val, e_cb, e_err = expected
+            g_val, g_cb, g_err = got
+            ok = _values_equal(e_val, g_val) and e_err == g_err
+        if ok:
+            for idx, data in e_cb.items():
+                if idx in readonly:
+                    # Read-only proof check: plain copyback must equal
+                    # the input container unchanged.
+                    if not _values_equal(data, sample[idx]):
+                        ok = False
+                        break
+                elif not _values_equal(data, g_cb.get(idx)):
+                    ok = False
+                    break
+        result.verified = ok
+        return opt_spec if ok else plain
+
+    def _get_spec(self, at: Tuple[str, ...], sample=None):
         if at in self._specs:
             return self._specs[at]
         with _LOCK:
@@ -5822,10 +5942,7 @@ class JitFunction:
                 if self._tree is None:
                     raise Unsupported(self._reasons.get((), "source not available"))
                 src, root, crate = _build_rust(self, at)
-                lib = build_library(src)
-                spec = _Spec(lib, at, root.ret, list(crate.guards), src,
-                             is_generator=getattr(self, "_is_generator", False),
-                             yield_type=getattr(root, "yield_type", None))
+                spec = self._build_spec(src, root, crate, at, sample)
             except (Unsupported, BuildError, OSError) as e:
                 self._reasons[at] = str(e)
                 if self._strict:
@@ -5885,6 +6002,8 @@ class JitFunction:
                 yield from it
                 return
             for i, data in copybacks.items():
+                if i in spec.readonly_containers:
+                    continue
                 a = args[i]
                 if type(a) is list:
                     a[:] = data
@@ -5903,7 +6022,7 @@ class JitFunction:
             self.python_calls += 1
             return self._py(*args, **kwargs)
         at = self._types_of(args)
-        spec = self._get_spec(at) if at is not None else None
+        spec = self._get_spec(at, sample=args) if at is not None else None
         if spec is not None:
             # Mutation safety: the same container passed twice, or a
             # container that is not a plain list/dict (array/numpy), runs
@@ -5938,6 +6057,8 @@ class JitFunction:
                             a.update(snap)
                 else:
                     for i, data in copybacks.items():
+                        if i in spec.readonly_containers:
+                            continue
                         a = args[i]
                         if type(a) is list:
                             a[:] = data
@@ -5950,14 +6071,43 @@ class JitFunction:
         return self._py(*args)
 
 
-def jit(func=None, *, strict: bool = False, no_gil: bool = False, warn: bool = True, eager: bool = False):
+def _parse_optimize(optimize) -> int:
+    """Normalise the optimize= option to a level 0-5 (0 = off)."""
+    if optimize is None or optimize is False:
+        return 0
+    if optimize is True or optimize == "forward":
+        return 4
+    if isinstance(optimize, int) and 0 <= optimize <= 5:
+        return optimize
+    if isinstance(optimize, str):
+        text = optimize.strip().lower().removeprefix("level")
+        if text.isdigit() and 0 <= int(text) <= 5:
+            return int(text)
+    raise ValueError(
+        f"optimize must be None, 'forward', or a level 0-5, got {optimize!r}")
+
+
+def jit(func=None, *, strict: bool = False, no_gil: bool = False, warn: bool = True,
+        eager: bool = False, optimize=None, allow_float_reassoc: bool = False,
+        allow_approx_math: bool = False):
     """Compile a Python function to native Rust on first call.
 
     Usage: ``@cp.jit``  or  ``@cp.jit(strict=True)``.
       strict  raise instead of silently falling back to Python
       warn    emit one CopperheadWarning explaining a fallback (default True)
       eager   compile at decoration time when all parameters are annotated
+      optimize  forward optimizer: "forward" (level 4, all strict
+              transforms incl. algorithm substitution) or a level 0-5.
+              Default off: generated Rust is unchanged.  See
+              docs/OPTIMIZER.md.
+      allow_float_reassoc / allow_approx_math
+              level-5 permissions for transforms that change float
+              rounding / use approximate math.  Without them level 5
+              is strict like level 4.
     """
     def wrap(f):
-        return JitFunction(f, strict=strict, no_gil=no_gil, warn=warn, eager=eager)
+        return JitFunction(f, strict=strict, no_gil=no_gil, warn=warn,
+                           eager=eager, optimize=optimize,
+                           allow_float_reassoc=allow_float_reassoc,
+                           allow_approx_math=allow_approx_math)
     return wrap(func) if callable(func) else wrap

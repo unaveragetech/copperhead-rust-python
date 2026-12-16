@@ -41,7 +41,8 @@ __all__ = [
 
 
 def compile(func=None, *, target: str = "rust", strict: bool = False, warn: bool = True,
-            eager: bool = False):
+            eager: bool = False, optimize=None, allow_float_reassoc: bool = False,
+            allow_approx_math: bool = False):
     """Compile a function to native Rust: @cp.compile, @cp.compile(),
     @cp.compile("rust") and @cp.compile(strict=True) all work. The first
     call compiles (cached on disk); unsupported code falls back to Python
@@ -54,7 +55,10 @@ def compile(func=None, *, target: str = "rust", strict: bool = False, warn: bool
     def decorator(f: Callable) -> Callable:
         if isinstance(f, JitFunction):
             return f
-        jf = JitFunction(f, strict=strict, warn=warn, eager=eager)
+        jf = JitFunction(f, strict=strict, warn=warn, eager=eager,
+                         optimize=optimize,
+                         allow_float_reassoc=allow_float_reassoc,
+                         allow_approx_math=allow_approx_math)
         jf._copperhead_target = target
         return jf
 
