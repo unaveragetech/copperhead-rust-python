@@ -38,7 +38,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-OPTIMIZER_VERSION = "1"
+OPTIMIZER_VERSION = "2"
 
 MIN_I64 = -(2 ** 63)
 MAX_I64 = 2 ** 63 - 1
@@ -146,6 +146,9 @@ class OptimizeResult:
     after: SourceStats
     settings: OptimizerSettings = field(default_factory=OptimizerSettings)
     verified: Optional[bool] = None  # set by the caller after differential check
+    # Transforms the caller had to drop (per-transform rollback) because
+    # the full candidate failed to compile or verify; empty normally.
+    dropped: List[str] = field(default_factory=list)
 
     @property
     def changed(self) -> bool:
@@ -538,6 +541,64 @@ def _analysis(src: str) -> "_Analysis":
         hit = _Analysis(src)
         _ANALYSIS_CACHE[key] = hit
     return hit
+
+
+def _blank_atoms(src: str) -> str:
+    """src with strings/chars/comments blanked to spaces (offsets kept),
+    so textual scans never match inside a literal."""
+    out, i, n = [], 0, len(src)
+    while i < n:
+        skipped = _skip_atom(src, i)
+        if skipped is not None and skipped > i:
+            out.append(" " * (skipped - i))
+            i = skipped
+        else:
+            out.append(src[i])
+            i += 1
+    return "".join(out)
+
+
+def _loop_spans(body: str) -> List[Tuple[int, int]]:
+    """(start, end) spans of loop bodies in a function body: the brace
+    block of every for/while/loop header.  Conservative: a header whose
+    brace cannot be matched yields no span, and callers that need
+    certainty also reject any loop keyword between the points they
+    compare."""
+    blanked = _blank_atoms(body)
+    spans = []
+    for m in re.finditer(r"(?m)^[ ]*(?:for |while |loop \{)", blanked):
+        brace = blanked.find("{", m.start())
+        if brace < 0:
+            continue
+        # The header brace must be on the header line(s) before any ';'
+        # that would make this a different construct.
+        if ";" in blanked[m.start():brace] and "for " not in m.group(0):
+            continue
+        close = _match_delim(blanked, brace)
+        if close > brace:
+            spans.append((brace, close))
+    return spans
+
+
+def _in_loop(spans: Sequence[Tuple[int, int]], pos: int) -> bool:
+    return any(start < pos < end for start, end in spans)
+
+
+_CONTROL_WORDS = re.compile(
+    r"\b(?:if|else|while|for|loop|match|return|break|continue)\b")
+
+
+def _straight_line_between(body: str, start: int, end: int) -> bool:
+    """True when every execution path from `start` to `end` reaches
+    `end` without branching: no block boundaries and no control-flow
+    keywords in between.  This is the liveness condition dead-store
+    elimination needs -- a later assignment only kills an earlier store
+    if it overwrites it on *every* path, so a conditional assignment
+    inside `if b { x = 20; }` must not kill `x = 10;` before it."""
+    between = _blank_atoms(body[start:end])
+    if "{" in between or "}" in between:
+        return False
+    return not _CONTROL_WORDS.search(between)
 
 
 class _Analysis:
@@ -1813,8 +1874,12 @@ def _t_bounds_elision(src: str) -> Tuple[str, int, str]:
                 use_m = re.match(rf";\n([ ]*){re.escape(vec)}\[{temp}\] = ", tail)
                 if use_m:
                     stmt_start = start - len(let_m.group(0))
+                    # *unsafe { .. } -- deref OUTSIDE the block: an
+                    # unsafe block is not a place expression, so
+                    # `unsafe { *v.get_unchecked_mut(i) } = x` does not
+                    # compile (sieve, 1.2.0).
                     reps.append((stmt_start, end + use_m.end(),
-                                 f"unsafe {{ *{vec}"
+                                 f"*unsafe {{ {vec}"
                                  f".get_unchecked_mut(({expr}) as usize) }} = "))
                     continue
             reps.append((start, end,
@@ -2094,6 +2159,16 @@ def _t_const_propagation(src: str) -> Tuple[str, int, str]:
             between_no_decls = re.sub(r"(?m)^[ ]*let mut [^;]+;\n", "", between)
             if re.search(rf"\b{re.escape(var)}\b", between_no_decls):
                 continue
+            # Loop back-edge: if the redundant assignment sits inside a
+            # loop the declaration does not, a later statement in the
+            # loop may modify var before the next iteration reaches the
+            # assignment again -- then it is a real reset, not dead.
+            # (let x=0; while .. { x=0; x=x+1; } must keep x=0.)
+            spans = _loop_spans(new)
+            assign_pos = dm.end() + am.start()
+            if _in_loop(spans, assign_pos) and not any(
+                    s < dm.start() < assign_pos < e for s, e in spans):
+                continue
             start = dm.end() + am.start()
             new = new[:start] + new[dm.end() + am.end():]
             total += 1
@@ -2262,7 +2337,7 @@ def _bool_narrowing(src: str) -> Tuple[str, int]:
                 continue
             # Every element write is a 0/1 literal; no other mutation;
             # var never escapes (return/pass/assign elsewhere).
-            writes = re.findall(rf"(?m)^[ ]*(?:unsafe \{{ \*{v}\.get_unchecked_mut"
+            writes = re.findall(rf"(?m)^[ ]*(?:\*?unsafe \{{ \*?{v}\.get_unchecked_mut"
                                 rf"\([^)]*\) \}}|{v}\[[^\]]*\]) = ([^;]+);", body)
             if any(_int_literal(w) not in (0, 1) for w in writes):
                 continue
@@ -2284,7 +2359,7 @@ def _bool_narrowing(src: str) -> Tuple[str, int]:
             new = re.sub(rf"(\b{v} = mk_vec\()\(?([01])(?:i64)?\)?,",
                          lambda mm: mm.group(1) + ("true" if mm.group(2) == "1"
                                                    else "false") + ",", new)
-            new = re.sub(rf"(unsafe \{{ \*{v}\.get_unchecked_mut\([^)]*\) \}} = )"
+            new = re.sub(rf"(\*unsafe \{{ {v}\.get_unchecked_mut\([^)]*\) \}} = )"
                          rf"\(?([01])(?:i64)?\)?;",
                          lambda mm: mm.group(1) + ("true" if mm.group(2) == "1"
                                                    else "false") + ";", new)
@@ -2494,6 +2569,72 @@ def differential_check(reference: Callable, candidate: Callable,
     return mismatches
 
 
+def probe_inputs(sample: Sequence) -> List[Tuple]:
+    """Branch-aware differential probes derived from the first call's
+    arguments.  Verifying only on the sample misses alternate execution
+    paths (the 1.2.0 dead-store bug passed branch(True) and silently
+    broke branch(False)), so synthesize variants that flip branch
+    outcomes where that is cheap and safe:
+
+    * every bool flipped individually, and all bools flipped together;
+    * ints shrunk toward zero (0, +/-1, +/-2, same sign as the sample
+      so a countdown loop cannot be sent negative);
+    * floats 0.0 / +/-1.0 with the sample's sign;
+    * strings "" and a one-char string;
+    * lists truncated to 1 and to 3 elements (cheaper, exercises
+      short/empty-ish loop paths); dicts reduced to one entry.
+
+    Limits, honestly: probes cannot reach branches guarded by values
+    unrelated to the sample (a magic constant, a specific list element
+    deep in a long list), and a probe that does not terminate is
+    treated by the caller as a verification failure, not a hang.
+    Capped at 16 probes."""
+    import copy
+    sample = list(sample)
+    probes: List[Tuple] = []
+    seen = set()
+
+    def add(args) -> None:
+        key = repr(args)
+        if key not in seen and list(args) != sample:
+            seen.add(key)
+            probes.append(tuple(copy.deepcopy(list(args))))
+
+    bool_idx = [i for i, a in enumerate(sample) if type(a) is bool]
+    for i in bool_idx:
+        variant = list(sample)
+        variant[i] = not variant[i]
+        add(variant)
+    if len(bool_idx) > 1:
+        variant = list(sample)
+        for i in bool_idx:
+            variant[i] = not variant[i]
+        add(variant)
+    for i, a in enumerate(sample):
+        variants = []
+        if type(a) is bool:
+            continue
+        if type(a) is int:
+            sign = -1 if a < 0 else 1
+            variants = [0, sign, 2 * sign]
+        elif type(a) is float:
+            sign = -1.0 if a < 0 else 1.0
+            variants = [0.0, sign]
+        elif type(a) is str:
+            variants = ["", "a"]
+        elif type(a) is list and a:
+            variants = [a[:1], a[:3]]
+        elif type(a) is dict and a:
+            variants = [dict(list(a.items())[:1])]
+        for v in variants:
+            if v == a:
+                continue
+            variant = list(sample)
+            variant[i] = v
+            add(variant)
+    return probes[:16]
+
+
 def _values_equal(a, b) -> bool:
     if isinstance(a, float) or isinstance(b, float):
         return repr(a) == repr(b)
@@ -2518,11 +2659,17 @@ def _t_dce(src: str) -> Tuple[str, int, str]:
             body = src[fn.body_start:fn.body_end]
             params = {name for name, _ in fn.params}
             new = body
-            # Unused local declarations with literal initialisers.
+            # Unused local declarations with pure initialisers (a call
+            # or `?` in the initialiser could have observable effects).
             for m in list(re.finditer(
-                    r"(?m)^[ ]*let mut ([A-Za-z_]\w*): [^=;]+ = [^;]+;\n", new)):
-                var = m.group(1)
-                if len(re.findall(rf"\b{re.escape(var)}\b", new)) == 1:
+                    r"(?m)^[ ]*let mut ([A-Za-z_]\w*): [^=;]+ = ([^;]+);\n", new)):
+                var, init = m.group(1), m.group(2)
+                if "?" in init or re.search(
+                        r"(?<!\w)(?!(?:Vec::new|::default)\b)[A-Za-z_]\w*\s*\(",
+                        init):
+                    continue
+                if len(re.findall(rf"\b{re.escape(var)}\b",
+                                  _blank_atoms(new))) == 1:
                     new = new[:m.start()] + new[m.end():]
                     total += 1
                     changed = True
@@ -2530,29 +2677,47 @@ def _t_dce(src: str) -> Tuple[str, int, str]:
             if changed:
                 src = src[:fn.body_start] + new + src[fn.body_end:]
                 break
-            # Dead stores: V = PURE; where V is not read before its next
-            # assignment or the end of the function.
+            # Dead stores: V = PURE; is dead only when V is overwritten
+            # on EVERY execution path before any read, or never read
+            # again on any path (including loop back-edges).  Textual
+            # "next occurrence is an assignment" is NOT enough: in
+            #   x = 10; if b { x = 20; } return x;
+            # the conditional assignment does not kill x = 10 (the
+            # b == false path reads it).  That bug shipped in 1.2.0.
+            spans = _loop_spans(new)
+            blanked = _blank_atoms(new)
             for m in re.finditer(r"(?m)^(?P<indent>[ ]*)([A-Za-z_]\w*) = ([^;]+);\n",
                                  new):
                 var, rhs = m.group(2), m.group(3)
                 if var in params or var not in fn.decl_types:
                     continue
-                if "?" in rhs or "(" in rhs.replace(" as ", ""):
+                if any(c in rhs for c in "?([/%") or \
+                        "(" in rhs.replace(" as ", ""):
                     continue  # only pure literal/var/arithmetic stores
-                rest = new[m.end():]
+                rest = blanked[m.end():]
                 occurrences = list(re.finditer(rf"\b{re.escape(var)}\b", rest))
-                dead = not occurrences
-                if occurrences:
+                if not occurrences:
+                    # Never read again textually; still live if a loop
+                    # back-edge can carry it to a read earlier in the
+                    # loop body, so only fire outside loops.
+                    dead = not _in_loop(spans, m.start())
+                else:
                     first = occurrences[0]
+                    dead = False
                     if re.match(rf"{re.escape(var)}\s*=(?!=)",
                                 rest[first.start():]):
                         # Reassigned before any read -- unless the
                         # reassigning statement's RHS reads the old
-                        # value (state = f(state)), which keeps it live.
+                        # value (state = f(state)), which keeps it live,
+                        # or the reassignment is conditional (branch,
+                        # loop, early exit between the two stores).
                         stmt_end = rest.find(";", first.start())
                         stmt = rest[first.start():stmt_end]
-                        dead = len(re.findall(rf"\b{re.escape(var)}\b",
-                                              stmt)) == 1
+                        assign_pos = m.end() + first.start()
+                        dead = (len(re.findall(rf"\b{re.escape(var)}\b",
+                                               stmt)) == 1
+                                and _straight_line_between(
+                                    new, m.end(), assign_pos))
                 if dead:
                     new = new[:m.start()] + new[m.end():]
                     total += 1
@@ -2643,6 +2808,17 @@ def _t_cse_hoisting(src: str) -> Tuple[str, int, str]:
                         continue
                     if any(re.search(rf"(?m)^[ ]*{re.escape(v)}\s*=(?!=)",
                                      loop_body) for v in vars_):
+                        continue
+                    # Shadowing (let/for binding of the same name),
+                    # compound assignment, or &mut capture inside the
+                    # loop would make the candidate non-invariant or
+                    # refer to a different variable.
+                    if any(re.search(
+                            rf"\blet\s+(?:mut\s+)?{re.escape(v)}\b"
+                            rf"|\bfor\s+[^ {{]*\b{re.escape(v)}\b"
+                            rf"|\b{re.escape(v)}\s*[-+*/%&|^]="
+                            rf"|&mut\s+{re.escape(v)}\b",
+                            loop_body) for v in vars_):
                         continue
                     if any(_vec_mutated(loop_body, v) for v in vars_
                            if ".len()" in cand):
@@ -2964,7 +3140,7 @@ def _t_algorithm_substitution(src: str) -> Tuple[str, int, str]:
                 replacement = None
                 note = ""
                 fm = re.fullmatch(
-                    rf"(?:unsafe \{{ \*{re.escape(vec)}\.get_unchecked_mut"
+                    rf"(?:\*unsafe \{{ {re.escape(vec)}\.get_unchecked_mut"
                     rf"\(\(?{re.escape(var)}\)? as usize\) \}}|"
                     rf"{re.escape(vec)}\[(?:\(?{re.escape(var)}\)? as usize)\]|"
                     rf"let __i\d+ = ix\({re.escape(var)}, "
@@ -3698,7 +3874,38 @@ def export_project(py_path: str, out_dir: str, level: int = 5,
     if verify:
         cargo = _shutil_which("cargo")
         if cargo is None:
-            report["verified"] = {"cargo_test": "cargo not found"}
+            # rustc-only fallback: compile the library as an rlib and
+            # the equivalence tests against it, no Cargo needed.
+            rustc = _shutil_which("rustc")
+            if rustc is None:
+                report["verified"] = {"cargo_test": "cargo not found",
+                                      "rustc_test": "rustc not found"}
+            else:
+                lib = _os.path.join(out_dir, f"lib{package}.rlib")
+                exe = _os.path.join(out_dir, "equivalence-test")
+                steps = [
+                    [rustc, "--edition=2021", "--crate-name", package,
+                     "--crate-type", "rlib",
+                     _os.path.join(out_dir, f"{stem}.rs"), "-o", lib],
+                    [rustc, "--edition=2021", "--test",
+                     _os.path.join(out_dir, "equivalence-tests.rs"),
+                     "--extern", f"{package}={lib}", "-o", exe],
+                    [exe],
+                ]
+                rc, out_tail, err_tail = 0, "", ""
+                for cmd in steps:
+                    proc = _subprocess.run(cmd, capture_output=True,
+                                           text=True, timeout=900)
+                    rc = proc.returncode
+                    out_tail, err_tail = proc.stdout[-2000:], proc.stderr[-2000:]
+                    if rc != 0:
+                        break
+                report["verified"] = {
+                    "cargo_test": "cargo not found; rustc fallback",
+                    "rustc_test_returncode": rc,
+                    "stdout_tail": out_tail,
+                    "stderr_tail": err_tail,
+                }
         else:
             proc = _subprocess.run(
                 [cargo, "test", "--quiet"], cwd=out_dir,
@@ -3720,8 +3927,12 @@ def _shutil_which(name: str) -> Optional[str]:
     found = _shutil.which(name)
     if found:
         return found
-    cand = _os.path.join(_os.path.expanduser("~"), ".cargo", "bin", name)
-    return cand if _os.path.exists(cand) else None
+    for suffix in ("", ".exe"):
+        cand = _os.path.join(_os.path.expanduser("~"), ".cargo", "bin",
+                             name + suffix)
+        if _os.path.exists(cand):
+            return cand
+    return None
 
 
 def _rustfmt(source: str) -> Optional[str]:

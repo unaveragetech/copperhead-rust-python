@@ -5836,6 +5836,9 @@ class JitFunction:
                 if report.verified is not None:
                     msg += f"; differential check vs plain build: " \
                            f"{'passed' if report.verified else 'FAILED (plain build used)'}"
+                if getattr(report, "dropped", None):
+                    msg += ("; rolled back transforms: "
+                            + ", ".join(report.dropped))
             return msg
         return "runs in Python: " + self._reasons.get(at, self._reasons.get((), "unknown"))
 
@@ -5853,9 +5856,15 @@ class JitFunction:
         """Build the plain spec, or the forward-optimized spec when
         opted in.  The optimized candidate is accepted only after a
         differential check against the plain build on the first call's
-        arguments (when available); any mismatch or build failure uses
-        the plain build.  Level-5 permission transforms are exempt from
-        exact comparison by definition."""
+        arguments plus branch-aware probe variants (bool flips, shrunk
+        ints, truncated containers -- see optimizer.probe_inputs), so
+        an alternate-path bug cannot pass on the sample alone.  If the
+        full candidate fails to compile or verify, transforms are
+        rolled back one at a time (greedy re-acceptance in level order)
+        so one bad transform does not discard the rest; the dropped
+        transforms are recorded on the report.  Any residual mismatch
+        uses the plain build.  Level-5 permission transforms are exempt
+        from exact comparison by definition."""
         def plain_spec():
             lib = build_library(src)
             return _Spec(lib, at, root.ret, list(crate.guards), src,
@@ -5864,72 +5873,144 @@ class JitFunction:
 
         if not self._optimize_level:
             return plain_spec()
-        from .optimizer import (OPTIMIZER_VERSION, OptimizerSettings,
-                                optimize_source, readonly_containers,
+        from .optimizer import (LEVEL_TRANSFORMS, OPTIMIZER_VERSION,
+                                OptimizerSettings, optimize_source,
+                                probe_inputs, readonly_containers,
                                 _values_equal)
-        settings = OptimizerSettings(
-            level=self._optimize_level,
-            allow_float_reassoc=self._allow_float_reassoc,
-            allow_approx_math=self._allow_approx_math)
-        try:
-            result = optimize_source(src, settings)
-        except Exception:
+        permissioned = self._optimize_level >= 5 and (
+            self._allow_float_reassoc or self._allow_approx_math)
+
+        def make_settings(enabled=None):
+            return OptimizerSettings(
+                level=self._optimize_level,
+                allow_float_reassoc=self._allow_float_reassoc,
+                allow_approx_math=self._allow_approx_math,
+                enabled=enabled)
+
+        def build_candidate(settings):
+            """(result, spec) or (result, None) on build failure."""
+            try:
+                result = optimize_source(src, settings)
+            except Exception:
+                return None, None
+            if not result.changed:
+                return result, None
+            key_extra = (f"optimizer:{OPTIMIZER_VERSION}:"
+                         f"{settings.fingerprint()}")
+            try:
+                lib = build_library(result.source, key_extra=key_extra)
+            except (BuildError, OSError):
+                return result, None
+            spec = _Spec(lib, at, root.ret, list(crate.guards),
+                         result.source,
+                         is_generator=getattr(self, "_is_generator", False),
+                         yield_type=getattr(root, "yield_type", None),
+                         readonly_containers=readonly_containers(
+                             result.source))
+            return result, spec
+
+        def verify(plain, opt_spec, readonly):
+            """Differential check on sample + probes.  Runs in a daemon
+            thread with a timeout: a probe that does not terminate is a
+            verification failure, never a hang."""
+            import copy as _copy
+            import threading
+            cases = [tuple(sample)] + probe_inputs(sample)
+            outcome = {}
+
+            def run():
+                try:
+                    for args in cases:
+                        expected = plain.call(_copy.deepcopy(list(args)))
+                        got = opt_spec.call(_copy.deepcopy(list(args)))
+                        if expected is _FALLBACK or got is _FALLBACK:
+                            if expected is not got:
+                                outcome["ok"] = False
+                                return
+                            continue
+                        if getattr(self, "_is_generator", False):
+                            e_y, e_val, e_cb, e_err = expected
+                            g_y, g_val, g_cb, g_err = got
+                            ok = (_values_equal(e_y, g_y)
+                                  and _values_equal(e_val, g_val)
+                                  and e_err == g_err)
+                        else:
+                            e_val, e_cb, e_err = expected
+                            g_val, g_cb, g_err = got
+                            ok = (_values_equal(e_val, g_val)
+                                  and e_err == g_err)
+                        if ok:
+                            for idx, data in e_cb.items():
+                                if idx in readonly:
+                                    if not _values_equal(data, args[idx]):
+                                        ok = False
+                                        break
+                                elif not _values_equal(data,
+                                                       g_cb.get(idx)):
+                                    ok = False
+                                    break
+                        if not ok:
+                            outcome["ok"] = False
+                            return
+                    outcome["ok"] = True
+                except Exception:
+                    outcome["ok"] = False
+
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            thread.join(timeout=30.0)
+            return bool(outcome.get("ok"))
+
+        settings = make_settings()
+        result, opt_spec = build_candidate(settings)
+        if result is None:
             return plain_spec()
         self._optimizer_report = result
         self._optimizer_reports[at] = result
         if not result.changed:
             return plain_spec()
-        key_extra = (f"optimizer:{OPTIMIZER_VERSION}:"
-                     f"{settings.fingerprint()}")
-        try:
-            opt_lib = build_library(result.source, key_extra=key_extra)
-        except (BuildError, OSError):
-            result.verified = False
-            return plain_spec()
-        readonly = readonly_containers(result.source)
-        opt_spec = _Spec(opt_lib, at, root.ret, list(crate.guards),
-                         result.source,
-                         is_generator=getattr(self, "_is_generator", False),
-                         yield_type=getattr(root, "yield_type", None),
-                         readonly_containers=readonly)
-        permissioned = self._optimize_level >= 5 and (
-            self._allow_float_reassoc or self._allow_approx_math)
         if sample is None or permissioned:
-            return opt_spec
-        # Differential verification on the first call's arguments.
-        import copy as _copy
+            if opt_spec is not None:
+                return opt_spec
+            # Compile failure with nothing to verify against: fall
+            # through to rollback using compile success as the test.
+            sample = None
         plain = plain_spec()
-        try:
-            expected = plain.call(_copy.deepcopy(list(sample)))
-            got = opt_spec.call(_copy.deepcopy(list(sample)))
-        except Exception:
+        if opt_spec is not None and (sample is None or verify(
+                plain, opt_spec, opt_spec.readonly_containers)):
+            result.verified = True
+            return opt_spec
+        # Per-transform rollback: greedily re-accept transforms in
+        # level order, keeping each only if the cumulative candidate
+        # still compiles and verifies.  This isolates the responsible
+        # transform instead of discarding the whole optimization.
+        level_names = [n for n in LEVEL_TRANSFORMS.get(
+            self._optimize_level, []) if n != "readable_names"]
+        applied = {r.name for r in result.transforms}
+        kept, dropped = [], []
+        best_result, best_spec = None, None
+        for name in level_names:
+            if name not in applied:
+                continue
+            trial = kept + [name]
+            t_settings = make_settings(enabled=frozenset(
+                trial + ["readable_names"]))
+            t_result, t_spec = build_candidate(t_settings)
+            if t_spec is not None and (sample is None or verify(
+                    plain, t_spec, t_spec.readonly_containers)):
+                kept = trial
+                best_result, best_spec = t_result, t_spec
+            else:
+                dropped.append(name)
+        if best_spec is None:
             result.verified = False
+            result.dropped = dropped
             return plain
-        if expected is _FALLBACK or got is _FALLBACK:
-            result.verified = expected is got
-            return opt_spec if result.verified else plain
-        if getattr(self, "_is_generator", False):
-            e_yield, e_val, e_cb, e_err = expected
-            g_yield, g_val, g_cb, g_err = got
-            ok = (_values_equal(e_yield, g_yield)
-                  and _values_equal(e_val, g_val) and e_err == g_err)
-        else:
-            e_val, e_cb, e_err = expected
-            g_val, g_cb, g_err = got
-            ok = _values_equal(e_val, g_val) and e_err == g_err
-        if ok:
-            for idx, data in e_cb.items():
-                if idx in readonly:
-                    # Read-only proof check: plain copyback must equal
-                    # the input container unchanged.
-                    if not _values_equal(data, sample[idx]):
-                        ok = False
-                        break
-                elif not _values_equal(data, g_cb.get(idx)):
-                    ok = False
-                    break
-        result.verified = ok
-        return opt_spec if ok else plain
+        best_result.verified = True
+        best_result.dropped = dropped
+        self._optimizer_report = best_result
+        self._optimizer_reports[at] = best_result
+        return best_spec
 
     def _get_spec(self, at: Tuple[str, ...], sample=None):
         if at in self._specs:

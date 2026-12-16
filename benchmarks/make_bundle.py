@@ -1,6 +1,6 @@
 """Build the Copperhead release bundle zip.
 
-Run:  python benchmarks/make_bundle.py [--version 1.2.0] [--output PATH]
+Run:  python benchmarks/make_bundle.py [--version 1.2.1] [--output PATH]
 
 The bundle is a single self-contained zip for people who want everything
 in one download instead of hunting across PyPI, GitHub and the docs:
@@ -293,11 +293,11 @@ python -c "import copperhead as cp; print(cp.rust_available())"  # -> True
 Two honest notes:
 
 - `README.md`, `SHOWCASE.md`, `CHANGELOG.md` and `docs/OPTIMIZER.md`
-  are taken from the main branch, which is ahead of the {version}
-  wheel. In particular the forward optimizer in `docs/OPTIMIZER.md`
-  landed after {version} and is not in the bundled wheel yet;
-  `examples/03_optimizer_preview.py` explains how to get it. The
-  hand-written benchmark does run against the {version} wheel.
+  are taken from the main branch, which may be ahead of the {version}
+  wheel. The forward optimizer documented in `docs/OPTIMIZER.md`
+  ships in the bundled wheel (it has since 1.2.0); try it with
+  `examples/03_optimizer_preview.py`. The hand-written benchmark also
+  runs against the {version} wheel.
 - `SHOWCASE.md` references animation files under `docs/assets/` that
   are not in this zip (they would add tens of megabytes). Only the
   hand-written benchmark chart is included. View the rest online:
@@ -381,8 +381,8 @@ def build(version, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--version", default="1.2.0",
-                        help="released version to bundle (default 1.2.0)")
+    parser.add_argument("--version", default="1.2.1",
+                        help="released version to bundle (default 1.2.1)")
     parser.add_argument("--output", default=None,
                         help="zip path (default: "
                              "copperhead-<version>-bundle.zip in cwd)")

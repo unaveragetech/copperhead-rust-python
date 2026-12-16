@@ -1,5 +1,58 @@
 # Changelog
 
+## 1.2.1 — 2026-12-16
+
+Correctness fixes for the forward optimizer, from independent review of
+1.2.0. The optimizer itself is unchanged in scope; these close
+silently-wrong and silently-falling-back paths.
+
+### Fixed
+- **Dead-store elimination across branches (critical).** DCE treated a
+  conditional assignment as killing an earlier store:
+  `x = 10; if b { x = 20; } return x` optimized to return `0` for
+  `b=False`. Liveness is now control-flow aware: a store is removed
+  only when overwritten on every execution path before any read (no
+  branch/loop/block boundary between the stores), or never read again
+  on any path including loop back-edges. Regression tests cover the
+  branch, nested-loop, if/else, loop-carried, and try/except shapes.
+- **Dead-initialiser removal deleting loop resets.** A per-iteration
+  reset matching the declaration literal (e.g. `hgt = 0.0` inside a
+  loop) was removed, so the variable accumulated across iterations.
+  Resets inside a loop the declaration sits outside are now kept.
+- **CSE hoisting a nested loop variable.** Loop-invariant hoisting only
+  checked the outer loop's header/assignments, so `(k as f64)` was
+  hoisted above the loop that binds `k`. Shadowing `let`/`for`
+  bindings, compound assignment, and `&mut` capture in the loop body
+  now disqualify a candidate. Together with the reset fix, the Ocean
+  gallery function now optimizes and verifies instead of falling back.
+- **Sieve candidate did not compile.** Bounds elision emitted
+  `unsafe { *v.get_unchecked_mut(i) } = x`; an unsafe block is not a
+  place expression. Now emits `*unsafe { v.get_unchecked_mut(i) } = x`,
+  and a test asserts the optimized sieve build is actually accepted,
+  not silently replaced by the plain build.
+- **Export verification without Cargo.** `copperhead optimize
+  --export-rust` now falls back to compiling the library and
+  equivalence tests directly with `rustc` when Cargo is absent, and
+  reports `rustc_test_returncode`; previously the report had no
+  return-code key and the export test raised `KeyError` on
+  rustc-only installs.
+- **Bundle README** no longer claims the optimizer is missing from the
+  bundled wheel (it ships since 1.2.0).
+
+### Added
+- **Branch-aware differential verification.** The optimized candidate
+  is checked against the plain build on the first call's arguments
+  plus synthesized probes (bool flips, sign-preserving shrunk ints,
+  truncated containers; `optimizer.probe_inputs`), with a timeout so a
+  non-terminating probe is a verification failure, not a hang.
+  Sample-only checking is what let the branch bug through.
+- **Per-transform rollback.** If the full candidate fails to compile or
+  verify, transforms are re-accepted greedily in level order and only
+  the responsible transform is dropped (named in `explain(...)`),
+  instead of discarding the whole optimization.
+- Branchy differential fuzz tests (conditional stores, loop-carried
+  values, both branch outcomes, True first).
+
 ## 1.2.0 — 2026-12-16
 
 ### Added

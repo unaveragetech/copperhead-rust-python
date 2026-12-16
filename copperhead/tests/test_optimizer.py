@@ -473,8 +473,225 @@ def test_export_project(tmp_path):
     assert "cp_entry" not in rust
     report = json.loads((out / "optimization-report.json").read_text())
     assert report["level"] == 5
-    assert report["verified"]["cargo_test_returncode"] == 0
+    # Cargo when present, direct rustc equivalence run otherwise --
+    # never a KeyError on a rustc-only install.
+    verified = report["verified"]
+    if "cargo_test_returncode" in verified:
+        assert verified["cargo_test_returncode"] == 0
+    else:
+        assert verified["rustc_test_returncode"] == 0
     bench = json.loads((out / "benchmark-results.json").read_text())
     assert bench["results"]
     tests = (out / "equivalence-tests.rs").read_text()
     assert "equivalence_calculate" in tests
+
+
+# ---------------------------------------------------------------------------
+# Control-flow liveness regressions (1.2.0 dead-store bug)
+# ---------------------------------------------------------------------------
+
+def test_dead_store_across_branch_not_eliminated():
+    # The release-blocking 1.2.0 bug: DCE removed x = 10 because the
+    # next textual occurrence was the conditional x = 20, so
+    # branch(False) silently returned 0.  First call is True on
+    # purpose: sample-only verification passed this.
+    def branch(b):
+        x = 10
+        if b:
+            x = 20
+        return x
+
+    for level in (1, 2, 3, 4, 5):
+        jf = cp.jit(branch, optimize=level)
+        assert jf(True) == 20
+        assert jf(False) == 10
+        assert jf.native_calls == 2
+
+
+def test_dead_store_nested_loop_and_if_else():
+    def nested(n, b):
+        x = 7
+        for i in range(n):
+            for j in range(n):
+                if b:
+                    x = i + j
+        return x
+
+    def if_else(b):
+        x = 1
+        if b:
+            x = 2
+        else:
+            x = 3
+        return x
+
+    def loop_carried(n):
+        # x read at the top of the next iteration: the store at the
+        # bottom is live via the back-edge.
+        x = 0
+        total = 0
+        for i in range(n):
+            total += x
+            x = i + 1
+        return total
+
+    def loop_reset(n):
+        # Redundant-looking reset inside the loop is a real reset on
+        # every iteration after the first.
+        x = 0
+        total = 0
+        for i in range(n):
+            x = 0
+            x = x + i
+            total += x
+        return total
+
+    check(cp.jit(nested, optimize="forward"),
+          [(3, True), (3, False), (0, True), (0, False), (1, False)])
+    check(cp.jit(if_else, optimize="forward"), [(True,), (False,)])
+    check(cp.jit(loop_carried, optimize="forward"),
+          [(0,), (1,), (5,), (10,)])
+    check(cp.jit(loop_reset, optimize="forward"), [(0,), (1,), (5,)])
+
+
+def test_dead_store_try_except_paths():
+    def guarded(n):
+        x = 10
+        try:
+            x = 100 // n
+        except ZeroDivisionError:
+            pass
+        return x
+
+    def guarded2(n):
+        x = 10
+        y = 0
+        try:
+            y = 100 // n
+            x = 20
+        except ZeroDivisionError:
+            y = -1
+        return x + y
+
+    check(cp.jit(guarded, optimize="forward"), [(2,), (0,), (-3,)])
+    check(cp.jit(guarded2, optimize="forward"), [(2,), (0,)])
+
+
+def test_probe_inputs_flip_branches():
+    from copperhead.optimizer import probe_inputs
+    probes = probe_inputs((True, 100, [1, 2, 3, 4]))
+    assert (False, 100, [1, 2, 3, 4]) in probes
+    assert any(p[1] == 0 for p in probes)
+    assert any(p[2] == [1] for p in probes)
+    # Sign-preserving shrink: a negative countdown is never sent
+    # positive, and vice versa.
+    assert all(p[0] <= 0 for p in probe_inputs((-50,)))
+    assert len(probes) <= 16
+
+
+def test_branchy_differential_fuzz():
+    # Random branchy functions: conditional stores, loop-carried
+    # values, early returns -- the shape textual transforms get wrong.
+    rng = random.Random(20261217)
+
+    def make_fn(seed):
+        r = random.Random(seed)
+        a, b, c, d = (r.randrange(-20, 20) for _ in range(4))
+
+        def fn(n, flag):
+            x = a
+            total = 0
+            for i in range(n):
+                if flag:
+                    x = i + b
+                if i % 3 == 0:
+                    total += x
+                else:
+                    x = c
+                if i == d:
+                    total += 1
+            if flag:
+                total += x
+            return total
+
+        return fn
+
+    for seed in range(12):
+        fn = make_fn(seed)
+        jf = cp.jit(fn, optimize="forward")
+        cases = [(rng.randrange(0, 12), rng.random() < 0.5)
+                 for _ in range(30)]
+        # Ensure both branch outcomes run, True first.
+        cases = [(5, True), (5, False)] + cases
+        mismatches = differential_check(fn, jf, cases)
+        assert mismatches == [], (seed, mismatches[:3])
+
+
+def test_sieve_optimized_build_actually_accepted():
+    # 1.2.0 bounds_elision emitted `unsafe { *v.get_unchecked_mut(i) } = x`,
+    # which does not compile (unsafe block is not a place expression);
+    # the candidate silently fell back to plain.  Assert acceptance,
+    # not just correct results.
+    jf = cp.jit(sieve, optimize="forward")
+    assert jf(100) == 25
+    assert jf(1000) == 168
+    assert "differential check vs plain build: passed" in jf.explain(100)
+
+
+def test_ocean_minimal_regressions():
+    # The two independent Ocean miscompilations: CSE hoisting a cast of
+    # a nested loop variable, and dead-initialiser removal deleting a
+    # per-iteration reset.
+    def cse_bug(n):
+        total = 0.0
+        for i in range(n):
+            for k in range(12):
+                a = k * 0.52
+                total += a + k * 0.8
+        return total
+
+    def reset_bug(n):
+        total = 0.0
+        for i in range(n):
+            hgt = 0.0
+            for k in range(12):
+                hgt += 1.0
+            total += hgt
+        return total
+
+    for fn in (cse_bug, reset_bug):
+        jf = cp.jit(fn, optimize="forward")
+        check(jf, [(0,), (1,), (3,), (7,)])
+        assert "differential check vs plain build: passed" in jf.explain(3), \
+            jf.explain(3)
+
+
+def test_per_transform_rollback_isolates_bad_transform(monkeypatch):
+    # Inject a broken transform; the candidate must fail verification,
+    # roll back only that transform, and keep the rest -- not discard
+    # the whole optimization or, worse, accept the wrong result.
+    import copperhead.optimizer as opt
+
+    original = opt._TRANSFORMS["const_propagation"]
+
+    def broken(src):
+        new, count, note = original(src)
+        if "20i64" in new:
+            return new.replace("20i64", "21i64"), count + 1, note
+        return new, count, note
+
+    monkeypatch.setitem(opt._TRANSFORMS, "const_propagation", broken)
+
+    def branch(b):
+        x = 10
+        if b:
+            x = 20
+        return x
+
+    jf = cp.jit(branch, optimize="forward")
+    assert jf(True) == 20
+    assert jf(False) == 10
+    report = jf._optimizer_report
+    assert report.verified is True
+    assert "const_propagation" in report.dropped
+    assert "rolled back" in jf.explain(True)

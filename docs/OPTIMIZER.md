@@ -96,12 +96,24 @@ Key design points:
   every candidate on the first call would cost more than it saves.
 - **Verification and fallback.** On the first call, the optimized build
   is differentially checked against the plain build on that call's
-  arguments (deep-copied for each): exact value including float
-  representation, error code, generator yields, and container copybacks.
-  Read-only containers must additionally show an unchanged copyback in the
-  plain build. Any mismatch or optimized-build failure discards the
-  candidate and uses the plain build. Eager compilation without sample
-  arguments relies on the proof-guarded transformations alone.
+  arguments (deep-copied for each) **plus branch-aware probe variants**
+  derived from them: every bool flipped, ints shrunk toward zero with
+  their sign kept, truncated containers (see `optimizer.probe_inputs`).
+  Sample-only checking missed alternate paths -- 1.2.0 shipped a
+  dead-store bug that passed `branch(True)` and silently broke
+  `branch(False)`; the probes exist so that class of bug is caught
+  before the candidate is accepted. Comparison is exact: value
+  including float representation, error code, generator yields, and
+  container copybacks. Read-only containers must additionally show an
+  unchanged copyback in the plain build. A probe that does not
+  terminate within the timeout counts as a verification failure.
+- **Per-transform rollback.** If the full candidate fails to compile or
+  verify, transforms are re-accepted greedily in level order, each kept
+  only if the cumulative candidate still compiles and verifies. One bad
+  transform therefore does not discard the rest; the dropped transforms
+  are named in `explain(...)`. Only if nothing survives is the plain
+  build used. Eager compilation without sample arguments relies on the
+  proof-guarded transformations plus compile success.
 - **Cache key.** Optimized builds are cached under a key that includes
   the optimizer version and a fingerprint of the settings (level,
   permission flags, beam width, enabled set, objective weights), so
@@ -224,8 +236,11 @@ Literal folding, redundant cast/parenthesis removal, `len()` spelling
 simplification, dead initialisers, and unreachable trailing `Err(1)`
 removal.
 *Safety:* each rewrite is a syntactic identity in Rust. Dead-initialiser
-removal requires the same literal to be re-assigned before any read.
-Call-argument parentheses are never stripped.
+removal requires the same literal to be re-assigned before any read, and
+never removes a reset inside a loop the declaration sits outside (a
+later statement in the loop may modify the variable before the next
+iteration reaches the reset). Call-argument parentheses are never
+stripped.
 
 ### `depth_param_elision`
 Removes the generated `__d` recursion-depth parameter and its guard when
@@ -251,11 +266,18 @@ bandwidth. Bool narrowing is strict and fires rarely.
 
 ### `dce`
 Dead declaration and dead store elimination.
-*Safety:* only unused declarations with literal initialisers, and stores
-with pure right-hand sides and no later read before reassignment or
-function end. Calls, `?` expressions, and parameter stores are never
-removed. A store whose next assignment reads the old value
-(`state = f(state)`) is live and is kept.
+*Safety:* control-flow-aware liveness. A store is removed only when it
+is overwritten on **every** execution path before any read -- the
+reassigning statement must be reachable from the store with no branch,
+loop, or block boundary in between -- or when it is never read again on
+any path, loop back-edges included (so stores inside loops are kept
+unless a straight-line reassignment kills them). Textual "next
+occurrence is an assignment" is not sufficient: in
+`x = 10; if b { x = 20; } return x;` the conditional assignment does
+not kill `x = 10`. Only pure right-hand sides qualify; calls, `?`,
+indexing, division, and parameter stores are never removed. A store
+whose next assignment reads the old value (`state = f(state)`) is live
+and is kept.
 
 ### `cse_hoisting`
 Common-subexpression elimination and loop-invariant hoisting for pure
@@ -263,9 +285,10 @@ integer/length/cast expressions (`vec.len()`, integer multiply/add,
 index arithmetic `i * n + j`, `x as f64` casts), named `shared_N` after
 renaming.
 *Safety:* candidates are pure and side-effect free. An invariant is
-hoisted only when its variables are not assigned or mutated in the loop
-and it does not depend on the loop variable. Float arithmetic is never
-commoned across occurrences, to avoid reassociation.
+hoisted only when its variables are not assigned, compound-assigned,
+shadowed by a `let`/`for` binding, captured by `&mut`, or mutated in
+the loop, and it does not depend on the loop variable. Float arithmetic
+is never commoned across occurrences, to avoid reassociation.
 
 ### `readonly_slice`
 A read-only list parameter `&mut Vec<T>` becomes `&[T]`.
@@ -485,9 +508,11 @@ Correctness evidence in the test suite
 
 ## Limitations
 
-- First-call differential verification checks one argument set. It is a
-  bug net over proof-guarded transformations, not a proof of equivalence
-  for all inputs.
+- First-call differential verification checks the sample plus synthesized
+  branch probes. Probes cannot reach branches guarded by values unrelated
+  to the sample (a magic constant, one element deep in a long list), so
+  it remains a bug net over proof-guarded transformations, not a proof
+  of equivalence for all inputs.
 - The analysis is deliberately conservative: pattern-bound variables,
   closure parameters, match bindings, and uncaptured assignment targets
   are treated as unknown unless bounded by a guard or allocation

@@ -84,10 +84,13 @@ def main(argv=None) -> int:
             print(f"warning: {warning}")
         print(f"exported standalone Rust project to {args.out}/")
         verified = report.get("verified") or {}
-        if "cargo_test_returncode" in verified:
-            rc = verified["cargo_test_returncode"]
-            print(f"cargo test: {'passed' if rc == 0 else 'FAILED'}")
-            return 0 if rc == 0 else 1
+        for key, label in (("cargo_test_returncode", "cargo test"),
+                           ("rustc_test_returncode",
+                            "equivalence tests (rustc, no cargo)")):
+            if key in verified:
+                rc = verified[key]
+                print(f"{label}: {'passed' if rc == 0 else 'FAILED'}")
+                return 0 if rc == 0 else 1
         return 0
     if args.cmd == "doctor":
         ok = rust_available()
