@@ -431,3 +431,48 @@ native compilation.
 
 *Measured, not marketed: every number here reproduces with
 `python benchmarks/showcase.py --charts`.*
+
+<!-- GALLERY:START -->
+## Comparison gallery — five animations, one function each
+
+**[▶ Open the gallery](https://unaveragetech.github.io/copperhead-rust-python/gallery.html)**
+— every animation below races CPython against the same function under `@cp.jit`,
+with a live code-execution trace showing where each side is in the program.
+Sampled frames verified exactly equal; fps measured over
+20 CPython / 90 Copperhead frames each
+(Python 3.12.3).
+
+| Animation | CPython | Copperhead | Speed-up |
+|---|---|---|---|
+| [Galaxy — 1,100-body gravity](https://unaveragetech.github.io/copperhead-rust-python/compare-galaxy.html) | 286 ms (3.5 fps) | 14.5 ms (69 fps) | **20×** |
+| [Raytracer — spheres, shadows, reflections](https://unaveragetech.github.io/copperhead-rust-python/compare-raytrace.html) | 127 ms (7.9 fps) | 8.0 ms (124 fps) | **16×** |
+| [Caustics — iterated domain folding](https://unaveragetech.github.io/copperhead-rust-python/compare-plasma.html) | 169 ms (5.9 fps) | 19.5 ms (51 fps) | **9×** |
+| [Reaction–diffusion — Gray–Scott](https://unaveragetech.github.io/copperhead-rust-python/compare-grayscott.html) | 219 ms (4.6 fps) | 7.4 ms (136 fps) | **30×** |
+| [Mandelbrot zoom](https://unaveragetech.github.io/copperhead-rust-python/realtime.html) | 992 ms (1.0 fps) | 25.2 ms (40 fps) | **39×** |
+
+### Galaxy — 1,100-body gravity
+
+Every star pulls on every other star: 1.21M pairwise gravity interactions per frame, plus decaying light trails. [▶ Watch with code trace](https://unaveragetech.github.io/copperhead-rust-python/compare-galaxy.html)
+
+![Galaxy — 1,100-body gravity race](docs/assets/galaxy-race.gif)
+
+### Raytracer — spheres, shadows, reflections
+
+224×168 rays per frame, 5 spheres, shadow ray per hit, up to 3 reflection bounces, orbiting camera and light. [▶ Watch with code trace](https://unaveragetech.github.io/copperhead-rust-python/compare-raytrace.html)
+
+![Raytracer — spheres, shadows, reflections race](docs/assets/raytrace-race.gif)
+
+### Caustics — iterated domain folding
+
+208×156 pixels, each folded through a kaleidoscope caustics iteration 9 times, plus travelling wave interference. [▶ Watch with code trace](https://unaveragetech.github.io/copperhead-rust-python/compare-plasma.html)
+
+![Caustics — iterated domain folding race](docs/assets/plasma-race.gif)
+
+### Reaction–diffusion — Gray–Scott
+
+144×108 chemical grid, 14 solver steps per frame: two diffusing species reacting into living coral patterns. [▶ Watch with code trace](https://unaveragetech.github.io/copperhead-rust-python/compare-grayscott.html)
+
+![Reaction–diffusion — Gray–Scott race](docs/assets/grayscott-race.gif)
+
+Regenerate everything with `python benchmarks/gallery_showcase.py`.
+<!-- GALLERY:END -->

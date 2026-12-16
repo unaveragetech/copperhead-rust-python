@@ -48,7 +48,7 @@ Speed-ups depend on the workload; code dominated by calls into other libraries w
 
 ![Real-time race: CPython vs Copperhead](docs/assets/realtime-race.gif)
 
-**[▶ Watch the animation live](https://unaveragetech.github.io/copperhead-rust-python/realtime.html)** · **[▶ Side-by-side execution viewer](https://unaveragetech.github.io/copperhead-rust-python/viewer.html)** — watch both execute, read the generated Rust.
+**[▶ Watch the animation live](https://unaveragetech.github.io/copperhead-rust-python/realtime.html)** · **[▶ Comparison gallery](https://unaveragetech.github.io/copperhead-rust-python/gallery.html)** · **[▶ Side-by-side execution viewer](https://unaveragetech.github.io/copperhead-rust-python/viewer.html)** — watch both execute, read the generated Rust.
 
 ## 🚀 Quick start
 

@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Copperhead — comparison gallery</title>
+<style>
+ body{background:#0a0a10;color:#fff4d6;font-family:system-ui,sans-serif;margin:0;padding:24px;text-align:center}
+ h1{margin:.2em 0}.sub{color:#9696a5;max-width:820px;margin:0 auto 22px;line-height:1.5}
+ .grid{display:flex;gap:18px;justify-content:center;flex-wrap:wrap;max-width:1180px;margin:0 auto}
+ .card{background:#12121c;border:1px solid #2a2a3a;border-radius:14px;padding:14px;width:520px;text-align:left}
+ .card img{width:100%;border-radius:8px}
+ .card h2{margin:10px 0 4px;font-size:19px}
+ .card p{color:#9696a5;line-height:1.45;margin:4px 0 10px}
+ .badge{display:inline-block;background:#22222f;border-radius:999px;padding:3px 12px;margin-right:6px;
+   font-variant-numeric:tabular-nums;font-size:13px}
+ .badge.hot{background:#f09c48;color:#1a1005;font-weight:800}
+ a{color:#f09c48;text-decoration:none}.card a:hover{text-decoration:underline}
+</style></head><body>
+<h1>🐍 Copperhead — comparison gallery</h1>
+<p class="sub">Five heavy animations, each one Python function computed frame by frame —
+unchanged in CPython and under <code>@cp.jit</code>, sampled frames verified exactly equal.
+Open one to watch both sides race with a live code-execution trace.</p>
+<div class="grid"><div class="card"><a href="compare-galaxy.html"><img src="assets/galaxy-race.gif" alt="Galaxy — 1,100-body gravity race"></a><h2><a href="compare-galaxy.html">Galaxy — 1,100-body gravity</a></h2><p>Every star pulls on every other star: 1.21M pairwise gravity interactions per frame, plus decaying light trails.</p><span class="badge">CPython 3.5 fps</span><span class="badge">Copperhead 69 fps</span><span class="badge hot">20× faster</span></div>
+<div class="card"><a href="compare-raytrace.html"><img src="assets/raytrace-race.gif" alt="Raytracer — spheres, shadows, reflections race"></a><h2><a href="compare-raytrace.html">Raytracer — spheres, shadows, reflections</a></h2><p>224×168 rays per frame, 5 spheres, shadow ray per hit, up to 3 reflection bounces, orbiting camera and light.</p><span class="badge">CPython 7.9 fps</span><span class="badge">Copperhead 124 fps</span><span class="badge hot">16× faster</span></div>
+<div class="card"><a href="compare-plasma.html"><img src="assets/plasma-race.gif" alt="Caustics — iterated domain folding race"></a><h2><a href="compare-plasma.html">Caustics — iterated domain folding</a></h2><p>208×156 pixels, each folded through a kaleidoscope caustics iteration 9 times, plus travelling wave interference.</p><span class="badge">CPython 5.9 fps</span><span class="badge">Copperhead 51 fps</span><span class="badge hot">9× faster</span></div>
+<div class="card"><a href="compare-grayscott.html"><img src="assets/grayscott-race.gif" alt="Reaction–diffusion — Gray–Scott race"></a><h2><a href="compare-grayscott.html">Reaction–diffusion — Gray–Scott</a></h2><p>144×108 chemical grid, 14 solver steps per frame: two diffusing species reacting into living coral patterns.</p><span class="badge">CPython 4.6 fps</span><span class="badge">Copperhead 136 fps</span><span class="badge hot">30× faster</span></div>
+<div class="card"><a href="realtime.html"><img src="assets/realtime-race.gif" alt="Mandelbrot zoom — orbit trap + waves race"></a><h2><a href="realtime.html">Mandelbrot zoom — orbit trap + waves</a></h2><p>Morphing Mandelbrot zoom through Seahorse Valley, up to 220 iterations per pixel per frame.</p><span class="badge">CPython 1.0 fps</span><span class="badge">Copperhead 40 fps</span><span class="badge hot">39× faster</span></div></div>
+<p class="sub" style="margin-top:26px"><a href="viewer.html">Side-by-side execution viewer</a> ·
+<a href="https://github.com/unaveragetech/copperhead-rust-python/blob/main/SHOWCASE.md">Showcase</a> ·
+<a href="https://pypi.org/project/copperhead-rust-python/">PyPI</a></p>
+</body></html>
