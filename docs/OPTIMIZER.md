@@ -97,11 +97,17 @@ Key design points:
 - **Verification and fallback.** On the first call, the optimized build
   is differentially checked against the plain build on that call's
   arguments (deep-copied for each) **plus branch-aware probe variants**
-  derived from them: magic constants extracted from the AST (every
-  literal compared against a parameter -- `==`/`!=`/`<`/`<=`/`>`/`>=`,
-  `in`-literals, match cases, `xs[k] == c`, linear forms like
-  `x + 1 == 12345` solved exactly -- hit exactly with +/-1 / nextafter
-  neighbours), every bool flipped, ints shrunk toward zero with
+  derived from them: comparison boundaries extracted from the AST
+  and hit exactly with +/-1 / nextafter neighbours. Boundaries may
+  be literals, folded globals/closure values, simple local
+  definitions, arithmetic over those, safe constant calls
+  (allowlisted builtins and pure-looking user functions evaluated
+  with a timeout; impure/unresolvable calls are never evaluated),
+  linear forms in one or more parameters (`x + 1 == 12345`,
+  `x + y == LIMIT` solved against the sample), `in` collections,
+  match patterns, and element paths deep in containers
+  (`xs[i][j] == c`, `d["k"] == c`). Int boundaries span the full
+  i64 range. Plus every bool flipped, ints shrunk toward zero with
   their sign kept, truncated containers (see `optimizer.probe_inputs`).
   Sample-only checking missed alternate paths -- 1.2.0 shipped a
   dead-store bug that passed `branch(True)` and silently broke
@@ -177,8 +183,12 @@ parameter annotations/defaults (`int`/`float`/`bool`/`str`/`bytes`,
 and runs the same verification against them.
 `@cp.jit(eager=True)` does the same at decoration time. A parameter
 that can be neither annotated nor defaulted into a sample raises
-`cp.Unsupported` naming it and telling you to pass `sample_args=` --
-eager compilation is never silently unverified.
+`cp.Unsupported` naming it, with a concrete annotation/sample_args
+example -- eager compilation is never silently unverified. Functions
+with no retrievable source (REPL/`-c`/`exec`) run as plain Python;
+`explain()` says why, reports any bytecode comparison constants it
+found, and states that Copperhead never silently compiles from
+bytecode (the translator needs source AST).
 
 ## Levels
 
@@ -537,6 +547,22 @@ unchanged within noise — fib measured 0.96x, i.e. no improvement. The
 source reduction is consistent everywhere: roughly 800 lines and 70
 helpers down to a few dozen lines and a handful of helpers.
 
+Extended benchmark (2026-12-16): 17 workloads — original showcase
+seven plus branchy, string, dict, nested loops, recursion,
+sorting/searching, matrix, parsing, optimizer/list and
+optimizer/algorithm — plain vs forward L1/L4/L5 vs hand-written Rust,
+median-of-9 native / median-of-3 CPython, interleaved, every column
+verified equal (Python 3.12.3, rustc 1.100.1, Linux x86_64, AMD
+EPYC 9D25). Plain median 60% of hand-written speed, forward L4
+median 62%. Forward L4 vs plain highlights: Monte Carlo 3.24x
+(31% -> 100% of hand-written), series sum 294x (O(1) substitution),
+matrix stats 1.20x, dict counter 1.04x; honest regressions:
+insertion sort 0.65x, Mandelbrot 0.93x. String checksum (10% of
+hand-written) and parse-ints (5%) remain the weakest shapes —
+code-point string representation vs byte scanning. Full table:
+`benchmarks/handwritten/RESULTS.md`
+(`python benchmarks/handwritten/bench.py`).
+
 Correctness evidence in the test suite
 (`copperhead/tests/test_optimizer.py`, 24 tests):
 
@@ -559,16 +585,20 @@ Correctness evidence in the test suite
 ## Limitations
 
 - Differential verification checks the sample plus synthesized branch
-  probes, including magic constants extracted from the AST. Constants
-  computed at runtime (globals, calls, arithmetic on two variables),
-  branches on derived state deep in a container, and int magic
-  constants beyond 2,000,000 (skipped so a probe cannot become a huge
-  loop) remain unreachable, so it is a bug net over proof-guarded
-  transformations, not a proof of equivalence for all inputs.
+  probes, including folded runtime constants, multi-variable linear
+  boundaries, deep container paths, and full-i64-range int
+  boundaries. What remains unreachable: constants behind impure or
+  unresolvable calls (never evaluated), branches on state derived
+  through unsupported operations, and container paths absent from
+  the sample. It is a bug net over proof-guarded transformations,
+  not a proof of equivalence for all inputs.
 - Eager compilation needs either `sample_args=` or parameters that can
   be annotated/defaulted into samples; otherwise it raises
-  `cp.Unsupported` naming the parameters instead of compiling
-  unverified. Functions with no source (REPL/`-c`) run as plain Python.
+  `cp.Unsupported` naming the parameters (with a concrete example)
+  instead of compiling unverified — by design. Functions with no
+  source (REPL/`-c`/`exec`) run as plain Python; `explain()` reports
+  the reason and any bytecode comparison constants, and Copperhead
+  never silently compiles from bytecode.
 - The analysis is deliberately conservative: pattern-bound variables,
   closure parameters, match bindings, and uncaptured assignment targets
   are treated as unknown unless bounded by a guard or allocation

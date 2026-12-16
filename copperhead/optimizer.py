@@ -39,7 +39,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-OPTIMIZER_VERSION = "3"
+OPTIMIZER_VERSION = "4"
 
 MIN_I64 = -(2 ** 63)
 MAX_I64 = 2 ** 63 - 1
@@ -2570,20 +2570,29 @@ def differential_check(reference: Callable, candidate: Callable,
     return mismatches
 
 
-# Magic-constant probing: branches guarded by a literal the sample does
-# not hit (``if x == 12345:``) were unreachable by sample-derived probes.
-# The constants are right there in the AST, so extract them and aim
-# probes at them.  Bounded: at most _MAGIC_PROBE_CAP magic probes, and
-# int constants beyond _MAGIC_INT_CAP are skipped (a probe must not turn
-# verification into a billion-iteration loop; the caller's timeout is
-# the backstop, this cap keeps it from firing spuriously).
+# Magic-constant probing: branches guarded by a value the sample does
+# not hit (``if x == 12345:``) were unreachable by sample-derived
+# probes.  Extract comparison boundaries from the AST and aim probes
+# at them.  This includes literals, folded globals/closure values and
+# simple local definitions, safe constant calls, linear expressions in
+# one or more parameters (``x + y == LIMIT``), and element paths deep
+# in containers (``xs[0][1] == c``, ``d["k"]["n"] == c``).  Bounded:
+# at most _MAGIC_PROBE_CAP magic probes.  Int boundaries are accepted
+# across the whole i64 range (a 10**9 probe is just a value; the
+# caller's verification timeout guards against loop-trip explosion).
 _MAGIC_PROBE_CAP = 16
-_MAGIC_INT_CAP = 2_000_000
+_MAGIC_INT_LIMIT = MAX_I64
+_SAFE_BUILTINS = {
+    "abs": abs, "min": min, "max": max, "len": len, "int": int,
+    "float": float, "str": str, "bool": bool, "round": round,
+    "sum": sum,
+}
+_MISSING = object()
 
 
 def _const_value(node):
-    """Literal value of an AST node, or None if not a plain literal.
-    bool is returned as bool (checked before int)."""
+    """Literal scalar value of an AST node, or None if not a plain
+    literal.  bool is returned as bool (checked before int)."""
     if isinstance(node, ast.Constant):
         if type(node.value) in (bool, int, float, str):
             return node.value
@@ -2595,77 +2604,647 @@ def _const_value(node):
     return None
 
 
-def _linear_param(node, params):
-    """(param_index, a, b) if node is a*x + b for a parameter x with
-    small integer a != 0, else None.  Covers x, -x, x +/- c, c - x,
-    c * x, x * c -- enough to solve comparison boundaries exactly."""
-    if isinstance(node, ast.Name) and node.id in params:
-        return (params.index(node.id), 1, 0)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        inner = _linear_param(node.operand, params)
-        if inner is not None:
-            i, a, b = inner
-            return (i, -a, -b)
+def _is_scalar(v) -> bool:
+    return type(v) in (bool, int, float, str)
+
+
+def _bounded_const(v):
+    """Accept folded values only when small enough to probe with."""
+    if type(v) is int:
+        return v if MIN_I64 <= v <= MAX_I64 else _MISSING
+    if type(v) is float:
+        return v if math.isfinite(v) else _MISSING
+    if type(v) is str:
+        return v if len(v) <= 4096 else _MISSING
+    if type(v) is bool:
+        return v
+    if type(v) in (list, tuple, set, frozenset):
+        if len(v) > 256:
+            return _MISSING
+        vals = [_bounded_const(x) for x in v]
+        if any(x is _MISSING for x in vals):
+            return _MISSING
+        return type(v)(vals)
+    if type(v) is dict:
+        if len(v) > 256:
+            return _MISSING
+        out = {}
+        for k, val in v.items():
+            bk, bv = _bounded_const(k), _bounded_const(val)
+            if bk is _MISSING or bv is _MISSING:
+                return _MISSING
+            out[bk] = bv
+        return out
+    return _MISSING
+
+
+def _pure_callable(fn) -> bool:
+    """Conservative purity screen for evaluating a constant call at
+    probe-extraction time.  Only plain Python functions whose bytecode
+    cannot store to globals/attributes/subscripts, import, raise,
+    yield, access attributes/methods, or call anything except a small
+    builtin allowlist (or read scalar globals / closure cells) qualify.
+    Anything else is not evaluated -- documented, never guessed."""
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return False
+    import dis
+    globs = getattr(fn, "__globals__", {}) or {}
+    closure = getattr(fn, "__closure__", None) or ()
+    freevars = code.co_freevars
+    for ins in dis.get_instructions(fn):
+        op = ins.opname
+        if op.startswith(("STORE_GLOBAL", "DELETE_", "IMPORT_",
+                          "STORE_ATTR", "STORE_SUBSCR", "LOAD_ATTR",
+                          "LOAD_METHOD", "YIELD", "RAISE",
+                          "CALL_FUNCTION_EX", "BUILD_CLASS",
+                          "LOAD_BUILD_CLASS", "STORE_DEREF")):
+            return False
+        if op == "LOAD_GLOBAL":
+            name = ins.argval
+            if name in _SAFE_BUILTINS:
+                continue
+            value = globs.get(name, _MISSING)
+            if value is _MISSING or not _is_scalar(value):
+                return False
+        elif op == "LOAD_DEREF":
+            name = ins.argval
+            if name in freevars:
+                idx = freevars.index(name)
+                try:
+                    value = closure[idx].cell_contents
+                except (IndexError, ValueError):
+                    return False
+                if not _is_scalar(value):
+                    return False
+    return True
+
+
+def _eval_safe_call(fn, args, kwargs, cache):
+    """Evaluate an allowlisted builtin or pure-looking user function
+    with folded constant arguments, in a daemon thread with a short
+    timeout.  Returns a bounded scalar/container or _MISSING."""
+    key = (id(fn), repr(args), repr(sorted(kwargs.items())))
+    if key in cache:
+        return cache[key]
+    result = _MISSING
+    if fn in _SAFE_BUILTINS.values() or _pure_callable(fn):
+        import threading
+        outcome = {}
+
+        def run():
+            try:
+                outcome["v"] = fn(*args, **kwargs)
+            except Exception:
+                outcome["v"] = _MISSING
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(timeout=0.25)
+        if "v" in outcome:
+            result = _bounded_const(outcome["v"])
+    cache[key] = result
+    return result
+
+
+class _ProbeAnalysis:
+    """Folded constants + linear forms over parameter atoms.
+
+    An atom is ``("p", index)`` for a scalar parameter or
+    ``("c", index, path)`` for an element deep in a container
+    parameter.  A linear form is ``(coeffs, const)`` meaning
+    ``sum(coeff * atom) + const``.  A representation is one of
+    ``("const", value)``, ``("linear", coeffs, const)`` or
+    ``("ref", index, path)`` (a container parameter / sub-container).
+    Local names may have several representations (one per assignment
+    shape found); variants are capped so extraction stays cheap.
+    """
+
+    def __init__(self, tree, params, globals_=None, closure=None):
+        self.tree = tree
+        self.params = list(params)
+        self.env = dict(globals_ or {})
+        if closure:
+            self.env.update(closure)
+        self.call_cache = {}
+        self.local_defs = {}
+        self._collect_local_defs()
+
+    # -- local definitions -------------------------------------------
+    def _collect_local_defs(self):
+        assigns = []
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                assigns.append((node.targets[0], node.value))
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                assigns.append((node.target, node.value))
+            elif isinstance(node, ast.AugAssign) \
+                    and isinstance(node.target, ast.Name):
+                # x += c  ==  x = x + c for probe purposes.
+                assigns.append((node.target, ast.BinOp(
+                    left=ast.Name(id=node.target.id, ctx=ast.Load()),
+                    op=node.op, right=node.value)))
+        # Each assignment contributes representations; evaluating one
+        # assignment sees every *other* assignment's contribution (so
+        # x = x + 1 uses x's prior form, not its own output, and the
+        # fixed point cannot invent x+2, x+3, ...).  A reassigned
+        # parameter keeps its original atom as one variant, since
+        # comparisons before the assignment see the original value.
+        contributions = [[] for _ in assigns]
+
+        def rebuild(exclude=None):
+            self.local_defs = {}
+            for target, _value in assigns:
+                if isinstance(target, ast.Name) and target.id in self.params:
+                    idx = self.params.index(target.id)
+                    self.local_defs.setdefault(target.id, [
+                        ("linear", ((("p", idx), 1),), 0),
+                        ("ref", idx, ())])
+            for i, pairs in enumerate(contributions):
+                if i == exclude:
+                    continue
+                for name, rep in pairs:
+                    bucket = self.local_defs.setdefault(name, [])
+                    if rep not in bucket and len(bucket) < 8:
+                        bucket.append(rep)
+
+        for _ in range(4):
+            changed = False
+            for i, (target, value) in enumerate(assigns):
+                rebuild(exclude=i)
+                pairs = []
+                if isinstance(target, ast.Name):
+                    pairs = [(target.id, r)
+                             for r in self.representations(value)]
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    for v in self.fold_variants(value):
+                        if type(v) in (list, tuple) \
+                                and len(v) == len(target.elts):
+                            for elt, item in zip(target.elts, v):
+                                if isinstance(elt, ast.Name):
+                                    pairs.append((elt.id, ("const", item)))
+                if pairs != contributions[i]:
+                    contributions[i] = pairs
+                    changed = True
+            if not changed:
+                break
+        rebuild()
+
+    # -- folding ------------------------------------------------------
+    def fold_variants(self, node, depth=0):
+        """Possible folded constant values of an expression."""
+        if depth > 12:
+            return []
+        out = []
+
+        def add(v):
+            v = _bounded_const(v)
+            if v is not _MISSING and v not in out and len(out) < 8:
+                out.append(v)
+
+        if isinstance(node, ast.Constant):
+            if _is_scalar(node.value) or node.value is None:
+                add(node.value)
+        elif isinstance(node, ast.Name):
+            if node.id in self.local_defs:
+                for rep in self.local_defs[node.id]:
+                    if rep[0] == "const":
+                        add(rep[1])
+            elif node.id not in self.params and node.id in self.env:
+                add(self.env[node.id])
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            combos = [[]]
+            for elt in node.elts:
+                vals = self.fold_variants(elt, depth + 1)
+                if not vals:
+                    combos = []
+                    break
+                combos = [c + [v] for c in combos for v in vals][:8]
+            for combo in combos:
+                try:
+                    add({"List": list, "Tuple": tuple,
+                         "Set": set}[type(node).__name__](combo))
+                except TypeError:
+                    pass
+        elif isinstance(node, ast.Dict):
+            combos = [{}]
+            for k_node, v_node in zip(node.keys, node.values):
+                if k_node is None:
+                    combos = []
+                    break
+                keys = self.fold_variants(k_node, depth + 1)
+                vals = self.fold_variants(v_node, depth + 1)
+                if not keys or not vals:
+                    combos = []
+                    break
+                new = []
+                for base in combos:
+                    for k in keys:
+                        for v in vals:
+                            try:
+                                d = dict(base)
+                                d[k] = v
+                                new.append(d)
+                            except TypeError:
+                                pass
+                combos = new[:8]
+            for combo in combos:
+                add(combo)
+        elif isinstance(node, ast.UnaryOp):
+            for v in self.fold_variants(node.operand, depth + 1):
+                try:
+                    if isinstance(node.op, ast.USub):
+                        add(-v)
+                    elif isinstance(node.op, ast.UAdd):
+                        add(+v)
+                    elif isinstance(node.op, ast.Not):
+                        add(not v)
+                    elif isinstance(node.op, ast.Invert):
+                        add(~v)
+                except Exception:
+                    pass
+        elif isinstance(node, ast.BinOp):
+            for a in self.fold_variants(node.left, depth + 1):
+                for b in self.fold_variants(node.right, depth + 1):
+                    # Guard against huge repeat/power folds.
+                    if isinstance(node.op, ast.Pow) and type(b) is int \
+                            and abs(b) > 64:
+                        continue
+                    if isinstance(node.op, ast.Mult) and (
+                            (type(a) in (str, list, tuple) and type(b) is int
+                             and abs(b) > 256)
+                            or (type(b) in (str, list, tuple)
+                                and type(a) is int and abs(a) > 256)):
+                        continue
+                    try:
+                        add(self._apply_binop(node.op, a, b))
+                    except Exception:
+                        pass
+        elif isinstance(node, ast.BoolOp):
+            vals = [self.fold_variants(v, depth + 1) for v in node.values]
+            if all(vals):
+                combos = [[]]
+                for options in vals:
+                    combos = [c + [v] for c in combos for v in options][:8]
+                for combo in combos:
+                    result = combo[0]
+                    for v in combo[1:]:
+                        result = (result and v) if isinstance(
+                            node.op, ast.And) else (result or v)
+                    add(result)
+        elif isinstance(node, ast.IfExp):
+            for test in self.fold_variants(node.test, depth + 1):
+                branch = node.body if test else node.orelse
+                for v in self.fold_variants(branch, depth + 1):
+                    add(v)
+        elif isinstance(node, ast.Compare):
+            operands = [node.left] + list(node.comparators)
+            combos = [[]]
+            for operand in operands:
+                vals = self.fold_variants(operand, depth + 1)
+                if not vals:
+                    combos = []
+                    break
+                combos = [c + [v] for c in combos for v in vals][:8]
+            for combo in combos:
+                try:
+                    ok = True
+                    for op, a, b in zip(node.ops, combo, combo[1:]):
+                        ok = ok and self._apply_compare(op, a, b)
+                    add(ok)
+                except Exception:
+                    pass
+        elif isinstance(node, ast.Subscript):
+            for base in self.fold_variants(node.value, depth + 1):
+                for key in self.fold_variants(node.slice, depth + 1):
+                    try:
+                        add(base[key])
+                    except Exception:
+                        pass
+        elif isinstance(node, ast.Attribute):
+            # math.pi / math.e style module constants only.
+            if isinstance(node.value, ast.Name):
+                mod = self.env.get(node.value.id)
+                if mod is not None and getattr(mod, "__name__", None) == "math":
+                    value = getattr(mod, node.attr, _MISSING)
+                    if _is_scalar(value):
+                        add(value)
+        elif isinstance(node, ast.Call):
+            fn = _MISSING
+            if isinstance(node.func, ast.Name):
+                if node.func.id in _SAFE_BUILTINS and \
+                        node.func.id not in self.local_defs:
+                    fn = self.env.get(node.func.id,
+                                      _SAFE_BUILTINS[node.func.id])
+                elif node.func.id in self.env:
+                    fn = self.env[node.func.id]
+            if fn is not _MISSING and callable(fn):
+                arg_options = [self.fold_variants(a, depth + 1)
+                               for a in node.args]
+                kw_options = []
+                ok = all(arg_options)
+                for kw in node.keywords:
+                    if kw.arg is None:
+                        ok = False
+                        break
+                    vals = self.fold_variants(kw.value, depth + 1)
+                    if not vals:
+                        ok = False
+                        break
+                    kw_options.append((kw.arg, vals))
+                if ok:
+                    combos = [[]]
+                    for options in arg_options:
+                        combos = [c + [v] for c in combos
+                                  for v in options][:8]
+                    kw_combos = [{}]
+                    for name, options in kw_options:
+                        kw_combos = [dict(base, **{name: v})
+                                     for base in kw_combos
+                                     for v in options][:8]
+                    for args in combos:
+                        for kwargs in kw_combos:
+                            add(_eval_safe_call(fn, tuple(args), kwargs,
+                                                self.call_cache))
+        return out
+
+    @staticmethod
+    def _apply_binop(op, a, b):
+        if isinstance(op, ast.Add):
+            return a + b
+        if isinstance(op, ast.Sub):
+            return a - b
+        if isinstance(op, ast.Mult):
+            return a * b
+        if isinstance(op, ast.Div):
+            return a / b
+        if isinstance(op, ast.FloorDiv):
+            return a // b
+        if isinstance(op, ast.Mod):
+            return a % b
+        if isinstance(op, ast.Pow):
+            return a ** b
+        if isinstance(op, ast.BitOr):
+            return a | b
+        if isinstance(op, ast.BitAnd):
+            return a & b
+        if isinstance(op, ast.BitXor):
+            return a ^ b
+        if isinstance(op, ast.LShift):
+            if type(b) is int and abs(b) > 128:
+                raise ValueError("shift too large")
+            return a << b
+        if isinstance(op, ast.RShift):
+            return a >> b
+        raise ValueError("unsupported operator")
+
+    @staticmethod
+    def _apply_compare(op, a, b):
+        if isinstance(op, ast.Eq):
+            return a == b
+        if isinstance(op, ast.NotEq):
+            return a != b
+        if isinstance(op, ast.Lt):
+            return a < b
+        if isinstance(op, ast.LtE):
+            return a <= b
+        if isinstance(op, ast.Gt):
+            return a > b
+        if isinstance(op, ast.GtE):
+            return a >= b
+        if isinstance(op, ast.In):
+            return a in b
+        if isinstance(op, ast.NotIn):
+            return a not in b
+        raise ValueError("unsupported comparison")
+
+    # -- representations / linear forms -------------------------------
+    def representations(self, node, depth=0):
+        if depth > 12:
+            return []
+        out = []
+
+        def add(rep):
+            if rep not in out and len(out) < 8:
+                out.append(rep)
+
+        if isinstance(node, ast.Name):
+            if node.id in self.local_defs:
+                for rep in self.local_defs[node.id]:
+                    add(rep)
+                return out
+            if node.id in self.params:
+                idx = self.params.index(node.id)
+                add(("linear", ( (("p", idx), 1), ), 0))
+                add(("ref", idx, ()))
+                return out
+        if isinstance(node, ast.Subscript):
+            for rep in self.representations(node.value, depth + 1):
+                if rep[0] == "ref":
+                    for key in self.fold_variants(node.slice, depth + 1):
+                        if type(key) in (int, str) and type(key) is not bool:
+                            path = rep[2] + (key,)
+                            if len(path) <= 6:
+                                add(("ref", rep[1], path))
+                                add(("linear",
+                                     ((("c", rep[1], path), 1),), 0))
+            # fall through: a folded container subscript is a const
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            for rep in self.representations(node.operand, depth + 1):
+                if rep[0] == "linear":
+                    add(("linear",
+                         tuple((a, -c) for a, c in rep[1]), -rep[2]))
+        if isinstance(node, ast.BinOp) and isinstance(
+                node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+            lefts = self.representations(node.left, depth + 1)
+            rights = self.representations(node.right, depth + 1)
+            for left in lefts:
+                for right in rights:
+                    combined = self._combine(node.op, left, right)
+                    if combined is not None:
+                        add(combined)
+        if isinstance(node, ast.IfExp):
+            for branch in (node.body, node.orelse):
+                for rep in self.representations(branch, depth + 1):
+                    if rep[0] == "linear":
+                        add(rep)
+        for value in self.fold_variants(node, depth + 1):
+            if _is_scalar(value):
+                add(("const", value))
+        return out
+
+    @staticmethod
+    def _as_linear(rep):
+        if rep[0] == "linear":
+            return dict(rep[1]), rep[2]
+        if rep[0] == "const" and type(rep[1]) in (int, float) \
+                and type(rep[1]) is not bool:
+            return {}, rep[1]
         return None
-    if isinstance(node, ast.BinOp):
-        left = _linear_param(node.left, params)
-        right = _linear_param(node.right, params)
-        lc, rc = _const_value(node.left), _const_value(node.right)
-        if isinstance(node.op, ast.Add):
-            if left is not None and type(rc) in (int, float):
-                return (left[0], left[1], left[2] + rc)
-            if right is not None and type(lc) in (int, float):
-                return (right[0], right[1], right[2] + lc)
-        elif isinstance(node.op, ast.Sub):
-            if left is not None and type(rc) in (int, float):
-                return (left[0], left[1], left[2] - rc)
-            if right is not None and type(lc) in (int, float):
-                return (right[0], -right[1], lc - right[2])
-        elif isinstance(node.op, ast.Mult):
-            if left is not None and type(rc) is int and rc != 0 \
-                    and abs(rc) <= 1000:
-                return (left[0], left[1] * rc, left[2] * rc)
-            if right is not None and type(lc) is int and lc != 0 \
-                    and abs(lc) <= 1000:
-                return (right[0], right[1] * lc, right[2] * lc)
-    return None
+
+    def _combine(self, op, left, right):
+        ll, rr = self._as_linear(left), self._as_linear(right)
+        if ll is None or rr is None:
+            return None
+        (lc, lk), (rc, rk) = ll, rr
+        if isinstance(op, (ast.Add, ast.Sub)):
+            sign = 1 if isinstance(op, ast.Add) else -1
+            coeffs = dict(lc)
+            for atom, coef in rc.items():
+                coeffs[atom] = coeffs.get(atom, 0) + sign * coef
+                if coeffs[atom] == 0:
+                    del coeffs[atom]
+            return ("linear", tuple(sorted(coeffs.items(), key=repr)),
+                    lk + sign * rk)
+        if isinstance(op, ast.Mult):
+            if not lc and type(lk) in (int, float) and abs(lk) <= 100000:
+                return ("linear",
+                        tuple(sorted(((a, c * lk) for a, c in rc.items()),
+                                     key=repr)), rk * lk)
+            if not rc and type(rk) in (int, float) and abs(rk) <= 100000:
+                return ("linear",
+                        tuple(sorted(((a, c * rk) for a, c in lc.items()),
+                                     key=repr)), lk * rk)
+            return None
+        if isinstance(op, ast.Div):
+            if not rc and rk not in (0, 0.0):
+                return ("linear",
+                        tuple(sorted(((a, c / rk) for a, c in lc.items()),
+                                     key=repr)), lk / rk)
+            return None
+        return None
+
+    # -- comparison boundaries ----------------------------------------
+    def constraints(self):
+        """Linear boundary constraints: sum(coeff*atom)+const == 0,
+        plus ("atom_eq", atom, value) for str/bool equality."""
+        out = []
+
+        def record(item):
+            if item not in out and len(out) < 128:
+                out.append(item)
+
+        def record_pair(left_node, right_node):
+            for left in self.representations(left_node):
+                for right in self.representations(right_node):
+                    ll, rr = self._as_linear(left), self._as_linear(right)
+                    if ll is not None and rr is not None:
+                        combined = self._combine(ast.Sub(), left, right)
+                        if combined is not None and combined[1]:
+                            record(("linear", combined[1], combined[2]))
+                        continue
+                    # Single atom vs str/bool constant.
+                    for rep, other in ((left, right), (right, left)):
+                        if rep[0] == "linear" and len(rep[1]) == 1 \
+                                and rep[1][0][1] == 1 and rep[2] == 0 \
+                                and other[0] == "const" \
+                                and type(other[1]) in (str, bool):
+                            record(("atom_eq", rep[1][0][0], other[1]))
+
+        def record_membership(left_node, right_node):
+            containers = self.fold_variants(right_node)
+            if not containers and isinstance(
+                    right_node, (ast.Tuple, ast.List, ast.Set)):
+                containers = [[v for elt in right_node.elts
+                               for v in self.fold_variants(elt)]]
+            for container in containers:
+                if type(container) in (list, tuple, set, frozenset):
+                    for value in container:
+                        if _is_scalar(value):
+                            for rep in self.representations(left_node):
+                                if rep[0] == "linear":
+                                    combined = self._combine(
+                                        ast.Sub(), rep, ("const", value)) \
+                                        if type(value) in (int, float) \
+                                        and type(value) is not bool else None
+                                    if combined is not None and combined[1]:
+                                        record(("linear", combined[1],
+                                                combined[2]))
+                                    elif len(rep[1]) == 1 \
+                                            and rep[1][0][1] == 1 \
+                                            and rep[2] == 0 \
+                                            and type(value) in (str, bool):
+                                        record(("atom_eq", rep[1][0][0],
+                                                value))
+
+        match_type = getattr(ast, "Match", None)
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Compare):
+                operands = [node.left] + list(node.comparators)
+                for op, left, right in zip(node.ops, operands, operands[1:]):
+                    if isinstance(op, (ast.In, ast.NotIn)):
+                        record_membership(left, right)
+                    else:
+                        record_pair(left, right)
+            elif match_type is not None and isinstance(node, match_type):
+                self._record_match(node, record)
+        return out
+
+    def _record_match(self, node, record):
+        subject_reps = self.representations(node.subject)
+
+        def record_value(rep, value):
+            if rep[0] == "linear" and type(value) in (int, float) \
+                    and type(value) is not bool:
+                combined = self._combine(ast.Sub(), rep, ("const", value))
+                if combined is not None and combined[1]:
+                    record(("linear", combined[1], combined[2]))
+            elif rep[0] == "linear" and len(rep[1]) == 1 \
+                    and rep[1][0][1] == 1 and rep[2] == 0 \
+                    and type(value) in (str, bool):
+                record(("atom_eq", rep[1][0][0], value))
+
+        def walk_pattern(rep, pattern):
+            if isinstance(pattern, ast.MatchOr):
+                for sub in pattern.patterns:
+                    walk_pattern(rep, sub)
+            elif isinstance(pattern, ast.MatchValue):
+                for value in self.fold_variants(pattern.value):
+                    record_value(rep, value)
+            elif isinstance(pattern, ast.MatchSingleton):
+                record_value(rep, pattern.value)
+            elif isinstance(pattern, ast.MatchSequence) and rep[0] == "ref":
+                for i, sub in enumerate(pattern.patterns):
+                    if isinstance(sub, ast.MatchStar):
+                        continue
+                    path = rep[2] + (i,)
+                    walk_pattern(("ref", rep[1], path), sub)
+                    walk_pattern(("linear",
+                                  ((("c", rep[1], path), 1),), 0), sub)
+            elif isinstance(pattern, ast.MatchMapping) and rep[0] == "ref":
+                for key_node, sub in zip(pattern.keys, pattern.patterns):
+                    for key in self.fold_variants(key_node):
+                        if type(key) in (int, str):
+                            path = rep[2] + (key,)
+                            walk_pattern(("ref", rep[1], path), sub)
+                            walk_pattern(("linear",
+                                          ((("c", rep[1], path), 1),), 0),
+                                         sub)
+
+        for case in node.cases:
+            for rep in subject_reps:
+                walk_pattern(rep, case.pattern)
 
 
-def _solve_boundary(lin, const):
-    """Parameter values putting a*x + b exactly on const (and, for
-    inexact int division, the two bracketing ints)."""
-    _i, a, b = lin
-    if type(const) is bool:
-        return [const] if a == 1 and b == 0 else []
-    if type(const) is str:
-        return [const] if a == 1 and b == 0 else []
-    if type(const) not in (int, float):
-        return []
-    x = (const - b) / a
-    if type(const) is float or type(b) is float:
-        return [x] if math.isfinite(x) else []
-    if type(const) is int and type(b) is int and (const - b) % a == 0:
-        return [(const - b) // a]
-    if not math.isfinite(x):
-        return []
-    if float(x).is_integer() and abs(x) <= _MAGIC_INT_CAP:
-        return [x]
-    lo = math.floor(x)
-    return [lo, lo + 1] if abs(lo) <= _MAGIC_INT_CAP else [x]
-
-
-def extract_magic_constants(tree, params) -> Dict[int, list]:
-    """Comparison constants from a function AST, mapped to the
+def extract_magic_constants(tree, params, globals=None, closure=None) -> Dict[int, list]:
+    """Comparison boundaries from a function AST, mapped to the
     parameter index they guard: {index: [values...]}.
 
-    Handles ==/!=/</<=/>/>= against a parameter or a linear expression
-    in one (x + 1 == 12345 solves to x = 12344), ``in``/``not in``
-    literal collections, match-case literal patterns, and element
-    comparisons xs[k] == c for small literal k (returned under the
-    container parameter as (position, value) tuples).  Constants
-    computed at runtime (globals, calls, arithmetic on two variables)
-    are not visible here -- that remains a documented limit."""
+    Handles ==/!=/</<=/>/>= against parameters, linear forms in one
+    or more parameters (``x + 1 == 12345``, ``x + y == LIMIT``),
+    ``in`` collections, match-case patterns, and element paths deep
+    in containers (``xs[k] == c`` as ``(k, c)``, ``xs[i][j] == c``
+    as ``((i, j), c)``, ``d["k"] == c`` as ``("k", c)``).  Constants
+    may be literals, folded globals/closure values, simple local
+    definitions, arithmetic over those, or safe constant calls
+    (allowlisted builtins and pure-looking user functions evaluated
+    with a timeout; anything else is not evaluated).  Multi-atom
+    boundaries are reported under the first atom's index as
+    ``("multi", ((index, path, value), ...))`` solved with the other
+    atoms at zero -- probe_inputs solves them against the actual
+    sample instead.  Int boundaries span the full i64 range."""
     params = list(params)
+    analysis = _ProbeAnalysis(tree, params, globals, closure)
     found: Dict[int, list] = {}
 
     def record(idx, value):
@@ -2673,99 +3252,154 @@ def extract_magic_constants(tree, params) -> Dict[int, list]:
         if value not in bucket:
             bucket.append(value)
 
-    def record_pair(expr, const_node):
-        const = _const_value(const_node)
-        if const is None:
-            return
-        lin = _linear_param(expr, params)
-        if lin is not None:
-            for v in _solve_boundary(lin, const):
-                record(lin[0], v)
-            return
-        # xs[k] == c / tup[k] == c with small literal k.
-        if isinstance(expr, ast.Subscript) \
-                and isinstance(expr.value, ast.Name) \
-                and expr.value.id in params:
-            pos = _const_value(expr.slice)
-            if type(pos) is int and 0 <= pos < 64:
-                record(params.index(expr.value.id), (pos, const))
+    def record_atom(atom, value):
+        if atom[0] == "p":
+            record(atom[1], value)
+        else:
+            path = atom[2]
+            record(atom[1], (path[0], value) if len(path) == 1
+                   else (path, value))
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Compare):
-            operands = [node.left] + list(node.comparators)
-            for op, left, right in zip(node.ops, operands, operands[1:]):
-                if isinstance(op, (ast.In, ast.NotIn)):
-                    if isinstance(right, (ast.Tuple, ast.List, ast.Set)):
-                        for elt in right.elts:
-                            record_pair(left, elt)
-                    continue
-                record_pair(left, right)
-                record_pair(right, left)
-        elif isinstance(node, ast.Match):
-            lin = _linear_param(node.subject, params)
-            if lin is None:
+    for constraint in analysis.constraints():
+        if constraint[0] == "atom_eq":
+            record_atom(constraint[1], constraint[2])
+            continue
+        _kind, coeffs, const = constraint
+        if len(coeffs) == 1:
+            atom, coef = coeffs[0]
+            if coef == 0:
                 continue
-            for case in node.cases:
-                patterns = [case.pattern]
-                if isinstance(case.pattern, ast.MatchOr):
-                    patterns = list(case.pattern.patterns)
-                for pat in patterns:
-                    if isinstance(pat, ast.MatchValue):
-                        const = _const_value(pat.value)
-                        if const is not None:
-                            for v in _solve_boundary(lin, const):
-                                record(lin[0], v)
+            value = -const / coef
+            if type(const) is int and type(coef) is int \
+                    and (-const) % coef == 0:
+                value = (-const) // coef
+            if type(value) is int and not (MIN_I64 <= value <= MAX_I64):
+                continue
+            if type(value) is float and not math.isfinite(value):
+                continue
+            record_atom(atom, value)
+        else:
+            solved = []
+            for atom, coef in coeffs:
+                if coef == 0:
+                    continue
+                value = -const / coef
+                if type(const) is int and type(coef) is int \
+                        and (-const) % coef == 0:
+                    value = (-const) // coef
+                path = () if atom[0] == "p" else atom[2]
+                solved.append((atom[1], path, value))
+            if solved:
+                record(solved[0][0], ("multi", tuple(solved)))
     return found
 
 
-def _magic_variants(sample_value, values):
-    """Probe replacements for one argument hitting its magic values:
-    exact value first, then neighbours (int +/-1, float nextafter)
-    so both sides of an inequality boundary are exercised.  Values
-    whose type cannot match the sample argument are skipped."""
+def _atom_sample_value(sample, atom):
+    idx = atom[1]
+    if idx >= len(sample):
+        return _MISSING
+    value = sample[idx]
+    if atom[0] == "p":
+        return value
+    for key in atom[2]:
+        try:
+            if type(value) in (list, tuple) and type(key) is int:
+                value = value[key]
+            elif type(value) is dict:
+                value = value[key]
+            else:
+                return _MISSING
+        except (IndexError, KeyError, TypeError):
+            return _MISSING
+    return value
+
+
+def _set_atom(sample, atom, value):
+    """Deep-copied sample with one atom replaced, or None."""
+    import copy
+    variant = copy.deepcopy(list(sample))
+    idx = atom[1]
+    if idx >= len(variant):
+        return None
+    if atom[0] == "p":
+        variant[idx] = value
+        return variant
+
+    def set_path(container, path):
+        key = path[0]
+        if len(path) == 1:
+            if type(container) is list and type(key) is int \
+                    and -len(container) <= key < len(container):
+                container[key] = value
+                return container
+            if type(container) is tuple and type(key) is int \
+                    and -len(container) <= key < len(container):
+                items = list(container)
+                items[key] = value
+                return tuple(items)
+            if type(container) is dict and key in container:
+                container[key] = value
+                return container
+            return _MISSING
+        if type(container) is list and type(key) is int \
+                and -len(container) <= key < len(container):
+            child = set_path(container[key], path[1:])
+            if child is _MISSING:
+                return _MISSING
+            container[key] = child
+            return container
+        if type(container) is tuple and type(key) is int \
+                and -len(container) <= key < len(container):
+            child = set_path(container[key], path[1:])
+            if child is _MISSING:
+                return _MISSING
+            items = list(container)
+            items[key] = child
+            return tuple(items)
+        if type(container) is dict and key in container:
+            child = set_path(container[key], path[1:])
+            if child is _MISSING:
+                return _MISSING
+            container[key] = child
+            return container
+        return _MISSING
+
+    updated = set_path(variant[idx], atom[2])
+    if updated is _MISSING:
+        return None
+    variant[idx] = updated
+    return variant
+
+
+def _boundary_values(sample_value, exact):
+    """Exact boundary value plus neighbours, typed like the sample."""
     out = []
-    for v in values:
-        if isinstance(v, tuple):  # (position, element value)
-            pos, elem = v
-            if type(sample_value) in (list, tuple) \
-                    and pos < len(sample_value) \
-                    and type(sample_value[pos]) is type(elem) \
-                    or (type(sample_value) in (list, tuple)
-                        and pos < len(sample_value)
-                        and type(sample_value[pos]) in (int, float)
-                        and type(elem) in (int, float)
-                        and type(sample_value[pos]) is not bool
-                        and type(elem) is not bool):
-                for e in _magic_variants(sample_value[pos], [elem]):
-                    variant = list(sample_value)
-                    variant[pos] = e
-                    out.append(type(sample_value)(variant)
-                               if type(sample_value) is tuple else variant)
-            continue
-        if type(sample_value) is bool:
-            if type(v) is bool:
-                out.append(v)
-        elif type(sample_value) is int:
-            if type(v) is bool:
-                continue
-            if type(v) is float:
-                if not v.is_integer():
-                    lo = math.floor(v)
-                    if abs(lo) <= _MAGIC_INT_CAP:
-                        out.extend([lo, lo + 1])
-                    continue
-                v = int(v)
-            if type(v) is int and abs(v) <= _MAGIC_INT_CAP:
-                out.extend([v, v - 1, v + 1])
-        elif type(sample_value) is float:
-            if type(v) in (int, float) and type(v) is not bool \
-                    and math.isfinite(v) and abs(v) <= 1e15:
-                fv = float(v)
-                out.extend([fv, math.nextafter(fv, -math.inf),
-                            math.nextafter(fv, math.inf)])
-        elif type(sample_value) is str:
-            if type(v) is str:
-                out.append(v)
+    if type(sample_value) is bool:
+        if type(exact) is bool:
+            out.append(exact)
+    elif type(sample_value) is int:
+        if type(exact) is bool:
+            return []
+        if type(exact) is int:
+            candidates = [exact, exact - 1, exact + 1]
+        elif type(exact) is float and math.isfinite(exact):
+            if exact.is_integer():
+                candidates = [int(exact), int(exact) - 1, int(exact) + 1]
+            else:
+                lo = math.floor(exact)
+                candidates = [lo, lo + 1]
+        else:
+            return []
+        out = [v for v in candidates if MIN_I64 <= v <= MAX_I64]
+    elif type(sample_value) is float:
+        if type(exact) in (int, float) and type(exact) is not bool \
+                and math.isfinite(exact) and abs(exact) <= 1e308:
+            fv = float(exact)
+            out = [fv, math.nextafter(fv, -math.inf),
+                   math.nextafter(fv, math.inf)]
+    elif type(sample_value) is str:
+        if type(exact) is str:
+            out.append(exact)
     deduped = []
     for v in out:
         if v not in deduped:
@@ -2773,18 +3407,171 @@ def _magic_variants(sample_value, values):
     return deduped
 
 
-def probe_inputs(sample: Sequence, tree=None, params=None) -> List[Tuple]:
+def _magic_probe_variants(sample, tree, params, globals_=None,
+                          closure=None):
+    """Sample variants hitting each comparison boundary exactly
+    (plus neighbours), solving multi-atom constraints against the
+    sample's other atoms."""
+    analysis = _ProbeAnalysis(tree, params, globals_, closure)
+    variants = []
+    for constraint in analysis.constraints():
+        if len(variants) >= _MAGIC_PROBE_CAP:
+            break
+        if constraint[0] == "atom_eq":
+            _kind, atom, value = constraint
+            current = _atom_sample_value(sample, atom)
+            if current is _MISSING:
+                continue
+            for candidate in _boundary_values(current, value):
+                variant = _set_atom(sample, atom, candidate)
+                if variant is not None and variant not in variants:
+                    variants.append(variant)
+            continue
+        _kind, coeffs, const = constraint
+        # Prefer a scalar parameter as the solved atom, then a
+        # container element that exists in the sample.
+        ordered = sorted(coeffs, key=lambda item: 0 if item[0][0] == "p"
+                         else 1)
+        for atom, coef in ordered:
+            if coef == 0:
+                continue
+            current = _atom_sample_value(sample, atom)
+            if current is _MISSING or type(current) is bool \
+                    or type(current) not in (int, float):
+                continue
+            rest = const
+            ok = True
+            for other, other_coef in coeffs:
+                if other == atom:
+                    continue
+                other_value = _atom_sample_value(sample, other)
+                if other_value is _MISSING \
+                        or type(other_value) not in (int, float) \
+                        or type(other_value) is bool:
+                    ok = False
+                    break
+                rest += other_coef * other_value
+            if not ok:
+                continue
+            exact = -rest / coef
+            if type(rest) is int and type(coef) is int \
+                    and (-rest) % coef == 0:
+                exact = (-rest) // coef
+            added = False
+            for candidate in _boundary_values(current, exact):
+                variant = _set_atom(sample, atom, candidate)
+                if variant is not None and variant not in variants:
+                    variants.append(variant)
+                    added = True
+                    if len(variants) >= _MAGIC_PROBE_CAP:
+                        break
+            if added:
+                break
+    return variants[:_MAGIC_PROBE_CAP]
+
+
+def _magic_variants(sample_value, values):
+    """Probe replacements for one argument hitting its magic values
+    (as returned by extract_magic_constants): exact value first, then
+    neighbours (int +/-1, float nextafter).  Element paths -- shallow
+    ``(pos, value)`` and deep ``((i, j), value)`` -- mutate a copy of
+    the container.  Values whose type cannot match the sample
+    argument are skipped."""
+    out = []
+    for v in values:
+        if isinstance(v, tuple) and v and v[0] == "multi":
+            continue  # solved against the full sample in probe_inputs
+        if isinstance(v, tuple) and len(v) == 2:
+            key, elem = v
+            path = key if isinstance(key, tuple) else (key,)
+            current = sample_value
+            ok = True
+            for step in path:
+                try:
+                    if type(current) in (list, tuple) and type(step) is int:
+                        current = current[step]
+                    elif type(current) is dict:
+                        current = current[step]
+                    else:
+                        ok = False
+                        break
+                except (IndexError, KeyError, TypeError):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for candidate in _boundary_values(current, elem):
+                variant = _set_atom([sample_value], ("c", 0, path), candidate)
+                if variant is not None:
+                    out.append(variant[0])
+            continue
+        out.extend(_boundary_values(sample_value, v))
+    deduped = []
+    for v in out:
+        if v not in deduped:
+            deduped.append(v)
+    return deduped
+
+
+def bytecode_constants(code) -> list:
+    """Scalar constants embedded in a code object (excluding None and
+    docstrings), in order.  Used to explain no-source functions:
+    bytecode can reveal comparison constants, but Copperhead's
+    translator needs source AST, so such functions still run as
+    plain Python -- never silently compiled from bytecode."""
+    out = []
+    for value in getattr(code, "co_consts", ()):
+        if _is_scalar(value) and value not in out:
+            out.append(value)
+    return out
+
+
+def extract_bytecode_constants(code, params=None) -> Dict[int, list]:
+    """Best-effort parameter->constants map from bytecode: a direct
+    LOAD_FAST parameter / LOAD_CONST pair feeding a COMPARE_OP.
+    Diagnostic/probe-extraction aid for no-source functions; it does
+    not make them compilable.  Derived comparisons (x + y == c,
+    x == BASE + 1) are intentionally not guessed here -- their
+    constants still appear in bytecode_constants()."""
+    import dis
+    names = list(params or getattr(code, "co_varnames", ())[
+        :getattr(code, "co_argcount", 0)])
+    instructions = list(dis.get_instructions(code))
+    found: Dict[int, list] = {}
+    for i, ins in enumerate(instructions):
+        if ins.opname != "COMPARE_OP" or i < 2:
+            continue
+        a, b = instructions[i - 2], instructions[i - 1]
+        pair = None
+        if a.opname in ("LOAD_FAST", "LOAD_DEREF") \
+                and a.argval in names and b.opname == "LOAD_CONST":
+            pair = (a.argval, b.argval)
+        elif b.opname in ("LOAD_FAST", "LOAD_DEREF") \
+                and b.argval in names and a.opname == "LOAD_CONST":
+            pair = (b.argval, a.argval)
+        if pair is not None and _is_scalar(pair[1]):
+            bucket = found.setdefault(names.index(pair[0]), [])
+            if pair[1] not in bucket:
+                bucket.append(pair[1])
+    return found
+
+def probe_inputs(sample: Sequence, tree=None, params=None,
+                 globals=None, closure=None) -> List[Tuple]:
     """Branch-aware differential probes derived from the first call's
     arguments.  Verifying only on the sample misses alternate execution
     paths (the 1.2.0 dead-store bug passed branch(True) and silently
     broke branch(False)), so synthesize variants that flip branch
     outcomes where that is cheap and safe:
 
-    * magic-constant probes first, when the function AST and parameter
-      names are supplied: every literal compared against a parameter
-      (==, !=, <, <=, >, >=, in-literals, match cases, xs[k] == c,
-      linear forms like x + 1 == 12345) is hit exactly, with +/-1 /
-      nextafter neighbours;
+    * magic-boundary probes first, when the function AST and parameter
+      names are supplied: every comparison boundary is hit exactly,
+      with +/-1 / nextafter neighbours.  Boundaries may be literals,
+      folded globals/closure values, simple local definitions,
+      arithmetic over those, safe constant calls, linear forms in one
+      or more parameters (``x + y == LIMIT`` solved against the
+      sample), ``in`` collections, match patterns, and element paths
+      deep in containers (``xs[i][j] == c``, ``d["k"] == c``).  Int
+      boundaries span the full i64 range;
     * every bool flipped individually, and all bools flipped together;
     * ints shrunk toward zero (0, +/-1, +/-2, same sign as the sample
       so a countdown loop cannot be sent negative);
@@ -2793,13 +3580,12 @@ def probe_inputs(sample: Sequence, tree=None, params=None) -> List[Tuple]:
     * lists truncated to 1 and to 3 elements (cheaper, exercises
       short/empty-ish loop paths); dicts reduced to one entry.
 
-    Limits, honestly: constants computed at runtime (globals, calls,
-    arithmetic on two variables) and branches on derived state deep in
-    a container are still unreachable, int magic constants beyond
-    2,000,000 are skipped so a probe cannot become a huge loop, and a
+    Limits, honestly: constants behind impure or unresolvable calls,
+    branches on state derived through unsupported operations, and
+    container paths absent from the sample remain unreachable; a
     probe that does not terminate is treated by the caller as a
     verification failure, not a hang.  Capped at 16 probes, or 32 when
-    magic-constant probes are included (at most 16 of those)."""
+    magic-boundary probes are included (at most 16 of those)."""
     import copy
     sample = list(sample)
     probes: List[Tuple] = []
@@ -2813,19 +3599,12 @@ def probe_inputs(sample: Sequence, tree=None, params=None) -> List[Tuple]:
 
     magic_count = 0
     if tree is not None and params:
-        constants = extract_magic_constants(tree, params)
-        for i, values in sorted(constants.items()):
-            if i >= len(sample):
-                continue
-            for v in _magic_variants(sample[i], values):
-                if magic_count >= _MAGIC_PROBE_CAP:
-                    break
-                before = len(probes)
-                variant = list(sample)
-                variant[i] = v
-                add(variant)
-                if len(probes) > before:
-                    magic_count += 1
+        for variant in _magic_probe_variants(
+                sample, tree, params, globals, closure):
+            before = len(probes)
+            add(variant)
+            if len(probes) > before:
+                magic_count += 1
     bool_idx = [i for i, a in enumerate(sample) if type(a) is bool]
     for i in bool_idx:
         variant = list(sample)
@@ -2859,7 +3638,6 @@ def probe_inputs(sample: Sequence, tree=None, params=None) -> List[Tuple]:
             variant[i] = v
             add(variant)
     return probes[:32 if magic_count else 16]
-
 
 def _values_equal(a, b) -> bool:
     if isinstance(a, float) or isinstance(b, float):

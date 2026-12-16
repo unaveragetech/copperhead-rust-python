@@ -5797,6 +5797,9 @@ class JitFunction:
         self._reasons: Dict[Tuple[str, ...], str] = {}
         self._warned = False
         self._tree = None
+        self._source_unavailable = False
+        self._bytecode_constants = []
+        self._bytecode_param_constants = {}
         self._line_offset = 0
         self._is_generator = False
         self._params: List[str] = []
@@ -5844,6 +5847,24 @@ class JitFunction:
         except (OSError, TypeError, StopIteration, SyntaxError) as e:
             self._reasons[()] = f"source code not available ({type(e).__name__})"
             self._tree = None
+            self._source_unavailable = True
+            # Bytecode can reveal parameter names and comparison
+            # constants, which explain() reports -- but the translator
+            # needs source AST, so this never makes the function
+            # compilable and it runs as plain Python.
+            code = getattr(func, "__code__", None)
+            if code is not None:
+                count = code.co_argcount + getattr(
+                    code, "co_posonlyargcount", 0)
+                self._params = list(code.co_varnames[:count])
+                try:
+                    from .optimizer import (bytecode_constants,
+                                            extract_bytecode_constants)
+                    self._bytecode_constants = bytecode_constants(code)
+                    self._bytecode_param_constants = \
+                        extract_bytecode_constants(code, self._params)
+                except Exception:
+                    pass
         self._sample_args = None
         if sample_args is not None:
             # Providing sample arguments implies eager compilation:
@@ -5881,8 +5902,14 @@ class JitFunction:
                 "sample_args must be a tuple of example arguments, "
                 f"e.g. sample_args=(1, 2.0), got {type(sample_args).__name__}")
         if self._tree is None:
-            # No source (REPL/-c): parameters unknown, function runs
-            # as plain Python anyway; nothing to validate against.
+            # No source (REPL/-c): parameter names come from bytecode
+            # when available, so arity can still be validated; the
+            # function runs as plain Python regardless (see explain()).
+            if self._params and len(sample_args) != len(self._params):
+                raise TypeError(
+                    f"sample_args for '{self.__name__}' must have "
+                    f"{len(self._params)} value(s) for parameters "
+                    f"({', '.join(self._params)}), got {len(sample_args)}")
             return tuple(sample_args)
         if len(sample_args) != len(self._params):
             raise TypeError(
@@ -5934,14 +5961,21 @@ class JitFunction:
                 missing.append(name)
             sample.append(value)
         if missing:
+            example = "(" + ", ".join(
+                repr(v) if v is not None else "1" for v in sample) + (
+                    "," if len(sample) == 1 else "") + ")"
             raise Unsupported(
                 "cannot synthesize sample arguments for parameter(s) "
                 + ", ".join(missing)
-                + f" of '{self.__name__}': annotate them "
-                "(x: int, xs: list[int], d: dict[str, int], ...) "
-                "or pass sample_args explicitly, e.g. "
-                "compile(sample_args=(...)) / "
-                "@cp.jit(sample_args=(...))")
+                + f" of '{self.__name__}': eager compilation is never "
+                "silently unverified, so either annotate them "
+                "(e.g. "
+                + ", ".join(f"{name}: int" for name in missing)
+                + "; xs: list[int], d: dict[str, int] also work) "
+                "or pass example values in parameter order "
+                f"({', '.join(self._params)}), e.g. "
+                f"compile(sample_args={example}) or "
+                f"@cp.jit(sample_args={example})")
         return tuple(sample)
 
     def compile(self, sample_args=None):
@@ -5978,6 +6012,43 @@ class JitFunction:
             self._get_spec(at, sample=sample)
         return self
 
+    def _probe_env(self):
+        """Globals/closure snapshot for magic-boundary extraction:
+        runtime constants (LIMIT = BASE + 1, threshold()) are folded
+        from these at compile time."""
+        closure = {}
+        code = getattr(self._py, "__code__", None)
+        cells = getattr(self._py, "__closure__", None) or ()
+        if code is not None:
+            for name, cell in zip(code.co_freevars, cells):
+                try:
+                    closure[name] = cell.cell_contents
+                except ValueError:
+                    pass
+        return dict(getattr(self._py, "__globals__", {}) or {}), closure
+
+    def _no_source_explain(self) -> str:
+        reason = self._reasons.get((), "source code not available")
+        msg = (f"runs in Python: {reason}; Copperhead translates from "
+               "source AST, so a function defined in a REPL, via -c, "
+               "or exec() with no retrievable source cannot be "
+               "compiled or optimizer-verified and is never silently "
+               "compiled from bytecode")
+        if self._bytecode_param_constants:
+            parts = []
+            for idx, values in sorted(
+                    self._bytecode_param_constants.items()):
+                name = self._params[idx] if idx < len(self._params) \
+                    else f"arg{idx}"
+                parts.append(f"{name} compared against {values!r}")
+            msg += ("; bytecode comparison constants found ("
+                    + "; ".join(parts) + ")")
+        elif self._bytecode_constants:
+            msg += (f"; bytecode constants found: "
+                    f"{self._bytecode_constants!r}")
+        msg += ("; define the function in a .py file to compile it")
+        return msg
+
     # -- introspection --
     def __repr__(self):
         return f"<cp.jit {self.__name__}: {len(self._specs)} specialisation(s)>"
@@ -6009,6 +6080,11 @@ class JitFunction:
 
     def explain(self, *args) -> str:
         """Why is this (not) compiled for these arguments?"""
+        if self._tree is None:
+            if self._source_unavailable:
+                return self._no_source_explain()
+            return "runs in Python: " + self._reasons.get(
+                (), "source not available")
         at = self._types_of(args)
         if at is None:
             return ("arguments are not int/float/bool/str/non-empty list[int|float]/"
@@ -6106,8 +6182,10 @@ class JitFunction:
             verification failure, never a hang."""
             import copy as _copy
             import threading
+            probe_globals, probe_closure = self._probe_env()
             cases = [tuple(sample)] + probe_inputs(
-                sample, tree=self._tree, params=self._params)
+                sample, tree=self._tree, params=self._params,
+                globals=probe_globals, closure=probe_closure)
             outcome = {}
 
             def run():

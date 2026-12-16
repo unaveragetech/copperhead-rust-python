@@ -1,6 +1,6 @@
 """Build the Copperhead release bundle zip.
 
-Run:  python benchmarks/make_bundle.py [--version 1.2.3] [--output PATH]
+Run:  python benchmarks/make_bundle.py [--version 1.2.4] [--output PATH]
 
 The bundle is a single self-contained zip for people who want everything
 in one download instead of hunting across PyPI, GitHub and the docs:
@@ -64,6 +64,7 @@ REPO_FILES = [
     "benchmarks/handwritten/RESULTS.md",
     "benchmarks/handwritten/results.json",
     "benchmarks/showcase.py",
+    "benchmarks/extended_workloads.py",
     "benchmarks/jit_bench.py",
     "benchmarks/make_bundle.py",
 ]
@@ -284,9 +285,9 @@ python -c "import copperhead as cp; print(cp.rust_available())"  # -> True
 | `LICENSE` | SDUC 1.1 license |
 | `docs/OPTIMIZER.md` | forward optimizer: levels, transforms, measured results |
 | `docs/JIT.md` | how the JIT works |
-| `benchmarks/handwritten/` | Copperhead vs hand-written Rust: `bench.py`, `handwritten.rs`, `RESULTS.md`, `results.json` (median 51% of hand-written speed across seven cases) |
+| `benchmarks/handwritten/` | Copperhead vs hand-written Rust: `bench.py`, `handwritten.rs`, `RESULTS.md`, `results.json` (17 cases, plain + forward L1/L4/L5; median plain 60%, forward L4 62% of hand-written speed) |
 | `docs/assets/handwritten.png` | the hand-written benchmark chart |
-| `benchmarks/showcase.py`, `benchmarks/jit_bench.py` | the other benchmark suites |
+| `benchmarks/showcase.py`, `benchmarks/extended_workloads.py`, `benchmarks/jit_bench.py` | the other benchmark suites |
 | `benchmarks/make_bundle.py` | the script that built this zip |
 | `examples/` | small runnable programs -- start with `01_collatz.py` |
 
@@ -381,8 +382,8 @@ def build(version, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--version", default="1.2.3",
-                        help="released version to bundle (default 1.2.3)")
+    parser.add_argument("--version", default="1.2.4",
+                        help="released version to bundle (default 1.2.4)")
     parser.add_argument("--output", default=None,
                         help="zip path (default: "
                              "copperhead-<version>-bundle.zip in cwd)")

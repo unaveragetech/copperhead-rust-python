@@ -10,7 +10,7 @@ one warning. See ``copperhead.jit``.
 
 from typing import Callable
 
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 
 # Annotation aliases (usable in signatures, e.g. ``x: cp.i64``).
 f32 = float

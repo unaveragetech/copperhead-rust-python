@@ -3,20 +3,25 @@
 Run:  python benchmarks/handwritten/bench.py [--no-chart]
 
 The hand-written side is handwritten.rs: the same algorithms and
-arguments as benchmarks/showcase.py, written idiomatically (unsigned
-types, iterators, slices, struct state, bool flags, wrapping LCG) with
-no Python-semantics helpers. It is compiled with exactly Copperhead's
-rustc flags, twice:
+arguments as benchmarks/showcase.py plus benchmarks/extended_workloads.py
+(branchy, string, dict, nested loops, recursion, sorting/searching,
+matrix, parsing, optimizer/list, optimizer/algorithm), written
+idiomatically (unsigned types, iterators, slices, struct state, bool
+flags, wrapping LCG) with no Python-semantics helpers. Copperhead is
+measured plain and at forward-optimizer levels 1, 4 and 5 (level 5
+strict, no permission flags). Hand-written Rust is compiled with
+exactly Copperhead's rustc flags, twice:
 
 * as a binary  -> pure in-process Rust timing, no FFI at all;
 * as a cdylib  -> the same functions behind a ctypes boundary, which
   decomposes the gap into FFI cost (pure vs ctypes) and
   codegen/semantics cost (ctypes vs Copperhead).
 
-Results are verified equal across all four columns (integers exact,
+Results are verified equal across every column (integers exact,
 floats to 1e-12 relative; the actual differences are reported).
-Native columns are best-of-9 interleaved round-by-round so machine
-drift hits every column alike; CPython is best-of-3. Compile time is
+Headline times are median-of-9 native / median-of-3 CPython,
+interleaved round-by-round so machine drift hits every column alike
+(best-of is also recorded in results.json). Compile time is
 excluded everywhere (Copperhead is warmed up first and its native
 call counter is checked, so a silent Python fallback cannot fake a
 number). Writes results.json, RESULTS.md and
@@ -38,30 +43,33 @@ sys.path.insert(0, os.path.join(REPO, "benchmarks"))
 
 import copperhead as cp  # noqa: E402
 import showcase  # noqa: E402  (the exact Python functions being compared)
+from extended_workloads import EXTENDED_CASES  # noqa: E402
 
 # Copperhead's flags, copied from copperhead/jit.py build_library().
 RUSTC_FLAGS = ["-C", "opt-level=3", "-C", "panic=abort", "-C", "debuginfo=0",
                "-C", "codegen-units=1", "-C", "strip=symbols",
                "--edition", "2021"]
 
-# (key, label, showcase function, args, hw symbol, result kind)
+# (key, category, label, function, args, hw symbol, result kind)
 CASES = [
-    ("fib", "fib(30) recursion", showcase.fib, (30,), "hw_fib", "int"),
-    ("collatz", "Collatz up to 300,000", showcase.collatz, (300000,),
-     "hw_collatz", "int"),
-    ("sieve", "Sieve n=5,000,000", showcase.sieve, (5000000,),
-     "hw_sieve", "int"),
-    ("mandelbrot", "Mandelbrot 400x400", showcase.mandelbrot, (400,),
-     "hw_mandelbrot", "int"),
-    ("matmul", "Matrix multiply 90x90x90", showcase.matmul, (90,),
-     "hw_matmul", "float"),
-    ("monte_carlo_pi", "Monte Carlo pi (2M samples)",
+    ("fib", "recursion", "fib(30) recursion", showcase.fib, (30,),
+     "hw_fib", "int"),
+    ("collatz", "branchy", "Collatz up to 300,000", showcase.collatz,
+     (300000,), "hw_collatz", "int"),
+    ("sieve", "nested loops", "Sieve n=5,000,000", showcase.sieve,
+     (5000000,), "hw_sieve", "int"),
+    ("mandelbrot", "nested loops", "Mandelbrot 400x400",
+     showcase.mandelbrot, (400,), "hw_mandelbrot", "int"),
+    ("matmul", "matrix", "Matrix multiply 90x90x90", showcase.matmul,
+     (90,), "hw_matmul", "float"),
+    ("monte_carlo_pi", "branchy", "Monte Carlo pi (2M samples)",
      showcase.monte_carlo_pi, (2000000,), "hw_monte_carlo_pi", "float"),
-    ("nbody", "N-body gravity (20k steps)", showcase.nbody, (20000,),
-     "hw_nbody", "float"),
-]
+    ("nbody", "nested loops", "N-body gravity (20k steps)",
+     showcase.nbody, (20000,), "hw_nbody", "float"),
+] + EXTENDED_CASES
 
-NATIVE_REPS = 15
+FORWARD_LEVELS = [1, 4, 5]
+NATIVE_REPS = 9
 PYTHON_REPS = 3
 
 
@@ -90,7 +98,7 @@ def build_handwritten():
 def load_hw(lib_path):
     lib = ctypes.CDLL(lib_path)
     fns = {}
-    for key, _label, _fn, _args, symbol, kind in CASES:
+    for key, _cat, _label, _fn, _args, symbol, kind in CASES:
         f = getattr(lib, symbol)
         f.argtypes = [ctypes.c_int64]
         f.restype = ctypes.c_double if kind == "float" else ctypes.c_int64
@@ -161,35 +169,43 @@ def run():
     hw_lib, hw_fns = load_hw(lib_path)
 
     jitted = {}
-    for key, _label, fn, args, _sym, _kind in CASES:
-        j = cp.jit(fn)
-        j(*args)  # compile / warm cache; excluded from timing
-        assert j.native_calls >= 1, f"{key}: Copperhead fell back to Python"
-        jitted[key] = j
+    for key, _cat, _label, fn, args, _sym, _kind in CASES:
+        jitted[key] = {}
+        for col, kwargs in [("copperhead", {})] + [
+                (f"forward{level}", {"optimize": level})
+                for level in FORWARD_LEVELS]:
+            j = cp.jit(fn, **kwargs)
+            j(*args)  # compile / warm cache; excluded from timing
+            assert j.native_calls >= 1, \
+                f"{key}/{col}: Copperhead fell back to Python"
+            jitted[key][col] = j
+        print(f"{key:24s} warmed plain + forward {FORWARD_LEVELS}")
 
-    # CPython, best of 3, interleaved across cases so a noise burst
+    # CPython, median of 3, interleaved across cases so a noise burst
     # on this shared vCPU cannot inflate one case's every rep.
     py_times = {key: [] for key, *_ in CASES}
     py_results = {}
     for _rep in range(PYTHON_REPS):
-        for key, _label, fn, args, _sym, _kind in CASES:
+        for key, _cat, _label, fn, args, _sym, _kind in CASES:
             dt, r = timed(fn, args)
             py_times[key].append(dt)
             py_results[key] = r
     for key, *_ in CASES:
-        print(f"{key:16s} cpython    best {min(py_times[key])*1000:9.2f} ms")
+        print(f"{key:24s} cpython    median {statistics.median(py_times[key])*1000:9.2f} ms")
 
     # Native columns interleaved round by round, order rotated so no
     # column always runs first (or last) on a drifting shared vCPU.
-    cols = ["copperhead", "hw_ctypes", "hw_pure"]
+    cols = (["copperhead"]
+            + [f"forward{level}" for level in FORWARD_LEVELS]
+            + ["hw_ctypes", "hw_pure"])
     times = {c: {key: [] for key, *_ in CASES} for c in cols}
     results = {c: {} for c in cols}
     for rep in range(NATIVE_REPS):
         order = cols[rep % len(cols):] + cols[:rep % len(cols)]
         for col in order:
-            for key, _label, _fn, args, _sym, kind in CASES:
-                if col == "copperhead":
-                    dt, r = timed(jitted[key], args)
+            for key, _cat, _label, _fn, args, _sym, kind in CASES:
+                if col in jitted[key]:
+                    dt, r = timed(jitted[key][col], args)
                 elif col == "hw_ctypes":
                     dt, r = timed(hw_fns[key], args)
                 else:
@@ -197,7 +213,7 @@ def run():
                                          capture_output=True, text=True,
                                          check=True).stdout.strip()
                     rec = json.loads(out)
-                    dt = rec["best_ns"] / 1e9
+                    dt = rec["median_ns"] / 1e9
                     r = float(rec["result"]) if kind == "float" \
                         else int(rec["result"])
                 times[col][key].append(dt)
@@ -213,8 +229,8 @@ def run():
     print("call overhead ns:", {k: round(v) for k, v in overhead.items()})
 
     rows = []
-    for key, label, fn, args, _sym, kind in CASES:
-        row = {"key": key, "case": label, "kind": kind,
+    for key, category, label, fn, args, _sym, kind in CASES:
+        row = {"key": key, "category": category, "case": label, "kind": kind,
                "result": repr(py_results[key])}
         ok_all, worst_rel = True, 0.0
         for col in cols:
@@ -223,11 +239,11 @@ def run():
             worst_rel = max(worst_rel, rel)
         row["equal"] = bool(ok_all)
         row["max_rel_diff"] = worst_rel
-        row["python_ms"] = min(py_times[key]) * 1000
-        row["python_median_ms"] = statistics.median(py_times[key]) * 1000
+        row["python_ms"] = statistics.median(py_times[key]) * 1000
+        row["python_best_ms"] = min(py_times[key]) * 1000
         for col in cols:
-            row[col + "_ms"] = min(times[col][key]) * 1000
-            row[col + "_median_ms"] = statistics.median(times[col][key]) * 1000
+            row[col + "_ms"] = statistics.median(times[col][key]) * 1000
+            row[col + "_best_ms"] = min(times[col][key]) * 1000
         # Headline ratio uses the ctypes column: same boundary, same
         # process, interleaved rounds. The pure column differs only by
         # FFI cost (sub-microsecond here) plus binary-vs-cdylib code
@@ -237,19 +253,43 @@ def run():
         row["copperhead_vs_hw_pure"] = row["copperhead_ms"] / row["hw_pure_ms"]
         row["copperhead_vs_hw_ctypes"] = \
             row["copperhead_ms"] / row["hw_ctypes_ms"]
+        row["forward4_pct_of_handwritten_speed"] = \
+            100.0 * row["hw_ctypes_ms"] / row["forward4_ms"]
+        row["forward4_speedup_vs_plain"] = \
+            row["copperhead_ms"] / row["forward4_ms"]
+        for level in FORWARD_LEVELS:
+            row[f"forward{level}_speedup_vs_plain"] = \
+                row["copperhead_ms"] / row[f"forward{level}_ms"]
         row["speedup_vs_python"] = row["python_ms"] / row["copperhead_ms"]
+        row["forward4_speedup_vs_python"] = \
+            row["python_ms"] / row["forward4_ms"]
         row["generated_helpers"] = helper_census(
-            jitted[key].rust_source(*args))
+            jitted[key]["copperhead"].rust_source(*args))
+        row["forward4_helpers"] = helper_census(
+            jitted[key]["forward4"].rust_source(*args))
         rows.append(row)
-        print(f"{key:16s} py {row['python_ms']:9.2f}  copperhead "
-              f"{row['copperhead_ms']:8.3f}  hw-ctypes "
-              f"{row['hw_ctypes_ms']:8.3f}  hw-pure {row['hw_pure_ms']:8.3f}"
-              f" ms  = {row['pct_of_handwritten_speed']:.0f}% of handwritten"
-              f"  equal={row['equal']}")
+        print(f"{key:24s} py {row['python_ms']:9.2f}  plain "
+              f"{row['copperhead_ms']:8.3f}  fwd4 {row['forward4_ms']:8.3f}"
+              f"  hw-ctypes {row['hw_ctypes_ms']:8.3f} ms"
+              f"  plain {row['pct_of_handwritten_speed']:.0f}% / "
+              f"fwd4 {row['forward4_pct_of_handwritten_speed']:.0f}%"
+              f" of handwritten  equal={row['equal']}")
 
     assert all(r["equal"] for r in rows), "result mismatch across columns"
+    cpu_model = platform.processor() or ""
+    try:
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    cpu_model = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        pass
     meta = {
         "date": time.strftime("%Y-%m-%d"),
+        "cpu": cpu_model,
+        "forward_levels": FORWARD_LEVELS,
+        "headline_statistic": "median",
         "python": platform.python_version(),
         "platform": f"{platform.system()} {platform.machine()}",
         "cores": os.cpu_count(),
@@ -285,36 +325,42 @@ def make_chart(meta):
     copper, teal, grey, sand = "#e8833a", "#2ec4a6", "#8a7a63", "#d9b380"
     labels = [r["case"] for r in rows]
 
-    fig, (ax, ax2) = plt.subplots(1, 2, figsize=(13, 5.6),
+    fig, (ax, ax2) = plt.subplots(1, 2, figsize=(14, 9.5),
                                   gridspec_kw={"width_ratios": [1.55, 1]})
     y = range(len(rows))
     for off, col, colour, name in (
-            (0.27, "python_ms", grey, "CPython"),
-            (0.09, "copperhead_ms", copper, "Copperhead-generated"),
-            (-0.09, "hw_ctypes_ms", sand, "hand-written via ctypes"),
-            (-0.27, "hw_pure_ms", teal, "hand-written, pure Rust")):
+            (0.30, "python_ms", grey, "CPython"),
+            (0.10, "copperhead_ms", copper, "Copperhead plain"),
+            (-0.10, "forward4_ms", "#b565d8", "Copperhead forward L4"),
+            (-0.30, "hw_ctypes_ms", sand, "hand-written via ctypes")):
         ax.barh([i + off for i in y], [r[col] for r in rows], height=0.18,
                 color=colour, label=name)
     ax.set_yticks(list(y))
     ax.set_yticklabels(labels)
     ax.invert_yaxis()
     ax.set_xscale("log")
-    ax.set_xlabel(f"milliseconds, best of {meta['native_reps']} native / "
+    ax.set_xlabel(f"milliseconds, median of {meta['native_reps']} native / "
                   f"{meta['python_reps']} CPython (log scale)")
-    ax.set_title("Same algorithm, four ways")
+    ax.set_title("Same algorithm, plain vs forward vs hand-written")
     ax.legend(frameon=False, fontsize=9, loc="lower right")
 
     pct = [r["pct_of_handwritten_speed"] for r in rows]
-    ax2.barh(list(y), pct, height=0.55, color=copper)
+    pct4 = [r["forward4_pct_of_handwritten_speed"] for r in rows]
+    ax2.barh([i + 0.18 for i in y], pct, height=0.34, color=copper,
+             label="plain")
+    ax2.barh([i - 0.18 for i in y], pct4, height=0.34, color="#b565d8",
+             label="forward L4")
+    ax2.legend(frameon=False, fontsize=9, loc="lower right")
     ax2.axvline(100, color=teal, linestyle="--", linewidth=1.5)
     ax2.text(98, len(rows) - 0.35, "hand-written = 100%", color=teal,
              fontsize=9, ha="right")
-    for i, p in enumerate(pct):
-        ax2.text(p + 1.5, i, f"{p:.0f}%", va="center", color="#f2e8dc")
+    for i, p in enumerate(pct4):
+        ax2.text(p + 1.5, i - 0.18, f"{p:.0f}%", va="center",
+                 color="#f2e8dc", fontsize=8)
     ax2.set_yticks(list(y))
     ax2.set_yticklabels([])
     ax2.invert_yaxis()
-    ax2.set_xlim(0, max(115, max(pct) * 1.18))
+    ax2.set_xlim(0, max(115, max(pct + pct4) * 1.18))
     ax2.set_xlabel("Copperhead % of hand-written speed")
     ax2.set_title("How close does generated code get?")
     fig.tight_layout()
@@ -336,12 +382,19 @@ def write_results_md(meta):
     by = {r["key"]: r for r in rows}
     oh = meta["call_overhead_ns"]
     pcts = sorted(r["pct_of_handwritten_speed"] for r in rows)
-    median_pct = pcts[len(pcts) // 2]
+    median_pct = statistics.median(pcts)
+    pcts4 = sorted(r["forward4_pct_of_handwritten_speed"] for r in rows)
+    median_pct4 = statistics.median(pcts4)
+    categories = ", ".join(sorted({r["category"] for r in rows}))
     table = "\n".join(
-        f"| {r['case']} | {_fmt(r['python_ms'])} | "
-        f"{_fmt(r['copperhead_ms'])} | {_fmt(r['hw_ctypes_ms'])} | "
-        f"{_fmt(r['hw_pure_ms'])} | **{r['pct_of_handwritten_speed']:.0f}%** "
-        f"| {r['speedup_vs_python']:.1f}× |"
+        f"| {r['case']} | {r['category']} | {_fmt(r['python_ms'])} | "
+        f"{_fmt(r['copperhead_ms'])} | {_fmt(r['forward1_ms'])} | "
+        f"{_fmt(r['forward4_ms'])} | {_fmt(r['forward5_ms'])} | "
+        f"{_fmt(r['hw_ctypes_ms'])} | {_fmt(r['hw_pure_ms'])} | "
+        f"{r['pct_of_handwritten_speed']:.0f}% | "
+        f"**{r['forward4_pct_of_handwritten_speed']:.0f}%** | "
+        f"{r['forward4_speedup_vs_plain']:.2f}× | "
+        f"{r['forward4_speedup_vs_python']:.1f}× |"
         for r in rows)
     helpers = "\n".join(
         f"| {r['case']} | " + (", ".join(
@@ -350,14 +403,18 @@ def write_results_md(meta):
         for r in rows)
     md = f"""# Hand-written Rust benchmark
 
-**Question:** Copperhead is 10–60× faster than CPython on the showcase
-cases — but how close is the generated Rust to Rust a person would
-write by hand?
+**Question:** how close is Copperhead-generated Rust — plain, and
+after the forward optimizer — to Rust a person would write by hand,
+across more than the original showcase shapes?
 
-**Answer (measured {meta['date']}): median {median_pct:.0f}% of
-hand-written speed across the seven cases, from
-{min(pcts):.0f}% ({min(rows, key=lambda r: r['pct_of_handwritten_speed'])['case']})
-to {max(pcts):.0f}% ({max(rows, key=lambda r: r['pct_of_handwritten_speed'])['case']}).**
+**Answer (measured {meta['date']}): plain Copperhead median
+{median_pct:.0f}% of hand-written speed across {len(rows)} cases
+({categories}); forward level 4 median {median_pct4:.0f}%.**
+Plain ranges {min(pcts):.0f}% ({min(rows, key=lambda r: r['pct_of_handwritten_speed'])['case']})
+to {max(pcts):.0f}% ({max(rows, key=lambda r: r['pct_of_handwritten_speed'])['case']});
+forward L4 ranges {min(pcts4):.0f}% to {max(pcts4):.0f}% (above 100%
+means the optimizer changed the algorithm or removed work the
+hand-written baseline still does — see series/dot notes below).
 The gap is the price of exact CPython semantics — overflow checks,
 floor-division helpers, index validation — plus a fixed
 ~{oh['copperhead_ns']:.0f} ns ctypes/dispatch cost per call. It is not
@@ -367,8 +424,16 @@ interpreter overhead; there is no interpreter left.
 
 ## Method
 
-- Same algorithms and arguments as [`../showcase.py`](../showcase.py);
-  the Python column runs those exact functions.
+- Same algorithms and arguments as [`../showcase.py`](../showcase.py)
+  (original seven) plus
+  [`../extended_workloads.py`](../extended_workloads.py) (branchy,
+  string, dict, nested loops, recursion, sorting/searching, matrix,
+  parsing, optimizer/list, optimizer/algorithm); the Python column
+  runs those exact functions. Every case takes one scalar size
+  argument, so no column pays different marshalling.
+- Copperhead columns: plain, forward levels 1, 4 and 5 (level 5
+  strict — no float-reassociation/approx-math permissions). Native
+  call counters are asserted for every Copperhead column.
 - Hand-written side: [`handwritten.rs`](handwritten.rs), written
   idiomatically — unsigned types where values can't be negative,
   iterators/slices instead of index arithmetic, a `Body` struct for
@@ -381,17 +446,19 @@ interpreter overhead; there is no interpreter left.
   like-for-like baseline.
 - Identical rustc flags both sides (`{meta['rustc_flags']}`), no
   `target-cpu=native` on either side. {meta['rustc']},
-  Python {meta['python']}, {meta['platform']}, {meta['cores']} cores.
+  Python {meta['python']}, {meta['platform']}, {meta['cores']} cores,
+  CPU: {meta.get('cpu') or 'unknown'}.
 - Hand-written code is measured two ways: **pure** (binary, in-process
   timing, no FFI) and **via ctypes** (cdylib, same boundary Copperhead
   crosses). Pure-vs-ctypes isolates the FFI cost; ctypes-vs-Copperhead
   isolates codegen/semantics cost.
-- Best of {meta['native_reps']} for every native column, interleaved
-  round-by-round with rotating order so machine drift hits all
-  columns alike; best of {meta['python_reps']} for CPython. Compile
+- **Median** of {meta['native_reps']} for every native column,
+  interleaved round-by-round with rotating order so machine drift
+  hits all columns alike; median of {meta['python_reps']} for
+  CPython. Best-of values are in `results.json`. Compile
   time excluded everywhere; Copperhead's native-call counter is
   asserted so a silent Python fallback can't fake a number.
-- **Results verified equal** across all four columns: integers exact,
+- **Results verified equal** across every column: integers exact,
   floats within 1e-12 relative (worst observed
   {max(r['max_rel_diff'] for r in rows):.1e}, from matmul's iterator
   `sum()` grouping partial sums differently — same terms, different
@@ -400,14 +467,14 @@ interpreter overhead; there is no interpreter left.
 Reproduce: `python benchmarks/handwritten/bench.py`
 (writes `results.json`, this file, and the chart).
 
-## Results (milliseconds, best-of)
+## Results (milliseconds, median-of-N)
 
-| workload | CPython | Copperhead-generated | hand-written via ctypes | hand-written pure | Copperhead % of hand-written speed | Copperhead vs CPython |
-|---|---:|---:|---:|---:|---:|---:|
+| workload | category | CPython | plain | forward L1 | forward L4 | forward L5 | hand-written via ctypes | hand-written pure | plain % of hand-written | forward L4 % of hand-written | forward L4 vs plain | forward L4 vs CPython |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 {table}
 
 "% of hand-written speed" is `hand-written via ctypes time /
-Copperhead time`: 100% would mean generated code is exactly as fast
+Copperhead time`: 100% means generated code is exactly as fast
 as hand-written code crossing the same boundary. The pure column is
 the same code with no FFI at all; it differs from the ctypes column
 by less than run-to-run noise at these scales (and is occasionally
@@ -436,19 +503,39 @@ functions: a jitted function doing only a few microseconds of work
 can be *slower* than plain Python, and the pure-Rust column never
 pays it at all. This wrapper cost, not codegen, is the first thing
 to optimise for small-function workloads. Marshalling also scales with container arguments
-(lists/dicts are copied across; none of these seven cases pass any,
-so that cost is *not* in this table).
+(lists/dicts are copied across; every case here passes one scalar
+size and builds containers internally, so that cost is *not* in
+this table).
 
 ### 2. Exact-semantics helpers in the hot loop
 
 What the generated body actually calls, per case (counted in
 `f.rust_source()`):
 
-| workload | semantics helpers in generated body |
+| workload | semantics helpers in plain generated body |
 |---|---|
 {helpers}
 
-Per case:
+Extended-case notes:
+
+- **String checksum / parse ints** are the weakest shapes: CPython
+  strings cross as `Vec<u32>` code points and per-character indexing,
+  `ord`, and comparisons keep semantics helpers in the loop, while
+  hand-written Rust scans bytes. Forward levels do not close this.
+- **Dict counter above 100%** is real but specific: Copperhead's
+  typed dict hash index beats std `HashMap`'s SipHash for small int
+  keys; a hand-written version with a faster hasher would differ.
+- **Series sum:** forward L4 substitutes the O(1) closed form
+  ({by['series_sum']['forward4_speedup_vs_plain']:.0f}× vs plain).
+  Hand-written `(1..=n).sum()` is also closed-formed by LLVM, so its
+  ~microsecond time is mostly call overhead — the 8%-style ratio
+  there measures dispatch, not loop code.
+- **Forward regressions are shown, not hidden:** insertion sort and
+  Mandelbrot measure slower at L4 than plain in this run; where
+  rustc already optimizes the plain form, extra transforms can hurt
+  code layout. Levels 1/5 columns let readers see that directly.
+
+Per original case:
 
 - **fib ({by['fib']['pct_of_handwritten_speed']:.0f}%)** — structural: ~2.7M recursive calls, each returning
   `Result<i64, i32>` with a recursion-depth guard and a
@@ -466,7 +553,7 @@ Per case:
   prove `n` stays non-negative, so it pays for the general case
   every iteration.
 - **Monte Carlo ({by['monte_carlo_pi']['pct_of_handwritten_speed']:.0f}%)** —
-  the worst ratio. Same story in the LCG: `checked_mul`, `checked_add`, then `mod_i`
+  Same story in the LCG: `checked_mul`, `checked_add`, then `mod_i`
   for `% 2147483648`, where hand-written masks with `& 0x7fff_ffff`
   on a wrapping `u32`. `div_f` also checks the float divisor for
   zero (CPython raises; Rust would produce `inf`).
@@ -514,9 +601,10 @@ Per case:
 
 ## Honest bottom line
 
-Generated code lands at {min(pcts):.0f}–{max(pcts):.0f}% of
-hand-written speed (median {median_pct:.0f}%) on identical
-algorithms, while staying bit-exact with CPython semantics —
+Plain generated code lands at {min(pcts):.0f}–{max(pcts):.0f}% of
+hand-written speed (median {median_pct:.0f}%); forward L4 lands at
+{min(pcts4):.0f}–{max(pcts4):.0f}% (median {median_pct4:.0f}%) on
+identical algorithms, while staying bit-exact with CPython semantics —
 including the cases hand-written Rust gets "wrong" for Python
 (negative floor division, big-int overflow, `IndexError`). Closing
 the rest would mean proving properties the translator currently
@@ -524,8 +612,8 @@ can't (non-negativity for floor-div elision, index ranges for
 `ix()` elision, no-overflow for unchecked arithmetic) — an
 optimiser's job, and each proof has to be exactly right or the
 never-silently-wrong guarantee breaks. If you need the last
-{100 - median_pct:.0f}%, write the Rust by hand; if you need your
-Python to run {min(r['speedup_vs_python'] for r in rows):.0f}–{max(r['speedup_vs_python'] for r in rows):.0f}×
+{max(0, 100 - median_pct4):.0f}%, write the Rust by hand; if you need your
+Python to run {min(r['forward4_speedup_vs_python'] for r in rows):.0f}–{max(r['forward4_speedup_vs_python'] for r in rows):.0f}×
 faster without leaving Python, that's the trade on offer.
 """
     with open(os.path.join(HERE, "RESULTS.md"), "w") as f:

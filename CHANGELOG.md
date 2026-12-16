@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.2.4 — 2026-12-16
+
+### Added
+- **Runtime-computed magic boundaries are probed.** Differential
+  verification now folds globals/closure values, simple local
+  definitions, arithmetic over those, `in` collections, and safe
+  constant calls (allowlisted builtins and pure-looking user
+  functions evaluated with a timeout; impure or unresolvable calls
+  are never evaluated). Linear boundaries in one or more parameters
+  (`x + y == LIMIT`) are solved against the sample.
+- **Deep container branch probes.** Element paths such as
+  `xs[i][j] == c`, `d["k"] == c`, match sequence/mapping patterns,
+  and derived locals (`y = xs[0][1] + 1; if y == c`) are mutated in
+  deep-copied probe variants; the sample is never mutated.
+- **Full-i64 magic constants.** The old 2,000,000 cap is gone:
+  `x == 1000000000` is probed exactly with neighbours. The
+  verification timeout remains the guard against loop-trip
+  explosion.
+- **No-source diagnostics.** Functions defined in a REPL, via `-c`,
+  or `exec()` still run as plain Python (the translator needs source
+  AST), but `explain()` now states that clearly, reports bytecode
+  comparison constants when found, and says Copperhead never
+  silently compiles from bytecode. Sample-argument arity is still
+  validated from bytecode parameter names.
+- **Clearer unannotated eager error.** Still raises `cp.Unsupported`
+  by design (never silently unverified), now with a concrete
+  annotation and `sample_args=(...)` example in parameter order.
+- **Extended benchmark.** Hand-written Rust comparison grows from 7
+  to 17 workloads (branchy, string, dict, nested loops, recursion,
+  sorting/searching, matrix, parsing, optimizer/list,
+  optimizer/algorithm), measuring plain plus forward levels 1/4/5,
+  median-of-9 native / median-of-3 CPython, every column verified
+  equal. Measured 2026-12-16 (Python 3.12.3, rustc 1.100.1, Linux
+  x86_64, AMD EPYC 9D25): plain median 60% of hand-written speed,
+  forward L4 median 62%; Monte Carlo forward 3.24x vs plain, series
+  294x; string/parsing remain weakest (10%/5%), and forward
+  regressions on insertion sort/Mandelbrot are reported, not hidden.
+  Optimizer version bumped to 4 (probe behaviour changed; cache keys
+  follow).
+
 ## 1.2.3 — 2026-12-16
 
 ### Added

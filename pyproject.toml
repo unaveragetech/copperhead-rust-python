@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "copperhead-rust-python"
-version = "1.2.3"
+version = "1.2.4"
 description = "Write Python. Run Rust. Add @cp.jit to a function and it is compiled to native Rust on first call."
 readme = "README.md"
 license = {text = "SDUC-1.1"}

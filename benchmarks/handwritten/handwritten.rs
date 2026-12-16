@@ -176,6 +176,180 @@ fn nbody(steps: usize) -> f64 {
     energy
 }
 
+
+// ------------------------------------------------------- extended cases
+// Same algorithms/arguments as benchmarks/extended_workloads.py.
+
+fn branch_classifier(n: i64) -> i64 {
+    let mut total = 0i64;
+    let mut state = 12345i64;
+    for i in 0..n {
+        state = (1103515245 * state + 12345) % 2147483648;
+        let x = state % 1000;
+        if x < 250 {
+            total += x;
+        } else if x < 500 {
+            total += x * 2;
+        } else if x < 750 {
+            total -= x / 3;
+        } else {
+            total += (x % 97) * 5;
+        }
+        if i % 1000 == 999 {
+            total %= 1000000007;
+        }
+    }
+    total
+}
+
+fn string_checksum(n: usize) -> i64 {
+    let s = b"the quick brown fox jumps over the lazy dog 0123456789; ";
+    let mut total = 0i64;
+    for i in 0..n {
+        let c = s[i % s.len()];
+        if matches!(c, b'a' | b'e' | b'i' | b'o' | b'u') {
+            total += 10;
+        } else if c.is_ascii_digit() {
+            total += (c - b'0') as i64;
+        } else if c == b' ' {
+            total += 1;
+        } else {
+            total += (c % 7) as i64;
+        }
+    }
+    total
+}
+
+fn dict_counter(n: i64) -> i64 {
+    use std::collections::HashMap;
+    let mut counts: HashMap<i64, i64> = HashMap::new();
+    for i in 0..n {
+        *counts.entry((i * 37) % 997).or_insert(0) += 1;
+    }
+    counts.iter().map(|(k, v)| k * v).sum()
+}
+
+fn nested_stencil(n: usize) -> f64 {
+    let grid: Vec<f64> = (0..n * n)
+        .map(|idx| {
+            let (i, j) = (idx / n, idx % n);
+            ((i * 31 + j * 17) % 89) as f64 / 89.0
+        })
+        .collect();
+    let mut total = 0.0f64;
+    for i in 1..n - 1 {
+        for j in 1..n - 1 {
+            let idx = i * n + j;
+            total += (grid[idx - n] + grid[idx + n] + grid[idx - 1]
+                + grid[idx + 1] + 4.0 * grid[idx]) / 8.0;
+        }
+    }
+    total
+}
+
+fn tree_walk(n: i64, seed: i64) -> i64 {
+    if n == 0 {
+        seed % 97
+    } else {
+        tree_walk(n - 1, (seed * 2 + 1) % 1000003)
+            + tree_walk(n - 1, (seed * 2 + 2) % 1000003)
+            + n
+    }
+}
+
+fn tree_recursion(n: i64) -> i64 {
+    tree_walk(n, 1)
+}
+
+fn insertion_sort_search(n: usize) -> i64 {
+    let mut xs = vec![0i64; n];
+    let mut state = 987654321i64;
+    for x in xs.iter_mut() {
+        state = (1103515245 * state + 12345) % 2147483648;
+        *x = state % 100000;
+    }
+    for i in 1..n {
+        let key = xs[i];
+        let mut j = i;
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1];
+            j -= 1;
+        }
+        xs[j] = key;
+    }
+    let mut total = 0i64;
+    for probe in 0..100i64 {
+        let target = (probe * 997) % 100000;
+        let (mut lo, mut hi, mut found) = (0isize, n as isize - 1, -1i64);
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            if xs[mid as usize] == target {
+                found = mid as i64;
+                break;
+            } else if xs[mid as usize] < target {
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        total += found + xs[(probe as usize) % n];
+    }
+    total
+}
+
+fn matrix_stats(n: usize) -> f64 {
+    let a: Vec<f64> = (0..n * n)
+        .map(|idx| {
+            let (i, j) = (idx / n, idx % n);
+            ((i * 17 + j * 29) % 83) as f64 / 83.0
+        })
+        .collect();
+    let mut total = 0.0f64;
+    for i in 0..n {
+        let row_sum: f64 = a[i * n..(i + 1) * n].iter().sum();
+        let col_sum: f64 = (0..n).map(|j| a[j * n + i]).sum();
+        total += row_sum * col_sum;
+    }
+    total
+}
+
+fn parse_ints(n: usize) -> i64 {
+    let mut s = String::new();
+    for i in 0..200 {
+        s.push_str(&((i * 37) % 1000 - 500).to_string());
+        s.push(',');
+    }
+    let bytes = s.as_bytes();
+    let mut total = 0i64;
+    for _ in 0..n {
+        let (mut value, mut sign, mut in_number) = (0i64, 1i64, false);
+        for &c in bytes {
+            if c == b'-' {
+                sign = -1;
+            } else if c.is_ascii_digit() {
+                value = value * 10 + (c - b'0') as i64;
+                in_number = true;
+            } else if c == b',' && in_number {
+                total += sign * value;
+                value = 0;
+                sign = 1;
+                in_number = false;
+            }
+        }
+    }
+    total
+}
+
+fn dot_generated(n: usize) -> f64 {
+    let a: Vec<f64> = (0..n).map(|i| (i % 97) as f64 / 97.0).collect();
+    let b: Vec<f64> = (0..n).map(|i| (i % 89) as f64 / 89.0).collect();
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+fn series_sum(n: i64) -> i64 {
+    (1..=n).sum()
+}
+
 // ------------------------------------------------- ctypes shim (cdylib)
 //
 // Thin C-ABI wrappers so bench.py can also call the hand-written code
@@ -222,6 +396,28 @@ pub extern "C" fn hw_monte_carlo_pi(samples: i64) -> f64 {
 pub extern "C" fn hw_nbody(steps: i64) -> f64 {
     nbody(steps as usize)
 }
+
+
+#[no_mangle]
+pub extern "C" fn hw_branch_classifier(n: i64) -> i64 { branch_classifier(n) }
+#[no_mangle]
+pub extern "C" fn hw_string_checksum(n: i64) -> i64 { string_checksum(n as usize) }
+#[no_mangle]
+pub extern "C" fn hw_dict_counter(n: i64) -> i64 { dict_counter(n) }
+#[no_mangle]
+pub extern "C" fn hw_nested_stencil(n: i64) -> f64 { nested_stencil(n as usize) }
+#[no_mangle]
+pub extern "C" fn hw_tree_recursion(n: i64) -> i64 { tree_recursion(n) }
+#[no_mangle]
+pub extern "C" fn hw_insertion_sort_search(n: i64) -> i64 { insertion_sort_search(n as usize) }
+#[no_mangle]
+pub extern "C" fn hw_matrix_stats(n: i64) -> f64 { matrix_stats(n as usize) }
+#[no_mangle]
+pub extern "C" fn hw_parse_ints(n: i64) -> i64 { parse_ints(n as usize) }
+#[no_mangle]
+pub extern "C" fn hw_dot_generated(n: i64) -> f64 { dot_generated(n as usize) }
+#[no_mangle]
+pub extern "C" fn hw_series_sum(n: i64) -> i64 { series_sum(n) }
 
 // ------------------------------------------------------------- binary
 //
@@ -277,5 +473,35 @@ fn main() {
     }
     if want("fib") {
         bench("fib", reps, || fib(black_box(30)));
+    }
+    if want("branch_classifier") {
+        bench("branch_classifier", reps, || branch_classifier(black_box(2_000_000)));
+    }
+    if want("string_checksum") {
+        bench("string_checksum", reps, || string_checksum(black_box(2_000_000)));
+    }
+    if want("dict_counter") {
+        bench("dict_counter", reps, || dict_counter(black_box(500_000)));
+    }
+    if want("nested_stencil") {
+        bench("nested_stencil", reps, || nested_stencil(black_box(220)));
+    }
+    if want("tree_recursion") {
+        bench("tree_recursion", reps, || tree_recursion(black_box(22)));
+    }
+    if want("insertion_sort_search") {
+        bench("insertion_sort_search", reps, || insertion_sort_search(black_box(4_000)));
+    }
+    if want("matrix_stats") {
+        bench("matrix_stats", reps, || matrix_stats(black_box(260)));
+    }
+    if want("parse_ints") {
+        bench("parse_ints", reps, || parse_ints(black_box(3_000)));
+    }
+    if want("dot_generated") {
+        bench("dot_generated", reps, || dot_generated(black_box(200_000)));
+    }
+    if want("series_sum") {
+        bench("series_sum", reps, || series_sum(black_box(10_000_000)));
     }
 }

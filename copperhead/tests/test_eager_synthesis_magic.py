@@ -197,11 +197,12 @@ def test_magic_probe_caps():
     assert len(probes) <= 32
     magic = [p for p in probes if p[0] >= 999]
     assert len(magic) <= 16
-    # Huge constants are skipped so a probe cannot become a huge loop.
+    # Huge constants are probed exactly (full i64 range); the
+    # verification timeout guards against loop-trip explosion.
     tree = _tree("def f(x):\n    if x == 999999999: return 1\n"
                  "    return 0\n")
     probes = probe_inputs((1,), tree=tree, params=["x"])
-    assert all(abs(p[0]) <= 2_000_001 for p in probes)
+    assert (999999999,) in probes
 
 
 def magic_fn(x):
