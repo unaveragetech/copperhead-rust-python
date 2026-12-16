@@ -14,8 +14,7 @@
 - Strings: `str` arguments compile natively (code-point representation,
   exact Unicode semantics) — `len`, indexing, iteration, comparison,
   slicing, membership, concatenation, repetition, `startswith`/`endswith`/
-  `find`/`count`/`index`, `ord`/`chr`, `min`/`max`. Returning a string
-  still falls back.
+  `find`/`count`/`index`, `ord`/`chr`, `min`/`max`.
 - Dicts: `dict[int, int|float]` and `dict[str, int|float]` arguments —
   `d[k]` (missing key re-runs for the genuine `KeyError`), `d.get(k,
   default)`, `k in d`, `len`, and iteration over keys/`keys()`/`values()`/
@@ -36,7 +35,19 @@
 - `q, r = divmod(a, b)` for int and float.
 - Differential fuzz tests against CPython.
 
+- Returning `str`, `list[int]` and `list[float]` from compiled functions
+  (slices, concatenation and repetition included), via a copy-out buffer
+  protocol with explicit free — no leaks. List concatenation/repetition
+  (`xs + ys`, `xs * n`) also compile generally.
+
 ### Performance
+- Compile cache: libraries stripped (4.45MB → 0.31MB each, same speed),
+  LRU pruning under `COPPERHEAD_CACHE_MAX_MB` (default 512MB; the cache
+  previously grew unbounded), concurrent compiles of the same function
+  serialised with a lock, retained `.rs` files dropped, and the
+  `rustc -vV` version probe disk-cached (~30ms saved per process).
+  First-call compile is rustc-bound (~0.25s warm for a representative
+  function; codegen itself is <1ms).
 - Redundant bounds checks elided after index validation
   (sieve benchmark ~99ms → ~90ms on the development machine).
 - Generated code built with `codegen-units=1`.

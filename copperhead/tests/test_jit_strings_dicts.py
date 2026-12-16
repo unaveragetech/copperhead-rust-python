@@ -168,13 +168,12 @@ def test_enumerate_str():
     check(enum_str, lambda s: sum(i * ord(c) for i, c in enumerate(s)), "abcd")
 
 
-def test_str_return_falls_back():
+def test_str_return_native():
     @cp.jit
     def ident(s):
         return s
-    with pytest.warns(cp.CopperheadWarning):
-        assert ident("hi") == "hi"
-    assert ident.native_calls == 0
+    assert ident("hi") == "hi"
+    assert ident.native_calls == 1
 
 
 # ------------------------------------------------------------------ dicts

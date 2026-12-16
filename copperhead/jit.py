@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import textwrap
 import types
 import threading
@@ -298,6 +299,19 @@ fn dict_get_or_str<T: Copy>(kd: &[u32], ko: &[i64], vals: &[T], k: &[u32], d: T)
 fn dict_contains_str(kd: &[u32], ko: &[i64], k: &[u32]) -> bool {
     (0..ko.len() - 1).any(|i| dict_key_str(kd, ko, i) == k)
 }
+// Return-buffer protocol: entry leaks the result Vec via out-params
+// (ptr/len/cap); Python copies the data out, then calls the matching
+// cp_free_* to drop the Vec. No leak, no double-free: ownership moves
+// exactly once, and Python frees in a finally block.
+#[no_mangle] pub extern "C" fn cp_free_i64(p: *mut i64, n: usize, c: usize) {
+    if c > 0 { unsafe { drop(Vec::from_raw_parts(p, n, c)); } }
+}
+#[no_mangle] pub extern "C" fn cp_free_f64(p: *mut f64, n: usize, c: usize) {
+    if c > 0 { unsafe { drop(Vec::from_raw_parts(p, n, c)); } }
+}
+#[no_mangle] pub extern "C" fn cp_free_u32(p: *mut u32, n: usize, c: usize) {
+    if c > 0 { unsafe { drop(Vec::from_raw_parts(p, n, c)); } }
+}
 fn mk_vec<T: Clone>(x: T, n: i64) -> R<Vec<T>> {
     if n <= 0 { return Ok(Vec::new()); }
     if n > (1i64 << 28) { return Err(1); }
@@ -350,6 +364,10 @@ def _ann_to_type(ann) -> Optional[str]:
             return BOOL
         if s == "str":
             return STR
+        if s in ("list[int]", "List[int]"):
+            return LINT
+        if s in ("list[float]", "List[float]"):
+            return LFLT
         if s.startswith("dict[") and s.endswith("]"):
             parts = s[len("dict["):-1].split(",")
             if len(parts) == 2 and parts[0] in ("int", "str") and parts[1] in ("int", "float"):
@@ -414,7 +432,7 @@ class _Crate:
         ann_ret = _ann_to_type(jf._py.__annotations__.get("return")) if hasattr(jf._py, "__annotations__") else None
         unit = _Unit(name, jf, argtypes, ann_ret)
         self.units[key] = unit
-        candidates = [ann_ret] if ann_ret else [None, INT, FLOAT, BOOL]
+        candidates = [ann_ret] if ann_ret else [None, INT, FLOAT, BOOL, STR, LINT, LFLT]
         snapshot = dict(self.units)
         guard_snapshot = list(self.guards)
         first_err: Optional[Exception] = None
@@ -615,10 +633,22 @@ class _FnGen:
     def s_Return(self, s):
         if s.value is None:
             self.err(s, "bare return (returns None)")
-        c, t = self.ex(s.value)
-        if t not in SCALARS and not _is_tuple(t):
-            self.err(s, "only int / float / bool / tuple-of-scalars return values are supported "
-                        "(returning str/list/dict falls back)")
+        if isinstance(s.value, ast.List) or (isinstance(s.value, ast.BinOp)
+                and isinstance(s.value.op, ast.Mult)
+                and (isinstance(s.value.left, ast.List) or isinstance(s.value.right, ast.List))):
+            hint = self.ret if self.ret in ELEM else None
+            c, t = self.list_expr(s.value, hint)
+        else:
+            c, t = self.ex(s.value)
+        if t == CHAR:
+            c, t = f"vec![{c}]", STR
+        if t in ELEM and isinstance(s.value, ast.Name) and s.value.id in self.arg_set:
+            c = f"({c}).to_vec()"  # returning an argument: copy, never alias caller's list
+        if t == STR and isinstance(s.value, ast.Name):
+            c = f"({c}).to_vec()"
+        if t not in SCALARS and t not in (STR, LINT, LFLT) and not _is_tuple(t):
+            self.err(s, "only int / float / bool / str / list[int] / list[float] / "
+                        "tuple-of-scalars return values are supported (returning dict falls back)")
         if self.ret is None:
             self.ret = t
         elif self.ret != t:
@@ -666,9 +696,10 @@ class _FnGen:
             self.declare(node, nm, t)
             return [f"{nm} = {code};"]
         c, t = self.ex(value)
-        if t in ELEM and not (isinstance(value, ast.Subscript)
-                              and isinstance(value.slice, ast.Slice)):
+        if t in ELEM and isinstance(value, ast.Name):
             self.err(node, "assigning one list variable to another (aliasing) is not supported")
+        if t in ELEM and isinstance(value, ast.Subscript) and not isinstance(value.slice, ast.Slice):
+            self.err(node, "assigning a nested list (aliasing) is not supported")
         if _is_dict(t):
             self.err(node, "assigning a dict to another variable is not supported")
         if t == STR:
@@ -1184,8 +1215,29 @@ class _FnGen:
                     f"let mut {i}: i64 = 0; while {i} < {cc} {{ "
                     f"if {o}.len() + {a}.len() > (1usize << 28) {{ return Err(1); }} "
                     f"{o}.extend_from_slice(&{a}); {i} += 1; }} {o} }}"), STR
+        if isinstance(n.op, (ast.Add, ast.Mult)):
+            lref = self._list_ref(n.left)
+            rref = self._list_ref(n.right)
+            if isinstance(n.op, ast.Add) and (lref or rref):
+                if not (lref and rref) or lref[2] != rref[2]:
+                    self.err(n, "list concatenation needs two lists of the same element type")
+                a = self.fresh("v")
+                return (f"{{ {lref[0]}{rref[0]}let mut {a} = ({lref[1]}).to_vec(); "
+                        f"{a}.extend_from_slice({rref[1]}); {a} }}"), lref[2]
+            if isinstance(n.op, ast.Mult) and (lref or rref):
+                ref, other = (lref, n.right) if lref else (rref, n.left)
+                cc, ct = self.ex(other)
+                if ct == BOOL:
+                    cc = f"({cc} as i64)"
+                elif ct != INT:
+                    self.err(n, "list repetition count must be int")
+                a, o, i = self.fresh("v"), self.fresh("v"), self.fresh("i")
+                return (f"{{ {ref[0]}let {a} = ({ref[1]}).to_vec(); "
+                        f"let mut {o}: {_rs(ref[2])} = Vec::new(); let mut {i}: i64 = 0; "
+                        f"while {i} < {cc} {{ if {o}.len() + {a}.len() > (1usize << 28) "
+                        f"{{ return Err(1); }} {o}.extend_from_slice(&{a}); {i} += 1; }} {o} }}"), ref[2]
         if isinstance(n.left, ast.List) or isinstance(n.right, ast.List):
-            self.err(n, "list expressions are only supported as the right-hand side of an assignment")
+            self.err(n, "list literals are only supported in assignment or return")
         lc, lt = self.ex(n.left)
         rc, rt = self.ex(n.right)
         op = n.op
@@ -1994,11 +2046,33 @@ _RUSTC_VERSION: Optional[str] = None
 
 def _rustc_version(rustc: str) -> str:
     global _RUSTC_VERSION
-    if _RUSTC_VERSION is None:
+    if _RUSTC_VERSION is not None:
+        return _RUSTC_VERSION
+    # Disk-cache the version string (rustc -vV costs 30-78ms per process),
+    # validated by the rustc binary's path/mtime/size.
+    stamp = None
+    cache_file = None
+    try:
+        st = os.stat(rustc)
+        stamp = f"{rustc}|{st.st_mtime_ns}|{st.st_size}"
+        cache_file = os.path.join(cache_dir(), "rustc-version.txt")
+        with open(cache_file, encoding="utf-8") as f:
+            head, _, body = f.read().partition("\n")
+        if head == stamp and body:
+            _RUSTC_VERSION = body
+            return _RUSTC_VERSION
+    except OSError:
+        pass
+    try:
+        _RUSTC_VERSION = subprocess.run([rustc, "-vV"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout
+    except Exception:
+        _RUSTC_VERSION = "unknown"
+    if stamp and cache_file and _RUSTC_VERSION != "unknown":
         try:
-            _RUSTC_VERSION = subprocess.run([rustc, "-vV"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout
-        except Exception:
-            _RUSTC_VERSION = "unknown"
+            with open(cache_file, "w", encoding="utf-8") as f:
+                f.write(stamp + "\n" + _RUSTC_VERSION)
+        except OSError:
+            pass
     return _RUSTC_VERSION
 
 
@@ -2016,36 +2090,123 @@ def clear_cache() -> None:
                 pass
 
 
+def _prune_cache(d: str, keep: str) -> None:
+    """Bound cache growth: delete oldest libs (LRU by mtime, touched on
+    hit) until under COPPERHEAD_CACHE_MAX_MB (default 512; 0 = no cap)."""
+    try:
+        cap_mb = float(os.environ.get("COPPERHEAD_CACHE_MAX_MB", "512"))
+    except ValueError:
+        cap_mb = 512.0
+    if cap_mb <= 0:
+        return
+    try:
+        entries = []
+        total = 0
+        for f in os.listdir(d):
+            if f.startswith("cp_") and not f.startswith("cp_tmp"):
+                path = os.path.join(d, f)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                entries.append((st.st_mtime, st.st_size, path))
+                total += st.st_size
+        entries.sort()
+        cap = cap_mb * 1024 * 1024
+        for _, size, path in entries:
+            if total <= cap:
+                break
+            if path == keep:
+                continue
+            try:
+                os.remove(path)
+                total -= size
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def build_library(rust_src: str) -> str:
-    """Compile Rust source to a shared library (content-hash cached). Returns its path."""
+    """Compile Rust source to a shared library (content-hash cached). Returns its path.
+
+    Cache key covers source + rustc version + flags, so editing a function
+    or upgrading rustc produces a new entry (old ones age out via pruning).
+    Concurrent compiles of the same specialisation are serialised with a
+    lock directory; the loser reuses the winner's library.
+    """
     rustc = _find_rustc()
     if not rustc:
         raise BuildError("rustc not found - install Rust from https://rustup.rs to enable compilation")
+    # strip=symbols: 4.45MB -> 0.31MB per lib on Linux, same runtime speed;
+    # the cache was 1.8GB before this. codegen-units=1 kept (runtime win
+    # measured earlier, compile cost small for these tiny crates).
     flags = ["-C", "opt-level=3", "-C", "panic=abort", "-C", "debuginfo=0",
-             "-C", "codegen-units=1", "--edition", "2021"]
+             "-C", "codegen-units=1", "-C", "strip=symbols", "--edition", "2021"]
     h = hashlib.sha256((rust_src + _rustc_version(rustc) + " ".join(flags)).encode()).hexdigest()[:24]
     d = cache_dir()
     out = os.path.join(d, f"cp_{h}{_lib_ext()}")
     if os.path.exists(out):
-        return out
-    src = os.path.join(d, f"cp_{h}.rs")
-    with open(src, "w", encoding="utf-8") as f:
-        f.write(rust_src)
-    tmp = os.path.join(d, f"cp_tmp{os.getpid()}_{threading.get_ident()}_{h}{_lib_ext()}")
-    r = subprocess.run([rustc, "--crate-type", "cdylib", *flags, "-o", tmp, src],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
-    if r.returncode != 0:
-        raise BuildError("rustc failed:\n" + r.stderr[-3000:])
-    try:
-        os.replace(tmp, out)
-    except OSError:
-        if not os.path.exists(out):
-            raise
-    for extra in (tmp + ".lib", tmp + ".exp", tmp[:-len(_lib_ext())] + ".pdb", tmp + ".pdb"):
         try:
-            os.remove(extra)
+            os.utime(out)  # LRU touch for pruning
         except OSError:
             pass
+        return out
+    lock = os.path.join(d, f"cp_{h}.lock")
+    acquired = False
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        try:
+            os.mkdir(lock)
+            acquired = True
+            break
+        except FileExistsError:
+            if os.path.exists(out):
+                return out
+            try:
+                if time.time() - os.stat(lock).st_mtime > 180:
+                    os.rmdir(lock)  # stale lock from a crashed compile
+                    continue
+            except OSError:
+                pass
+            time.sleep(0.05)
+        except OSError:
+            break
+    try:
+        if os.path.exists(out):
+            return out
+        src = os.path.join(d, f"cp_tmp{os.getpid()}_{threading.get_ident()}_{h}.rs")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(rust_src)
+        tmp = os.path.join(d, f"cp_tmp{os.getpid()}_{threading.get_ident()}_{h}{_lib_ext()}")
+        try:
+            r = subprocess.run([rustc, "--crate-type", "cdylib", *flags, "-o", tmp, src],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=300)
+        finally:
+            try:
+                os.remove(src)
+            except OSError:
+                pass
+        if r.returncode != 0:
+            raise BuildError("rustc failed:\n" + r.stderr[-3000:])
+        try:
+            os.replace(tmp, out)
+        except OSError:
+            if not os.path.exists(out):
+                raise
+        for extra in (tmp + ".lib", tmp + ".exp", tmp[:-len(_lib_ext())] + ".pdb", tmp + ".pdb"):
+            try:
+                os.remove(extra)
+            except OSError:
+                pass
+    finally:
+        if acquired:
+            try:
+                os.rmdir(lock)
+            except OSError:
+                pass
+    _prune_cache(d, keep=out)
     return out
 
 
@@ -2178,10 +2339,19 @@ class _Spec:
                 at += [ctypes.c_void_p, ctypes.c_size_t]
         if _is_tuple(ret):
             at += [ctypes.POINTER(_CTYPE[e]) for e in _tuple_elems(ret)]
+        if ret in (STR, LINT, LFLT):
+            at += [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
+                   ctypes.POINTER(ctypes.c_size_t)]
         at.append(ctypes.POINTER(ctypes.c_int32))
         fn.argtypes = at
-        fn.restype = ctypes.c_int64 if _is_tuple(ret) else _CTYPE[ret]
+        fn.restype = ctypes.c_int64 if (_is_tuple(ret) or ret in (STR, LINT, LFLT)) else _CTYPE[ret]
         self.fn = fn
+        if ret in (STR, LINT, LFLT):
+            free = getattr(self.lib, {STR: "cp_free_u32", LINT: "cp_free_i64",
+                                      LFLT: "cp_free_f64"}[ret])
+            free.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            free.restype = None
+            self._free = free
 
     def call(self, args):
         for name, val, pyfn in self.guards:
@@ -2198,10 +2368,25 @@ class _Spec:
         if _is_tuple(self.ret):
             outs = [_CTYPE[e]() for e in _tuple_elems(self.ret)]
             flat += [ctypes.byref(o) for o in outs]
+        buf = None
+        if self.ret in (STR, LINT, LFLT):
+            buf = (ctypes.c_void_p(0), ctypes.c_size_t(0), ctypes.c_size_t(0))
+            flat += [ctypes.byref(b) for b in buf]
         err = ctypes.c_int32(0)
         r = self.fn(*flat, ctypes.byref(err))
         if err.value:
             return _FALLBACK
+        if buf is not None:
+            ptr, n, cap = buf[0].value, buf[1].value, buf[2].value
+            try:
+                if n == 0:
+                    return "" if self.ret == STR else []
+                tc = {STR: ctypes.c_uint32, LINT: ctypes.c_int64,
+                      LFLT: ctypes.c_double}[self.ret]
+                data = list((tc * n).from_address(ptr))
+                return "".join(chr(c) for c in data) if self.ret == STR else data
+            finally:
+                self._free(ptr, n, cap)
         if outs or _is_tuple(self.ret):
             return tuple(o.value for o in outs)
         return r
@@ -2257,6 +2442,17 @@ def _build_rust(jf: "JitFunction", argtypes: Tuple[str, ...]):
             f'#[no_mangle]\npub extern "C" fn cp_entry({", ".join(sig)}) -> i64 {{\n'
             f'    match {root.name}({", ".join(call + ["0"])}) {{\n'
             f'        Ok(v) => {{ {writes} 0 }},\n'
+            f'        Err(e) => {{ unsafe {{ *err = e; }} 0 }}\n'
+            f'    }}\n}}\n')
+    elif root.ret in (STR, LINT, LFLT):
+        elem = {STR: "u32", LINT: "i64", LFLT: "f64"}[root.ret]
+        sig.append(f"o_ptr: *mut *mut {elem}, o_len: *mut usize, o_cap: *mut usize")
+        sig.append("err: *mut i32")
+        parts.append(
+            f'#[no_mangle]\npub extern "C" fn cp_entry({", ".join(sig)}) -> i64 {{\n'
+            f'    match {root.name}({", ".join(call + ["0"])}) {{\n'
+            f'        Ok(mut v) => {{ unsafe {{ *o_ptr = v.as_mut_ptr(); *o_len = v.len(); '
+            f'*o_cap = v.capacity(); }} std::mem::forget(v); 0 }},\n'
             f'        Err(e) => {{ unsafe {{ *err = e; }} 0 }}\n'
             f'    }}\n}}\n')
     else:
