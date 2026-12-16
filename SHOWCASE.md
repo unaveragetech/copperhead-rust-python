@@ -369,6 +369,66 @@ access can only receive an index `ix()` already validated.
   and the FFI entry point. Everything else is checked arithmetic returning
   error codes; a wrong answer is treated as a bug, not a trade-off.
 
+## 🦀 vs hand-written Rust: median 51% of the speed, exact semantics included
+
+Faster than CPython is the easy claim. The harder question: how close
+is the generated Rust to Rust a person would write? We wrote the seven
+showcase workloads by hand — idiomatically: unsigned types, iterators
+and slices instead of index arithmetic, a `Body` struct for n-body,
+`bool` sieve flags, a wrapping-arithmetic LCG — held the algorithm
+constant (no memoised Collatz, bitset sieve or SIMD matmul), compiled
+with exactly Copperhead's rustc flags, and measured all four ways in
+one run on 2026-12-16 (best of 15 native, interleaved; best of 3
+CPython; **results verified equal** across every column):
+
+| workload | CPython | Copperhead-generated | hand-written (ctypes) | hand-written (pure) | % of hand-written speed |
+|---|---:|---:|---:|---:|---:|
+| fib(30) recursion | 142.3 ms | 7.24 ms | 3.64 ms | 3.79 ms | **50%** |
+| Collatz up to 300,000 | 3,061 ms | 99.2 ms | 60.9 ms | 61.0 ms | **61%** |
+| Sieve n = 5,000,000 | 767 ms | 52.6 ms | 22.2 ms | 23.7 ms | **42%** |
+| Mandelbrot 400×400 | 1,171 ms | 46.8 ms | 37.0 ms | 37.1 ms | **79%** |
+| Matrix multiply 90³ | 53.7 ms | 0.87 ms | 0.45 ms | 0.44 ms | **51%** |
+| Monte Carlo π, 2M samples | 1,117 ms | 18.9 ms | 6.00 ms | 6.05 ms | **32%** |
+| N-body, 20k steps | 158 ms | 3.14 ms | 1.92 ms | 2.38 ms | **61%** |
+
+![CPython vs Copperhead vs hand-written Rust](docs/assets/handwritten.png)
+
+**Median 51%, range 32–79%.** The gap is not interpreter overhead —
+there is no interpreter left — it's the price of exact CPython
+semantics, itemised honestly:
+
+- **Floor division/modulo helpers.** Collatz and Monte Carlo pay
+  `fdiv_i`/`mod_i` per iteration because Rust `/` truncates toward
+  zero and Python floors; hand-written `u64`/`u32` code truncates,
+  masks, and wraps. Monte Carlo is the worst ratio (32%) for exactly
+  this reason.
+- **Overflow checks.** Every integer add/multiply is `checked_*`
+  returning an error code, so outgrowing 64 bits re-runs in Python
+  and returns the true big int. In fib that's a `Result` plus a
+  depth guard on each of ~2.7M recursive calls (50%).
+- **Index validation.** `ix()` proves each index (negative-index
+  adjustment included) before a `get_unchecked` access — single
+  check, but still a check the iterator/slice version never makes.
+  The sieve also touches 40 MB of `i64` flags where hand-written
+  `bool` flags are 5 MB (42%).
+- **Fixed call cost ~6.1 µs** (type classification, specialisation
+  lookup, argument flattening in the Python wrapper; raw ctypes is
+  ~0.4 µs). Noise at millisecond scale, a hard floor for tiny
+  functions — a jitted function doing a few microseconds of work can
+  be slower than plain Python.
+- **Not the gap:** the FFI boundary itself. Hand-written pure vs
+  hand-written via ctypes differs by less than run-to-run noise at
+  these scales. And float-heavy Mandelbrot, where semantics helpers
+  barely appear, reaches 79% — close to the codegen ceiling.
+
+Closing the rest means proving properties the translator currently
+can't — non-negativity for floor-division elision, index ranges for
+`ix()` elision, no-overflow for unchecked arithmetic — and each proof
+has to be exactly right or the never-silently-wrong guarantee breaks.
+Full method, per-case analysis and reproduction:
+[`benchmarks/handwritten/RESULTS.md`](benchmarks/handwritten/RESULTS.md)
+(`python benchmarks/handwritten/bench.py`).
+
 ## 🔒 Semantics guarantees
 
 - **Exact CPython semantics** for everything that compiles: floor
