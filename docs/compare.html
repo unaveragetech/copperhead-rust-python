@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Copperhead — comparison</title>
+<style>
+ body{background:#0a0a10;color:#fff4d6;font-family:system-ui,sans-serif;margin:0;padding:20px}
+ a{color:#f09c48} h1{margin:.2em 0} .sub{color:#9696a5;line-height:1.5;max-width:900px}
+ .race{display:flex;gap:16px;flex-wrap:wrap;margin:16px 0}
+ .panel{background:#12121c;border:1px solid #2a2a3a;border-radius:14px;padding:12px}
+ canvas{width:432px;max-width:92vw;image-rendering:pixelated;border-radius:8px;background:#000}
+ .badge{display:inline-block;background:#22222f;border-radius:999px;padding:3px 12px;margin-right:6px;font-size:13px}
+ .badge.hot{background:#f09c48;color:#1a1005;font-weight:800}
+ button{background:#f09c48;border:0;border-radius:999px;padding:8px 20px;font-weight:700;cursor:pointer;margin-right:8px}
+ button.alt{background:#22222f;color:#fff4d6}
+ pre{background:#0d0d16;border:1px solid #2a2a3a;border-radius:12px;padding:14px;overflow:auto;
+     font-size:12.5px;line-height:1.55;max-height:560px}
+ .line{display:block;padding:0 6px;border-radius:4px;white-space:pre}
+ .py-hl{background:rgba(80,140,255,.28)} .jit-hl{background:rgba(240,156,72,.30)}
+ .counters{font-variant-numeric:tabular-nums;color:#c9c9d4;line-height:1.7}
+</style></head><body>
+<p><a href="gallery.html">← gallery</a></p>
+<h1 id="title">Loading…</h1>
+<p class="sub" id="blurb"></p>
+<div id="badges"></div>
+<div class="race">
+ <div class="panel"><h3>CPython</h3><canvas id="py" width="192" height="144"></canvas>
+  <div class="counters" id="py-count"></div></div>
+ <div class="panel"><h3>Copperhead @cp.jit</h3><canvas id="jit" width="192" height="144"></canvas>
+  <div class="counters" id="jit-count"></div></div>
+</div>
+<button id="play">Pause</button>
+<button class="alt" id="mode">Mode: true proportion</button>
+<h2>Code execution trace</h2>
+<p class="sub">Blue = where CPython is in the program, copper = Copperhead. Honest label:
+not a live debugger — position derives from measured ms/frame, split across the frame's
+phases by analytic work-unit counts. The source below is exactly the function that ran,
+unchanged, on both sides.</p>
+<pre id="code"></pre>
+<script>
+const name = new URLSearchParams(location.search).get('name');
+let D=null, playing=true, synced=false, start=performance.now(), pausedAt=0;
+const sheet=new Image();
+function draw(cv, frame){
+  const c=document.getElementById(cv), x=c.getContext('2d');
+  const f=((frame%48)+48)%48;
+  x.drawImage(sheet,(f%8)*192,Math.floor(f/8)*144,192,144,0,0,192,144);
+}
+function tick(now){
+  if(D && sheet.complete){
+    const el=playing?(now-start)/1000:pausedAt;
+    const pyF=synced?el*D.jit_fps:el*D.py_fps, jitF=el*D.jit_fps;
+    draw('py',Math.floor(pyF)); draw('jit',Math.floor(jitF));
+    const fmt=(f,fps)=>`frame ${Math.floor(f)} · ${fps.toFixed(1)} fps · `+
+      `${(f*D.units_per_frame/1e6).toFixed(1)}M ${D.unit} computed`;
+    document.getElementById('py-count').textContent=fmt(pyF,D.py_fps);
+    document.getElementById('jit-count').textContent=fmt(jitF,D.jit_fps);
+    const lines=document.querySelectorAll('.line'), n=lines.length;
+    const pos=f=>Math.floor(((f%1)+1)%1*n);
+    lines.forEach((l,i)=>{l.className='line'+(i===pos(pyF)?' py-hl':'')+(i===pos(jitF)?' jit-hl':'');});
+  }
+  requestAnimationFrame(tick);
+}
+fetch('gallery50-data.json').then(r=>r.json()).then(all=>{
+  D=all.find(a=>a.name===name)||all[0];
+  document.title='Copperhead — '+D.title;
+  document.getElementById('title').textContent=D.title;
+  document.getElementById('blurb').textContent=
+    `${D.category} · one Python function, ${D.units_per_frame.toLocaleString()} ${D.unit} per frame, `+
+    `sampled frames verified exactly equal. Python ${D.python}.`;
+  document.getElementById('badges').innerHTML=
+    `<span class="badge">CPython ${D.py_fps.toFixed(1)} fps (${D.py_ms.toFixed(0)} ms)</span>`+
+    `<span class="badge">Copperhead ${D.jit_fps.toFixed(0)} fps (${D.jit_ms.toFixed(1)} ms)</span>`+
+    `<span class="badge hot">${D.speedup.toFixed(0)}× faster</span>`;
+  document.getElementById('code').innerHTML=D.source.split('\n')
+    .map(l=>`<span class="line">${l.replace(/&/g,'&amp;').replace(/</g,'&lt;')||' '}</span>`).join('');
+  sheet.src='assets/'+D.name+'-sheet.jpg';
+  requestAnimationFrame(tick);
+});
+document.getElementById('play').onclick=e=>{
+  playing=!playing;
+  if(!playing) pausedAt=(performance.now()-start)/1000;
+  else start=performance.now()-pausedAt*1000;
+  e.target.textContent=playing?'Pause':'Play';
+};
+document.getElementById('mode').onclick=e=>{
+  synced=!synced; start=performance.now(); pausedAt=0;
+  e.target.textContent='Mode: '+(synced?'synced':'true proportion');
+};
+</script></body></html>

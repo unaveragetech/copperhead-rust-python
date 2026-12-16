@@ -476,3 +476,62 @@ Every star pulls on every other star: 1.21M pairwise gravity interactions per fr
 
 Regenerate everything with `python benchmarks/gallery_showcase.py`.
 <!-- GALLERY:END -->
+
+<!-- GALLERY50:START -->
+### 50 more comparisons
+
+Plus the original five above, the [gallery](https://unaveragetech.github.io/copperhead-rust-python/gallery.html) now holds **55 animations** — fractals, physics, cellular automata, geometry, fields, raymarching and math curves. Every one is a single Python function run unchanged in CPython and under `@cp.jit`, sampled frames verified exactly equal, with strong visible motion (zooms, travelling waves, orbits, growth). Measured on Python 3.12.3.
+
+| Animation | Category | CPython fps | Copperhead fps | Speed-up |
+|---|---|---|---|---|
+| [Ocean — Gerstner wave shading](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=ocean) | Fields | 0.9 | 66 | **77×** |
+| [Bifurcation — logistic map sweep](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=bifurcation) | Math | 1.5 | 97 | **64×** |
+| [Truchet tiles — flowing maze](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=truchet) | Fields | 1.2 | 73 | **63×** |
+| [Collatz field — hailstone terrain](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=collatz-field) | Math | 1.1 | 54 | **49×** |
+| [Hex tiling — pulsing honeycomb](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=hex-pulse) | Fields | 1.1 | 53 | **47×** |
+| [Wave equation — rippling pond](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=wave-eq) | Cellular | 0.4 | 17 | **37×** |
+| [Complex phase portrait — spinning zeros](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=phase-portrait) | Fields | 0.7 | 25 | **37×** |
+| [Moiré — rotating grid interference](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=moire) | Fields | 1.7 | 60 | **36×** |
+| [Heat diffusion — pulsing sources](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=heat) | Cellular | 0.3 | 8 | **30×** |
+| [Plasma — travelling wave soup](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=plasma-waves) | Fields | 0.4 | 11 | **27×** |
+| [Tunnel flythrough — infinite corridor](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=tunnel) | Fields | 3.1 | 76 | **25×** |
+| [Julia set — orbiting constant](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=julia-orbit) | Fractals | 0.3 | 6 | **21×** |
+| [Prime spiral — rotating number field](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=prime-spiral) | Fields | 0.6 | 13 | **21×** |
+| [Burning Ship — zoom dive](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=burning-ship) | Fractals | 0.1 | 3 | **21×** |
+| [Game of Life — glider soup](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=life) | Cellular | 0.3 | 6 | **19×** |
+| [Metaballs — merging liquid blobs](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=metaballs) | Geometry | 1.3 | 24 | **19×** |
+| [Celtic fractal — knot zoom](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=celtic) | Fractals | 0.9 | 16 | **18×** |
+| [Brian's Brain — firing neurons](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=brians-brain) | Cellular | 0.4 | 7 | **17×** |
+| [Raymarched fractal fold — infinite boxes](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=sdf-fold) | Render | 2.0 | 34 | **17×** |
+| [Voronoi — morphing cells](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=voronoi) | Geometry | 0.6 | 9 | **17×** |
+| [Multibrot — power morphing](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=multibrot) | Fractals | 0.2 | 3 | **16×** |
+| [Newton fractal — rotating roots](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=newton) | Fractals | 1.7 | 26 | **15×** |
+| [Forest fire — burning fronts](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=forest-fire) | Cellular | 0.6 | 8 | **14×** |
+| [Cloth — wind-blown fabric shading](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=cloth) | Cellular | 0.7 | 9 | **14×** |
+| [Sandpile — avalanching grains](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=sandpile) | Cellular | 0.5 | 7 | **14×** |
+| [Tricorn — rotating conjugate fractal](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=tricorn) | Fractals | 0.7 | 9 | **13×** |
+| [Raymarched torus knot — tumbling](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=sdf-torus) | Render | 4.5 | 57 | **13×** |
+| [Aurora — flowing curtains](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=aurora) | Geometry | 0.4 | 5 | **12×** |
+| [Fireflies — pulsing swarm glow](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=fireflies) | Geometry | 0.3 | 3 | **10×** |
+| [Cyclic cellular automaton — spirals](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=cyclic-ca) | Cellular | 1.0 | 9 | **9×** |
+| [Raymarched terrain — flying over peaks](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=sdf-terrain) | Render | 3.6 | 28 | **8×** |
+| [Lissajous field — weaving curves](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=lissajous) | Fields | 1.3 | 10 | **8×** |
+| [Phoenix fractal — sweeping wings](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=phoenix) | Fractals | 6.6 | 49 | **7×** |
+| [Gravity lensing — bending rings](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=gravity-lens) | Geometry | 1.2 | 9 | **7×** |
+| [Boids — flocking swarm](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=boids) | Physics | 12.1 | 77 | **6×** |
+| [Double-pendulum swarm trails](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=pendulum-swarm) | Physics | 12.1 | 76 | **6×** |
+| [Diffraction — expanding rings](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=diffraction) | Geometry | 1.1 | 7 | **6×** |
+| [Slime mold — chemotaxis agents](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=slime) | Physics | 2.1 | 13 | **6×** |
+| [Interference — moving wave sources](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=interference) | Geometry | 1.0 | 5 | **6×** |
+| [Lorenz attractor — butterfly trails](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=lorenz) | Physics | 5.4 | 29 | **5×** |
+| [Rössler attractor — spiral bands](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=rossler) | Physics | 4.7 | 24 | **5×** |
+| [Kaleidoscope — rotating mirrors](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=kaleidoscope) | Geometry | 1.0 | 5 | **5×** |
+| [Domain-warped fBm — flowing marble](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=fbm-warp) | Fields | 0.5 | 2 | **5×** |
+| [Orbital mechanics — slingshot moons](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=orbital) | Physics | 4.1 | 17 | **4×** |
+| [Mandelbulb slice — breathing power](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=mandelbulb-slice) | Fractals | 0.3 | 1 | **4×** |
+| [Raymarched gyroid — morphing lattice](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=sdf-gyroid) | Render | 5.6 | 22 | **4×** |
+| [Fourier epicycles — drawing with circles](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=epicycles) | Math | 27.4 | 84 | **3×** |
+| [Phyllotaxis — sunflower growth](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=phyllotaxis) | Physics | 5.3 | 13 | **3×** |
+| [Curl-noise flow — streaming streaks](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=curl-flow) | Fields | 0.4 | 1 | **2×** |
+| [Starfield warp — flying through stars](https://unaveragetech.github.io/copperhead-rust-python/compare.html?name=starfield) | Physics | 9.0 | 20 | **2×** |
+<!-- GALLERY50:END -->
