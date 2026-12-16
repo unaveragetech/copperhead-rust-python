@@ -285,7 +285,7 @@ def test_dict_int_key_float_bool_needle():
           + (4 if 1.5 in d else 0) + d[1.0] + d[True], {1: 10, 2: 20})
 
 
-def test_dict_empty_and_mutation_fall_back():
+def test_dict_empty_falls_back_mutation_native():
     @cp.jit
     def getlen(d):
         return len(d)
@@ -297,10 +297,9 @@ def test_dict_empty_and_mutation_fall_back():
         d[1] = 5
         return len(d)
     d = {1: 1}
-    with pytest.warns(cp.CopperheadWarning):
-        assert mutate(d) == 1
+    assert mutate(d) == 1
     assert d == {1: 5}
-    assert mutate.native_calls == 0
+    assert mutate.native_calls == 1
 
 
 @cp.jit

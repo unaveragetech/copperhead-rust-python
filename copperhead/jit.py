@@ -56,10 +56,13 @@ __all__ = [
 ]
 
 INT, FLOAT, BOOL, LINT, LFLT = "int", "float", "bool", "list[int]", "list[float]"
-STR = "str"      # Vec<u32> of code points (params arrive as &[u32])
+STR = "str"      # Vec<u32> of code points
 CHAR = "char"    # one code point, u32; a 1-char str in Python terms
+LSTR = "list[str]"
+BYTES = "bytes"
+NONE = "none"
 RS = {INT: "i64", FLOAT: "f64", BOOL: "bool", LINT: "Vec<i64>", LFLT: "Vec<f64>",
-      STR: "Vec<u32>", CHAR: "u32"}
+      STR: "Vec<u32>", CHAR: "u32", LSTR: "Vec<Vec<u32>>", BYTES: "Vec<u8>", NONE: "()"}
 
 
 def _dict_type(k, v) -> str:
@@ -96,9 +99,12 @@ def _rs(t: str) -> str:
         if len(elems) == 1:
             return f"({RS[elems[0]]},)"
         return "(" + ", ".join(RS[e] for e in elems) + ")"
+    if _is_dict(t):
+        k, v = _dict_kv(t)
+        return "Dict" + ("I" if k == INT else "S") + ("I" if v == INT else "F")
     return RS[t]
-ELEM = {LINT: INT, LFLT: FLOAT}
-LISTOF = {INT: LINT, FLOAT: LFLT}
+ELEM = {LINT: INT, LFLT: FLOAT, LSTR: STR}
+LISTOF = {INT: LINT, FLOAT: LFLT, STR: LSTR}
 SCALARS = (INT, FLOAT, BOOL)
 MAX_I64 = 2 ** 63 - 1
 MIN_I64 = -(2 ** 63)
@@ -306,7 +312,7 @@ fn dict_find_i(idx: &[u32], keys: &[i64], k: i64) -> Option<usize> {
     }
 }
 fn dict_get_i<T: Copy>(idx: &[u32], keys: &[i64], vals: &[T], k: i64) -> R<T> {
-    match dict_find_i(idx, keys, k) { Some(i) => Ok(vals[i]), None => Err(4) }
+    match dict_find_i(idx, keys, k) { Some(i) => Ok(vals[i]), None => Err(6) }
 }
 fn dict_get_or_i<T: Copy>(idx: &[u32], keys: &[i64], vals: &[T], k: i64, d: T) -> T {
     match dict_find_i(idx, keys, k) { Some(i) => vals[i], None => d }
@@ -358,7 +364,7 @@ fn dict_find_str(idx: &[u32], kd: &[u32], ko: &[i64], n: usize, k: &[u32]) -> Op
 }
 fn dict_get_str<T: Copy>(idx: &[u32], kd: &[u32], ko: &[i64], vals: &[T], k: &[u32]) -> R<T> {
     match dict_find_str(idx, kd, ko, vals.len(), k) {
-        Some(i) => Ok(vals[i]), None => Err(4)
+        Some(i) => Ok(vals[i]), None => Err(6)
     }
 }
 fn dict_get_or_str<T: Copy>(idx: &[u32], kd: &[u32], ko: &[i64], vals: &[T], k: &[u32], d: T) -> T {
@@ -368,6 +374,156 @@ fn dict_get_or_str<T: Copy>(idx: &[u32], kd: &[u32], ko: &[i64], vals: &[T], k: 
 }
 fn dict_contains_str(idx: &[u32], kd: &[u32], ko: &[i64], k: &[u32]) -> bool {
     dict_find_str(idx, kd, ko, ko.len() - 1, k).is_some()
+}
+// Dict values: owned structs so dicts can be locals, returned, and
+// mutated through &mut parameters (copy-back at the entry boundary).
+#[derive(Clone, Default)] struct DictII { k: Vec<i64>, v: Vec<i64>, idx: Vec<u32> }
+#[derive(Clone, Default)] struct DictIF { k: Vec<i64>, v: Vec<f64>, idx: Vec<u32> }
+#[derive(Clone, Default)] struct DictSI { kd: Vec<u32>, ko: Vec<i64>, v: Vec<i64>, idx: Vec<u32> }
+#[derive(Clone, Default)] struct DictSF { kd: Vec<u32>, ko: Vec<i64>, v: Vec<f64>, idx: Vec<u32> }
+fn dict_reindex_i(k: &[i64]) -> Vec<u32> { dict_index_i(k) }
+fn dict_reindex_s(kd: &[u32], ko: &[i64], n: usize) -> Vec<u32> { dict_index_str(kd, ko, n) }
+
+macro_rules! dict_i_impl { ($name:ident, $vt:ty) => {
+    impl $name {
+        fn set(&mut self, k: i64, v: $vt) {
+            match dict_find_i(&self.idx, &self.k, k) {
+                Some(i) => self.v[i] = v,
+                None => { self.k.push(k); self.v.push(v);
+                          if self.k.len() > DICT_HASH_MIN { self.idx = dict_index_i(&self.k); } }
+            }
+        }
+        fn del(&mut self, k: i64) -> R<()> {
+            match dict_find_i(&self.idx, &self.k, k) {
+                Some(i) => { self.k.remove(i); self.v.remove(i);
+                             self.idx = dict_index_i(&self.k); Ok(()) }
+                None => Err(6)
+            }
+        }
+        fn pop(&mut self, k: i64) -> R<$vt> {
+            match dict_find_i(&self.idx, &self.k, k) {
+                Some(i) => { self.k.remove(i); let v = self.v.remove(i);
+                             self.idx = dict_index_i(&self.k); Ok(v) }
+                None => Err(6)
+            }
+        }
+    }
+} }
+dict_i_impl!(DictII, i64);
+dict_i_impl!(DictIF, f64);
+macro_rules! dict_s_impl { ($name:ident, $vt:ty) => {
+    impl $name {
+        fn set(&mut self, k: &[u32], v: $vt) {
+            match dict_find_str(&self.idx, &self.kd, &self.ko, self.v.len(), k) {
+                Some(i) => self.v[i] = v,
+                None => { if self.ko.is_empty() { self.ko.push(0); }
+                          self.kd.extend_from_slice(k);
+                          self.ko.push(self.kd.len() as i64);
+                          self.v.push(v);
+                          if self.v.len() > DICT_HASH_MIN {
+                              self.idx = dict_index_str(&self.kd, &self.ko, self.v.len()); } }
+            }
+        }
+        fn del(&mut self, k: &[u32]) -> R<()> {
+            match dict_find_str(&self.idx, &self.kd, &self.ko, self.v.len(), k) {
+                Some(i) => { self.remove_at(i); Ok(()) }
+                None => Err(6)
+            }
+        }
+        fn pop(&mut self, k: &[u32]) -> R<$vt> {
+            match dict_find_str(&self.idx, &self.kd, &self.ko, self.v.len(), k) {
+                Some(i) => { let v = self.v[i]; self.remove_at(i); Ok(v) }
+                None => Err(6)
+            }
+        }
+        fn remove_at(&mut self, i: usize) {
+            let (a, b) = (self.ko[i] as usize, self.ko[i + 1] as usize);
+            self.kd.drain(a..b);
+            let removed = (b - a) as i64;
+            self.ko.remove(i + 1);
+            for o in self.ko.iter_mut().skip(i + 1) { *o -= removed; }
+            self.v.remove(i);
+            self.idx = dict_index_str(&self.kd, &self.ko, self.v.len());
+        }
+    }
+} }
+dict_s_impl!(DictSI, i64);
+dict_s_impl!(DictSF, f64);
+// List mutation helpers (exact CPython errors via error codes).
+fn list_insert<T>(v: &mut Vec<T>, i: i64, x: T) {
+    let n = v.len() as i64;
+    let j = if i < 0 { (i + n).max(0) } else { i.min(n) };
+    v.insert(j as usize, x);
+}
+fn list_pop<T>(v: &mut Vec<T>, i: i64) -> R<T> {
+    let j = ix(i, v.len()).map_err(|_| 4)?;
+    Ok(v.remove(j))
+}
+fn list_remove_i(v: &mut Vec<i64>, x: i64) -> R<()> {
+    match v.iter().position(|&y| y == x) {
+        Some(i) => { v.remove(i); Ok(()) }
+        None => Err(2)
+    }
+}
+fn list_remove_f(v: &mut Vec<f64>, x: f64) -> R<()> {
+    if x.is_nan() { return Err(10); }
+    match v.iter().position(|&y| y == x) {
+        Some(i) => { v.remove(i); Ok(()) }
+        None => Err(2)
+    }
+}
+fn list_remove_s(v: &mut Vec<Vec<u32>>, x: &[u32]) -> R<()> {
+    match v.iter().position(|y| y.as_slice() == x) {
+        Some(i) => { v.remove(i); Ok(()) }
+        None => Err(2)
+    }
+}
+fn sort_i(v: &mut Vec<i64>, rev: bool) {
+    if rev { v.sort_unstable_by(|a, b| b.cmp(a)); } else { v.sort_unstable(); }
+}
+fn sort_f(v: &mut Vec<f64>, rev: bool) -> R<()> {
+    if v.iter().any(|x| x.is_nan()) { return Err(10); }
+    if rev { v.sort_by(|a, b| b.partial_cmp(a).unwrap()); }
+    else { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); }
+    Ok(())
+}
+fn sort_s(v: &mut Vec<Vec<u32>>, rev: bool) {
+    if rev { v.sort_by(|a, b| b.cmp(a)); } else { v.sort(); }
+}
+fn slice_assign<T: Clone>(v: &mut Vec<T>, lo: Option<i64>, hi: Option<i64>,
+                          st: Option<i64>, items: Vec<T>) -> R<()> {
+    let step = st.unwrap_or(1);
+    if step == 0 { return Err(2); }
+    let n = v.len() as i64;
+    if step == 1 {
+        let clamp = |x: i64| -> i64 {
+            let mut x = x;
+            if x < 0 { x += n; if x < 0 { x = 0; } } else if x > n { x = n; }
+            x
+        };
+        let start = lo.map(clamp).unwrap_or(0);
+        let mut stop = hi.map(clamp).unwrap_or(n);
+        if stop < start { stop = start; }
+        v.splice(start as usize..stop as usize, items);
+        return Ok(());
+    }
+    // Extended slice: lengths must match exactly.
+    let (lower, upper) = if step > 0 { (0i64, n) } else { (-1i64, n - 1) };
+    let clamp = |x: i64| -> i64 {
+        let mut x = x;
+        if x < 0 { x += n; if x < lower { x = lower; } }
+        else if x > upper { x = upper; }
+        x
+    };
+    let start = lo.map(clamp).unwrap_or(if step > 0 { 0 } else { n - 1 });
+    let stop = hi.map(clamp).unwrap_or(if step > 0 { n } else { -1 });
+    let mut idxs = Vec::new();
+    let mut i = start;
+    if step > 0 { while i < stop { idxs.push(i); i += step; } }
+    else { while i > stop { idxs.push(i); i += step; } }
+    if idxs.len() != items.len() { return Err(2); }
+    for (j, item) in idxs.iter().zip(items) { v[*j as usize] = item; }
+    Ok(())
 }
 // Return-buffer protocol: entry leaks the result Vec via out-params
 // (ptr/len/cap); Python copies the data out, then calls the matching
@@ -380,6 +536,9 @@ fn dict_contains_str(idx: &[u32], kd: &[u32], ko: &[i64], k: &[u32]) -> bool {
     if c > 0 { unsafe { drop(Vec::from_raw_parts(p, n, c)); } }
 }
 #[no_mangle] pub extern "C" fn cp_free_u32(p: *mut u32, n: usize, c: usize) {
+    if c > 0 { unsafe { drop(Vec::from_raw_parts(p, n, c)); } }
+}
+#[no_mangle] pub extern "C" fn cp_free_u8(p: *mut u8, n: usize, c: usize) {
     if c > 0 { unsafe { drop(Vec::from_raw_parts(p, n, c)); } }
 }
 fn mk_vec<T: Clone>(x: T, n: i64) -> R<Vec<T>> {
@@ -438,6 +597,12 @@ def _ann_to_type(ann) -> Optional[str]:
             return LINT
         if s in ("list[float]", "List[float]"):
             return LFLT
+        if s in ("list[str]", "List[str]"):
+            return LSTR
+        if s == "bytes":
+            return BYTES
+        if s == "None":
+            return NONE
         if s.startswith("dict[") and s.endswith("]"):
             parts = s[len("dict["):-1].split(",")
             if len(parts) == 2 and parts[0] in ("int", "str") and parts[1] in ("int", "float"):
@@ -568,10 +733,10 @@ class _FnGen:
                         if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name):
                             names.add(sub.value.id)
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
-                    and isinstance(n.func.value, ast.Name) and n.func.attr == "append":
+                    and isinstance(n.func.value, ast.Name) and n.func.attr in (
+                        "append", "extend", "insert", "remove", "pop", "clear",
+                        "sort", "reverse", "update", "setdefault", "popitem"):
                 names.add(n.func.value.id)
-            elif isinstance(n, ast.Delete):
-                raise Unsupported("del statement")
         return names
 
     def fresh(self, base="t"):
@@ -600,14 +765,12 @@ class _FnGen:
                 sig.append(f"mut {p}: {_rs(t)}")
             elif t == STR:
                 sig.append(f"mut {p}: Vec<u32>")
+            elif t == BYTES:
+                sig.append(f"mut {p}: Vec<u8>")
             elif _is_dict(t):
-                k, v = _dict_kv(t)
-                if k == INT:
-                    sig.append(f"{p}_k: &[i64], {p}_v: &[{RS[v]}]")
-                else:
-                    sig.append(f"{p}_kd: &[u32], {p}_ko: &[i64], {p}_v: &[{RS[v]}]")
+                sig.append(f"mut {p}: &mut {_rs(t)}")
             else:
-                sig.append(f"{p}: &[{RS[ELEM[t]]}]")
+                sig.append(f"mut {p}: &mut {_rs(t)}")
         sig.append("__d: u32")
         decls = []
         for v, t in self.vars.items():
@@ -616,16 +779,13 @@ class _FnGen:
             if _is_tuple(t):
                 init = "(" + ", ".join({INT: "0", FLOAT: "0.0", BOOL: "false"}[e]
                                         for e in _tuple_elems(t)) + ("," if len(_tuple_elems(t)) == 1 else "") + ")"
+            elif _is_dict(t):
+                init = f"{_rs(t)}::default()"
+            elif t == NONE:
+                init = "()"
             else:
                 init = {INT: "0", FLOAT: "0.0", BOOL: "false", CHAR: "0"}.get(t, "Vec::new()")
             decls.append(f"    let mut {v}: {_rs(t)} = {init};")
-        for p, t in zip(self.params, self.argtypes):
-            if _is_dict(t):
-                k, v = _dict_kv(t)
-                if k == INT:
-                    decls.append(f"    let {p}_idx: Vec<u32> = dict_index_i({p}_k);")
-                else:
-                    decls.append(f"    let {p}_idx: Vec<u32> = dict_index_str({p}_kd, {p}_ko, {p}_v.len());")
         head = f"fn {self.unit.name}({', '.join(sig)}) -> R<{_rs(self.ret)}> {{\n"
         if not self.unit.leaf:
             head += f"    if __d > {MAX_DEPTH} {{ return Err(5); }}\n"
@@ -692,24 +852,20 @@ class _FnGen:
 
     def s_Expr(self, s):
         v = s.value
-        if isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and v.func.attr == "append" \
-                and isinstance(v.func.value, ast.Name):
-            nm = v.func.value.id
-            t = self.vars.get(nm)
-            if t not in ELEM or nm in self.arg_set:
-                self.err(s, "append is only supported on lists created inside the function")
-            if len(v.args) != 1 or v.keywords:
-                self.err(s, "append takes one argument")
-            c, ct = self.ex(v.args[0])
-            if ct != ELEM[t]:
-                self.err(s, f"cannot append {ct} to {t}")
-            self.need_defined(nm, s)
-            return [f"{nm}.push({c});"], False
-        self.err(s, "expression statements (calls with side effects, print, ...) are not supported")
+        if isinstance(v, ast.Call):
+            c, t = self.ex(v)
+            return [f"let _ = {c};"], False
+        if isinstance(v, ast.Constant):
+            return [], False
+        self.err(s, "expression statements are not supported")
 
     def s_Return(self, s):
         if s.value is None:
-            self.err(s, "bare return (returns None)")
+            if self.ret is None:
+                self.ret = NONE
+            elif self.ret != NONE:
+                self.err(s, f"function returns both {self.ret} and none")
+            return ["return Ok(());"], True
         if isinstance(s.value, ast.List) or (isinstance(s.value, ast.BinOp)
                 and isinstance(s.value.op, ast.Mult)
                 and (isinstance(s.value.left, ast.List) or isinstance(s.value.right, ast.List))):
@@ -720,12 +876,14 @@ class _FnGen:
         if t == CHAR:
             c, t = f"vec![{c}]", STR
         if t in ELEM and isinstance(s.value, ast.Name) and s.value.id in self.arg_set:
-            c = f"({c}).to_vec()"  # returning an argument: copy, never alias caller's list
+            c = f"({c}).clone()"  # returning an argument: copy, never alias caller's list
         if t == STR and isinstance(s.value, ast.Name):
             c = f"({c}).to_vec()"
-        if t not in SCALARS and t not in (STR, LINT, LFLT) and not _is_tuple(t):
-            self.err(s, "only int / float / bool / str / list[int] / list[float] / "
-                        "tuple-of-scalars return values are supported (returning dict falls back)")
+        if _is_dict(t) and isinstance(s.value, ast.Name):
+            c = f"({c}).clone()"
+        if t not in SCALARS and t not in (STR, LINT, LFLT, LSTR, BYTES, NONE) \
+                and not _is_tuple(t) and not _is_dict(t):
+            self.err(s, "unsupported return type")
         if self.ret is None:
             self.ret = t
         elif self.ret != t:
@@ -738,31 +896,147 @@ class _FnGen:
 
     def assign_value(self, node, target, value) -> List[str]:
         if isinstance(target, ast.Name):
-            nm = target.id
-            return self.assign_name(node, nm, value)
+            return self.assign_name(node, target.id, value)
         if isinstance(target, ast.Subscript):
             if not isinstance(target.value, ast.Name):
                 self.err(node, "unsupported subscript assignment")
             nm = target.value.id
             t = self.vars.get(nm)
-            if _is_dict(t):
-                self.err(node, f"mutating dict '{nm}' is not supported (dict arguments are read-only)")
-            if t == STR:
-                self.err(node, "strings are immutable")
-            if t not in ELEM:
-                self.err(node, f"'{nm}' is not a list")
-            if nm in self.arg_set:
-                self.err(node, f"mutating argument '{nm}' is not supported (it would change the caller's list)")
             self.need_defined(nm, node)
+            if _is_dict(t):
+                kt, vt = _dict_kv(t)
+                vc, vty = self.ex(value)
+                if vty != vt:
+                    if vt == FLOAT and vty == INT:
+                        vc = f"({vc} as f64)"
+                    else:
+                        self.err(node, f"cannot store {vty} into {t}")
+                if kt == INT:
+                    kc, kty = self.ex(target.slice)
+                    if kty == BOOL:
+                        kc = f"({kc} as i64)"
+                    elif kty != INT:
+                        self.err(node, "dict key must be int")
+                    return [f"{nm}.set({kc}, {vc});"]
+                ref = self._str_ref(target.slice)
+                if ref is not None:
+                    setup, refcode = ref
+                    return [f"{{ {setup}{nm}.set({refcode}, {vc}); }}"]
+                kc, kty = self.ex(target.slice)
+                if kty != CHAR:
+                    self.err(node, "dict key must be str")
+                return [f"{nm}.set(&[{kc}], {vc});"]
+            if t in (STR, BYTES):
+                self.err(node, "strings/bytes are immutable")
+            if t not in ELEM:
+                self.err(node, f"'{nm}' is not a list or dict")
+            if isinstance(target.slice, ast.Slice):
+                # slice assignment
+                items = self._iterable_vec(value, ELEM[t], node)
+                sl = target.slice
+                def bound(nd):
+                    if nd is None or (isinstance(nd, ast.Constant) and nd.value is None):
+                        return "None"
+                    c, bt = self.ex(nd)
+                    if bt == BOOL:
+                        c = f"({c} as i64)"
+                    elif bt != INT:
+                        self.err(node, "slice bounds must be int or None")
+                    return f"Some({c})"
+                return [f"slice_assign(&mut {nm}, {bound(sl.lower)}, {bound(sl.upper)}, "
+                        f"{bound(sl.step)}, {items})?;"]
             ic, it = self.ex(target.slice)
-            if it != INT:
+            if it == BOOL:
+                ic = f"({ic} as i64)"
+            elif it != INT:
                 self.err(node, "list index must be int")
             vc, vt = self.ex(value)
-            if vt != ELEM[t]:
-                self.err(node, f"cannot store {vt} into {t}")
+            if vt == CHAR and ELEM[t] == STR:
+                vc = f"vec![{vc}]"
+            elif vt != ELEM[t]:
+                if ELEM[t] == FLOAT and vt == INT:
+                    vc = f"({vc} as f64)"
+                else:
+                    self.err(node, f"cannot store {vt} into {t}")
             k = self.fresh("i")
-            return [f"let {k} = ix({ic}, {nm}.len())?;", f"*unsafe {{ {nm}.get_unchecked_mut({k}) }} = {vc};"]
+            return [f"let {k} = ix({ic}, {nm}.len())?;",
+                    f"{nm}[{k}] = {vc};"]
+        if isinstance(target, ast.Tuple):
+            self.err(node, "tuple assignment target here is not supported")
         self.err(node, "unsupported assignment target")
+
+    def _iterable_vec(self, node, elem_t, err_node):
+        """Rust Vec<elem> code from an iterable expression (list/str/dict
+        keys/range/list literal), for extend/slice-assign/join etc."""
+        if isinstance(node, ast.List):
+            if not node.elts:
+                return f"Vec::<{_rs(elem_t)}>::new()"
+            codes = []
+            for e in node.elts:
+                c, t = self.ex(e)
+                if t == CHAR and elem_t == STR:
+                    c = f"vec![{c}]"
+                elif t != elem_t:
+                    if elem_t == FLOAT and t == INT:
+                        c = f"({c} as f64)"
+                    else:
+                        self.err(err_node, f"iterable element {t} does not match {elem_t}")
+                codes.append(c)
+            return f"vec![{', '.join(codes)}]"
+        ref = self._list_ref(node)
+        if ref is not None:
+            setup, refcode, lt = ref
+            if ELEM[lt] != elem_t:
+                self.err(err_node, f"iterable element {ELEM[lt]} does not match {elem_t}")
+            return f"{{ {setup}({refcode}).to_vec() }}"
+        sref = self._str_ref(node)
+        if sref is not None:
+            if elem_t != STR:
+                self.err(err_node, "iterating a string gives str elements")
+            setup, refcode = sref
+            return (f"{{ {setup}({refcode}).iter().map(|&c| vec![c]).collect::<Vec<Vec<u32>>>() }}")
+        nm = self._dict_name(node)
+        if nm is not None:
+            kt, vt = _dict_kv(self.vars[nm])
+            if kt != elem_t:
+                self.err(err_node, "dict keys do not match element type")
+            if kt == INT:
+                return f"{nm}.k.clone()"
+            return (f"(0..{nm}.v.len()).map(|j| dict_key_str(&{nm}.kd, &{nm}.ko, j).to_vec())"
+                    f".collect::<Vec<Vec<u32>>>()")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id == "range" and not node.keywords and 1 <= len(node.args) <= 3:
+            if elem_t != INT:
+                self.err(err_node, "range() gives int elements")
+            parts = []
+            for a in node.args:
+                c, t = self.ex(a)
+                if t != INT:
+                    self.err(err_node, "range() arguments must be int")
+                parts.append(c)
+            if len(parts) == 1:
+                start, stop, step = "0i64", parts[0], "1i64"
+            elif len(parts) == 2:
+                start, stop, step = parts[0], parts[1], "1i64"
+            else:
+                start, stop, step = parts
+            o, i, e, st = self.fresh("v"), self.fresh("i"), self.fresh("e"), self.fresh("s")
+            return (f"{{ let mut {o}: Vec<i64> = Vec::new(); let mut {i}: i64 = {start}; "
+                    f"let {e}: i64 = {stop}; let {st}: i64 = {step}; "
+                    f"if {st} == 0 {{ return Err(2); }} "
+                    f"while if {st} > 0 {{ {i} < {e} }} else {{ {i} > {e} }} "
+                    f"{{ {o}.push({i}); match {i}.checked_add({st}) "
+                    f"{{ Some(v) => {i} = v, None => break }} }} {o} }}")
+        # generator expression / list comprehension producing elem_t
+        if isinstance(node, (ast.GeneratorExp, ast.ListComp)):
+            code, t = self._comprehension(node)
+            if t not in ELEM or ELEM[t] != elem_t:
+                self.err(err_node, "comprehension element type does not match")
+            return code
+        c, t = self.ex(node)
+        if t in ELEM and ELEM[t] == elem_t:
+            return f"({c}).clone()"
+        self.err(err_node, "unsupported iterable")
 
     def assign_name(self, node, nm, value) -> List[str]:
         if isinstance(value, ast.List) or (isinstance(value, ast.BinOp) and isinstance(value.op, ast.Mult)
@@ -774,13 +1048,17 @@ class _FnGen:
             return [f"{nm} = {code};"]
         c, t = self.ex(value)
         if t in ELEM and isinstance(value, ast.Name):
-            self.err(node, "assigning one list variable to another (aliasing) is not supported")
-        if t in ELEM and isinstance(value, ast.Subscript) and not isinstance(value.slice, ast.Slice):
-            self.err(node, "assigning a nested list (aliasing) is not supported")
-        if _is_dict(t):
-            self.err(node, "assigning a dict to another variable is not supported")
+            self.err(node, "assigning one list variable to another (aliasing) is not supported; "
+                           "use xs.copy() or xs[:] for a copy")
+        if _is_dict(t) and isinstance(value, ast.Name):
+            self.err(node, "assigning one dict variable to another (aliasing) is not supported; "
+                           "use d.copy() for a copy")
         if t == STR:
             c = f"({c}).to_vec()"
+        if t == CHAR:
+            c, t = f"vec![{c}]", STR
+        if nm in self.arg_set and (t in ELEM or _is_dict(t)):
+            self.err(node, f"rebinding container argument '{nm}' is not supported")
         self.declare(node, nm, t)
         return [f"{nm} = {c};"]
 
@@ -790,18 +1068,29 @@ class _FnGen:
                 if hint in ELEM:
                     return "Vec::new()", hint
                 self.err(value, "empty list literal needs a type: write `x: list[int] = []`")
-            codes = [self.ex(e) for e in value.elts]
+            codes = []
+            for e in value.elts:
+                c, t = self.ex(e)
+                if t == CHAR:
+                    c, t = f"vec![{c}]", STR
+                elif t == STR:
+                    c = f"({c}).to_vec()"
+                codes.append((c, t))
             et = codes[0][1]
             if et not in LISTOF or any(t != et for _, t in codes):
-                self.err(value, "list literals must contain only ints or only floats")
+                self.err(value, "list literals must contain only ints, only floats or only strings")
             return f"vec![{', '.join(c for c, _ in codes)}]", LISTOF[et]
         left, right = value.left, value.right
         lst, cnt = (left, right) if isinstance(left, ast.List) else (right, left)
         if len(lst.elts) != 1:
             self.err(value, "only [x] * n list repetition is supported")
         ec, et = self.ex(lst.elts[0])
+        if et == CHAR:
+            ec, et = f"vec![{ec}]", STR
+        elif et == STR:
+            ec = f"({ec}).to_vec()"
         if et not in LISTOF:
-            self.err(value, "list elements must be int or float")
+            self.err(value, "list elements must be int, float or str")
         cc, ct = self.ex(cnt)
         if ct != INT:
             self.err(value, "list repetition count must be int")
@@ -884,13 +1173,15 @@ class _FnGen:
     def s_AnnAssign(self, s):
         if s.value is None:
             self.err(s, "annotation without value")
-        if isinstance(s.target, ast.Name) and isinstance(s.value, ast.List) and not s.value.elts:
-            a = ast.unparse(s.annotation).replace(" ", "")
-            hint = {"list[int]": LINT, "list[float]": LFLT, "List[int]": LINT, "List[float]": LFLT}.get(a)
-            if hint is None:
-                self.err(s, "empty list annotation must be list[int] or list[float]")
+        if isinstance(s.target, ast.Name) and isinstance(s.value, (ast.List, ast.Dict)) \
+                and not getattr(s.value, "elts", getattr(s.value, "keys", [])):
+            hint = _ann_to_type(ast.unparse(s.annotation))
+            if hint is None or (hint not in ELEM and not _is_dict(hint)):
+                self.err(s, "empty container annotation must be list[int]/list[float]/"
+                            "list[str]/dict[int|str, int|float]")
             self.declare(s, s.target.id, hint)
-            return [f"{s.target.id} = Vec::new();"], False
+            init = f"{_rs(hint)}::default()" if _is_dict(hint) else "Vec::new()"
+            return [f"{s.target.id} = {init};"], False
         tgt_t = _ann_to_type(ast.unparse(s.annotation))
         lines = self.assign_value(s, s.target, s.value)
         if tgt_t and isinstance(s.target, ast.Name) and self.vars.get(s.target.id) != tgt_t \
@@ -899,6 +1190,29 @@ class _FnGen:
         return lines, False
 
     def s_AugAssign(self, s):
+        # list += iterable / list *= n / dict |= dict : in-place mutation
+        if isinstance(s.target, ast.Name):
+            nm = s.target.id
+            t = self.vars.get(nm)
+            self.need_defined(nm, s)
+            if t in ELEM and isinstance(s.op, ast.Add):
+                items = self._iterable_vec(s.value, ELEM[t], s)
+                k = self.fresh("v")
+                return [f"let {k} = {items}; {nm}.extend({k});"], False
+            if t in ELEM and isinstance(s.op, ast.Mult):
+                cc, ct = self.ex(s.value)
+                if ct == BOOL:
+                    cc = f"({cc} as i64)"
+                elif ct != INT:
+                    self.err(s, "list repetition count must be int")
+                a, o, i = self.fresh("v"), self.fresh("v"), self.fresh("i")
+                return [f"{{ let {a} = {nm}.clone(); let mut {o}: {_rs(t)} = Vec::new(); "
+                        f"let mut {i}: i64 = 0; while {i} < {cc} {{ "
+                        f"if {o}.len() + {a}.len() > (1usize << 28) {{ return Err(10); }} "
+                        f"{o}.extend({a}.iter().cloned()); {i} += 1; }} "
+                        f"{'*' if nm in self.arg_set else ''}{nm} = {o}; }}"], False
+            if _is_dict(t) and isinstance(s.op, ast.BitOr):
+                return self._dict_update(s, nm, s.value), False
         load = ast.copy_location(
             ast.Name(id=s.target.id, ctx=ast.Load()) if isinstance(s.target, ast.Name) else
             ast.Subscript(value=s.target.value, slice=s.target.slice, ctx=ast.Load()), s)
@@ -906,6 +1220,93 @@ class _FnGen:
             self.need_defined(s.target.id, s)
         binop = ast.copy_location(ast.BinOp(left=load, op=s.op, right=s.value), s)
         return self.assign_value(s, s.target, binop), False
+
+    def _dict_update(self, node, nm, arg):
+        t = self.vars[nm]
+        kt, vt = _dict_kv(t)
+        other = self._dict_name(arg)
+        lines = []
+        if other is not None:
+            if self.vars[other] != t:
+                self.err(node, "dict update needs matching key/value types")
+            k = self.fresh("k")
+            if kt == INT:
+                lines.append(
+                    f"for {k} in 0..{other}.v.len() {{ let __kk = {other}.k[{k}]; "
+                    f"let __vv = {other}.v[{k}]; {nm}.set(__kk, __vv); }}")
+            else:
+                lines.append(
+                    f"for {k} in 0..{other}.v.len() {{ "
+                    f"let __kk = dict_key_str(&{other}.kd, &{other}.ko, {k}).to_vec(); "
+                    f"let __vv = {other}.v[{k}]; {nm}.set(&__kk, __vv); }}")
+            return lines
+        if isinstance(arg, ast.Dict):
+            c, ct = self.ex(arg)
+            if ct != t:
+                self.err(node, "dict update needs matching key/value types")
+            k, o = self.fresh("k"), self.fresh("d")
+            if kt == INT:
+                lines.append(f"{{ let {o} = {c}; for {k} in 0..{o}.v.len() "
+                             f"{{ {nm}.set({o}.k[{k}], {o}.v[{k}]); }} }}")
+            else:
+                lines.append(f"{{ let {o} = {c}; for {k} in 0..{o}.v.len() "
+                             f"{{ let __kk = dict_key_str(&{o}.kd, &{o}.ko, {k}).to_vec(); "
+                             f"{nm}.set(&__kk, {o}.v[{k}]); }} }}")
+            return lines
+        self.err(node, "dict update argument must be a dict variable or literal")
+
+    def s_Delete(self, s):
+        lines = []
+        for target in s.targets:
+            if not isinstance(target, ast.Subscript) or not isinstance(target.value, ast.Name):
+                self.err(s, "del is only supported on list/dict items")
+            nm = target.value.id
+            t = self.vars.get(nm)
+            self.need_defined(nm, s)
+            if _is_dict(t):
+                kt, vt = _dict_kv(t)
+                if kt == INT:
+                    kc, kty = self.ex(target.slice)
+                    if kty == BOOL:
+                        kc = f"({kc} as i64)"
+                    elif kty != INT:
+                        self.err(s, "dict key must be int")
+                    lines.append(f"{nm}.del({kc})?;")
+                else:
+                    ref = self._str_ref(target.slice)
+                    if ref is not None:
+                        setup, refcode = ref
+                        lines.append(f"{{ {setup}{nm}.del({refcode})?; }}")
+                    else:
+                        kc, kty = self.ex(target.slice)
+                        if kty != CHAR:
+                            self.err(s, "dict key must be str")
+                        lines.append(f"{nm}.del(&[{kc}])?;")
+            elif t in ELEM:
+                if isinstance(target.slice, ast.Slice):
+                    sl = target.slice
+                    def bound(nd):
+                        if nd is None or (isinstance(nd, ast.Constant) and nd.value is None):
+                            return "None"
+                        c, bt = self.ex(nd)
+                        if bt == BOOL:
+                            c = f"({c} as i64)"
+                        elif bt != INT:
+                            self.err(s, "slice bounds must be int or None")
+                        return f"Some({c})"
+                    lines.append(f"slice_assign(&mut {nm}, {bound(sl.lower)}, {bound(sl.upper)}, "
+                                 f"{bound(sl.step)}, Vec::new())?;")
+                else:
+                    ic, it = self.ex(target.slice)
+                    if it == BOOL:
+                        ic = f"({ic} as i64)"
+                    elif it != INT:
+                        self.err(s, "list index must be int")
+                    k = self.fresh("i")
+                    lines.append(f"let {k} = ix({ic}, {nm}.len())?; {nm}.remove({k});")
+            else:
+                self.err(s, "del is only supported on list/dict items")
+        return lines, False
 
     def s_If(self, s):
         cond = self.truth(s.test)
@@ -1052,13 +1453,13 @@ class _FnGen:
             return None
         kt, vt = _dict_kv(self.vars[nm])
         if what == "values":
-            return ("", f"{nm}_v.len()",
-                    lambda k: f"unsafe {{ *{nm}_v.get_unchecked({k}) }}", vt)
+            return ("", f"{nm}.v.len()",
+                    lambda k: f"unsafe {{ *{nm}.v.get_unchecked({k}) }}", vt)
         if kt == INT:
-            return ("", f"{nm}_k.len()",
-                    lambda k: f"unsafe {{ *{nm}_k.get_unchecked({k}) }}", INT)
-        return ("", f"{nm}_v.len()",
-                lambda k: f"dict_key_str({nm}_kd, {nm}_ko, {k}).to_vec()", STR)
+            return ("", f"{nm}.k.len()",
+                    lambda k: f"unsafe {{ *{nm}.k.get_unchecked({k}) }}", INT)
+        return ("", f"{nm}.v.len()",
+                lambda k: f"dict_key_str(&{nm}.kd, &{nm}.ko, {k}).to_vec()", STR)
 
     def _for_pair(self, s):
         """for i, x in enumerate(seq) / for x, y in zip(a, b) / for k, v in d.items()."""
@@ -1081,11 +1482,11 @@ class _FnGen:
             self.loop_depth -= 1
             self.defined = d0
             k = self.fresh("k")
-            key_code = (f"unsafe {{ *{nm}_k.get_unchecked({k}) }}" if kt == INT
-                        else f"dict_key_str({nm}_kd, {nm}_ko, {k}).to_vec()")
-            head = [f"{{ for {k} in 0..{nm}_v.len() {{",
+            key_code = (f"unsafe {{ *{nm}.k.get_unchecked({k}) }}" if kt == INT
+                        else f"dict_key_str(&{nm}.kd, &{nm}.ko, {k}).to_vec()")
+            head = [f"{{ for {k} in 0..{nm}.v.len() {{",
                     f"    {t1} = {key_code};",
-                    f"    {t2} = unsafe {{ *{nm}_v.get_unchecked({k}) }};"]
+                    f"    {t2} = unsafe {{ *{nm}.v.get_unchecked({k}) }};"]
             return head + ["    " + l for l in body] + ["}", "}"], False
         if not (isinstance(it, ast.Call) and isinstance(it.func, ast.Name)
                 and it.func.id in ("enumerate", "zip") and not it.keywords):
@@ -1158,15 +1559,17 @@ class _FnGen:
             return f"({c} != 0)"
         if t == FLOAT:
             return f"({c} != 0.0)"
-        if t in ELEM or t == STR:
+        if t in ELEM or t in (STR, BYTES):
             return f"({c}.len() != 0)"
+        if t == NONE:
+            return "false"
         if t == CHAR:
             return "true"
         if _is_dict(t):
             nm = node.id if isinstance(node, ast.Name) else None
             if nm is None:
                 self.err(node, "dict truthiness needs a dict variable")
-            return f"({nm}_v.len() != 0)"
+            return f"({nm}.v.len() != 0)"
         if _is_tuple(t):
             return "true" if _tuple_elems(t) else "false"
         self.err(node, "cannot use this value as a condition")
@@ -1190,6 +1593,11 @@ class _FnGen:
         if type(v) is str:
             pts = ", ".join(f"{ord(ch)}u32" for ch in v)
             return f"vec![{pts}]", STR
+        if type(v) is bytes:
+            pts = ", ".join(f"{b}u8" for b in v)
+            return f"vec![{pts}]", BYTES
+        if v is None:
+            return "()", NONE
         self.err(n, f"unsupported constant {v!r}")
 
     def e_Name(self, n):
@@ -1415,11 +1823,11 @@ class _FnGen:
                 else:
                     nc, nt = self.ex(needle_node)
                 if nt == BOOL:
-                    return f"dict_contains_i(&{nm}_idx, {nm}_k, {nc} as i64)"
+                    return f"dict_contains_i(&{nm}.idx, &{nm}.k, {nc} as i64)"
                 if nt == INT:
-                    return f"dict_contains_i(&{nm}_idx, {nm}_k, {nc})"
+                    return f"dict_contains_i(&{nm}.idx, &{nm}.k, {nc})"
                 if nt == FLOAT:
-                    return f"dict_contains_f_in_i(&{nm}_idx, {nm}_k, {nc})"
+                    return f"dict_contains_f_in_i(&{nm}.idx, &{nm}.k, {nc})"
                 if nt in (STR, CHAR):
                     return f"{{ let _ = {nc}; false }}"
                 self.err(n, f"membership needle {nt} in dict")
@@ -1427,18 +1835,18 @@ class _FnGen:
             if needle is not None:
                 nc, nt = needle
                 if nt == CHAR:
-                    return f"dict_contains_str(&{nm}_idx, {nm}_kd, {nm}_ko, &[{nc}])"
+                    return f"dict_contains_str(&{nm}.idx, &{nm}.kd, &{nm}.ko, &[{nc}])"
                 if nt == STR:
-                    return f"dict_contains_str(&{nm}_idx, {nm}_kd, {nm}_ko, &{nc}[..])"
+                    return f"dict_contains_str(&{nm}.idx, &{nm}.kd, &{nm}.ko, &{nc}[..])"
                 return f"{{ let _ = {nc}; false }}"
             nref = self._str_ref(needle_node)
             if nref is not None:
                 nsetup, nrefcode = nref
-                part = f"dict_contains_str(&{nm}_idx, {nm}_kd, {nm}_ko, {nrefcode})"
+                part = f"dict_contains_str(&{nm}.idx, &{nm}.kd, &{nm}.ko, {nrefcode})"
                 return f"{{ {nsetup}{part} }}" if nsetup else part
             nc, nt = self.ex(needle_node)
             if nt == CHAR:
-                return f"dict_contains_str(&{nm}_idx, {nm}_kd, {nm}_ko, &[{nc}])"
+                return f"dict_contains_str(&{nm}.idx, &{nm}.kd, &{nm}.ko, &[{nc}])"
             return f"{{ let _ = {nc}; false }}"
         ref = self._list_ref(hay_node)
         if ref is None:
@@ -1581,6 +1989,171 @@ class _FnGen:
         body = ", ".join(c for c, _ in codes) + ("," if len(codes) == 1 else "")
         return f"({body})", _tuple_type([t for _, t in codes])
 
+    def e_List(self, n):
+        return self.list_expr(n)
+
+    def e_Dict(self, n):
+        if not n.keys:
+            self.err(n, "empty dict literal needs a type: write `d: dict[int, int] = {}`")
+        pairs = []
+        kt = vt = None
+        for kn, vn in zip(n.keys, n.values):
+            if kn is None:
+                self.err(n, "dict unpacking {**d} is not supported")
+            kc, kty = self.ex(kn)
+            if kty == CHAR:
+                kc, kty = f"vec![{kc}]", STR
+            elif kty == STR:
+                kc = f"({kc}).to_vec()"
+            elif kty == BOOL:
+                kc, kty = f"({kc} as i64)", INT
+            vc, vty = self.ex(vn)
+            if kty not in (INT, STR) or vty not in (INT, FLOAT):
+                self.err(n, "dict literals need int/str keys and int/float values")
+            if kt is None:
+                kt, vt = kty, vty
+            elif (kty, vty) != (kt, vt):
+                if vt == FLOAT and vty == INT and kty == kt:
+                    vc = f"({vc} as f64)"
+                else:
+                    self.err(n, "dict literal key/value types must be consistent")
+            pairs.append((kc, vc))
+        t = _dict_type(kt, vt)
+        d = self.fresh("d")
+        lines = [f"let mut {d} = {_rs(t)}::default();"]
+        for kc, vc in pairs:
+            if kt == INT:
+                lines.append(f"{d}.set({kc}, {vc});")
+            else:
+                lines.append(f"{d}.set(&{kc}, {vc});")
+        return "{ " + " ".join(lines) + f" {d} }}", t
+
+    def _comprehension(self, n):
+        """[expr for x in iter if cond] / (expr for ...) -> Vec code.
+        Single generator clause; nested clauses via recursion on elt."""
+        if len(n.generators) != 1:
+            self.err(n, "comprehensions with multiple for clauses are not supported")
+        gen = n.generators[0]
+        if gen.is_async:
+            self.err(n, "async comprehensions")
+        # Build a synthetic for-loop body that pushes elt, reusing s_For
+        # machinery by generating code manually for common iterables.
+        out = self.fresh("v")
+        # We need element type first: generate elt in a scope where the
+        # target is declared with the iterable's element type. Determine
+        # iterable element type without emitting body code twice by using
+        # a probe: temporarily declare target as INT and let ex() fail
+        # is fragile -- instead classify iterable syntactically.
+        et = self._iter_elem_type(gen.iter, n)
+        if not isinstance(gen.target, ast.Name):
+            self.err(n, "comprehension target must be a simple name")
+        tgt = gen.target.id
+        saved = self.vars.get(tgt)
+        saved_defined = None if self.defined is ALL else set(self.defined)
+        self.vars[tgt] = et
+        if self.defined is not ALL:
+            self.defined.add(tgt)
+        elt_c, elt_t = self.ex(n.elt)
+        if elt_t == CHAR:
+            elt_c, elt_t = f"vec![{elt_c}]", STR
+        elif elt_t == STR:
+            elt_c = f"({elt_c}).to_vec()"
+        if elt_t not in LISTOF:
+            self.err(n, "comprehension elements must be int, float or str")
+        conds = [self.truth(c) for c in gen.ifs]
+        if saved is None:
+            del self.vars[tgt]
+        else:
+            self.vars[tgt] = saved
+        self.defined = saved_defined
+        push = f"{out}.push({elt_c});"
+        for cond in reversed(conds):
+            push = f"if {cond} {{ {push} }}"
+        body = ast.For(target=gen.target, iter=gen.iter,
+                       body=[ast.Expr(value=ast.Constant(value=1))], orelse=[])
+        # Reuse s_For with a placeholder body, then swap placeholder line.
+        # Simpler: generate loop via s_For on a copy whose body we replace
+        # by monkey-patching block for one call.
+        orig_block = self.block
+        def patched(stmts):
+            return [push], (ALL if self.defined is ALL else set(self.defined)), False
+        self.block = patched
+        try:
+            lines, _ = self.s_For(body)
+        finally:
+            self.block = orig_block
+        code = "{ let mut " + out + ": " + _rs(LISTOF[elt_t]) + " = Vec::new(); " \
+            + " ".join(lines) + " " + out + " }"
+        return code, LISTOF[elt_t]
+
+    def _iter_elem_type(self, it, err_node):
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "range":
+            return INT
+        ref = self._list_ref(it)
+        if ref is not None:
+            return ELEM[ref[2]]
+        if self._str_ref(it) is not None:
+            return CHAR
+        nm = self._dict_name(it)
+        if nm is not None:
+            return _dict_kv(self.vars[nm])[0]
+        if isinstance(it, ast.Name) and self.vars.get(it.id) == BYTES:
+            return INT
+        self.err(err_node, "unsupported comprehension iterable")
+
+    def e_ListComp(self, n):
+        return self._comprehension(n)
+
+    def e_GeneratorExp(self, n):
+        # Materialised: exact values; laziness documented in README.
+        return self._comprehension(n)
+
+    def e_DictComp(self, n):
+        if len(n.generators) != 1:
+            self.err(n, "dict comprehensions with multiple for clauses are not supported")
+        gen = n.generators[0]
+        if not isinstance(gen.target, ast.Name):
+            self.err(n, "comprehension target must be a simple name")
+        et = self._iter_elem_type(gen.iter, n)
+        tgt = gen.target.id
+        saved = self.vars.get(tgt)
+        saved_defined = None if self.defined is ALL else set(self.defined)
+        self.vars[tgt] = et
+        if self.defined is not ALL:
+            self.defined.add(tgt)
+        kc, kt = self.ex(n.key)
+        if kt == CHAR:
+            kc, kt = f"vec![{kc}]", STR
+        elif kt == STR:
+            kc = f"({kc}).to_vec()"
+        vc, vt = self.ex(n.value)
+        if kt not in (INT, STR) or vt not in (INT, FLOAT):
+            self.err(n, "dict comprehension needs int/str keys and int/float values")
+        conds = [self.truth(c) for c in gen.ifs]
+        if saved is None:
+            del self.vars[tgt]
+        else:
+            self.vars[tgt] = saved
+        self.defined = saved_defined
+        t = _dict_type(kt, vt)
+        out = self.fresh("d")
+        push = f"{out}.set({kc}, {vc});" if kt == INT else f"{out}.set(&{kc}, {vc});"
+        for cond in reversed(conds):
+            push = f"if {cond} {{ {push} }}"
+        body = ast.For(target=gen.target, iter=gen.iter,
+                       body=[ast.Expr(value=ast.Constant(value=1))], orelse=[])
+        orig_block = self.block
+        def patched(stmts):
+            return [push], (ALL if self.defined is ALL else set(self.defined)), False
+        self.block = patched
+        try:
+            lines, _ = self.s_For(body)
+        finally:
+            self.block = orig_block
+        code = "{ let mut " + out + " = " + _rs(t) + "::default(); " \
+            + " ".join(lines) + " " + out + " }"
+        return code, t
+
     def _slice_code(self, n, base_code, base_type):
         """xs[a:b:c] -> (Vec code, list type). base_code is a &[elem] expr."""
         sl = n.slice
@@ -1695,18 +2268,18 @@ class _FnGen:
                     k = self.fresh("k")
                     return (f"{{ let {k} = {kc}; if {k}.fract() == 0.0 && {k} >= -9223372036854775808.0 "
                             f"&& {k} < 9223372036854775808.0 "
-                            f"{{ dict_get_i(&{dnm}_idx, {dnm}_k, {dnm}_v, {k} as i64)? }} else {{ return Err(4); }} }}"), vt
+                            f"{{ dict_get_i(&{dnm}.idx, &{dnm}.k, &{dnm}.v, {k} as i64)? }} else {{ return Err(4); }} }}"), vt
                 elif kty != INT:
                     self.err(n, f"dict key must be int, not {kty}")
-                return f"dict_get_i(&{dnm}_idx, {dnm}_k, {dnm}_v, {kc})?", vt
+                return f"dict_get_i(&{dnm}.idx, &{dnm}.k, &{dnm}.v, {kc})?", vt
             ref = self._str_ref(n.slice)
             if ref is not None:
                 setup, refcode = ref
-                part = f"dict_get_str(&{dnm}_idx, {dnm}_kd, {dnm}_ko, {dnm}_v, {refcode})?"
+                part = f"dict_get_str(&{dnm}.idx, &{dnm}.kd, &{dnm}.ko, &{dnm}.v, {refcode})?"
                 return (f"{{ {setup}{part} }}" if setup else part), vt
             kc, kty = self.ex(n.slice)
             if kty == CHAR:
-                return f"dict_get_str(&{dnm}_idx, {dnm}_kd, {dnm}_ko, {dnm}_v, &[{kc}])?", vt
+                return f"dict_get_str(&{dnm}.idx, &{dnm}.kd, &{dnm}.ko, &{dnm}.v, &[{kc}])?", vt
             self.err(n, f"dict key must be str, not {kty}")
         # String index / slice
         sref = self._str_ref(n.value)
@@ -1766,7 +2339,9 @@ class _FnGen:
         self.err(n, "attribute access is not supported")
 
     def e_Call(self, n):
-        if n.keywords:
+        if n.keywords and not (isinstance(n.func, ast.Attribute)
+                               and n.func.attr in ("sort", "format", "format_map",
+                                                   "encode", "decode", "split", "rsplit")):
             self.err(n, "keyword arguments in calls")
         f = n.func
         if isinstance(f, ast.Name):
@@ -1794,13 +2369,18 @@ class _FnGen:
 
 
     def method_call(self, n, f):
-        """d.get(k, default); s.startswith/endswith/find/count/index.
-        Returns None if not a recognised method on a dict/str variable."""
-        # dict.get
+        """Methods on list/dict/str/bytes variables.
+        Returns None if not a recognised method on such a variable."""
+        # list methods
+        if isinstance(f.value, ast.Name) and self.vars.get(f.value.id) in ELEM:
+            return self._list_method(n, f)
+        # dict methods
         nm = self._dict_name(f.value)
         if nm is not None:
+            if f.attr in ("pop", "setdefault", "update", "clear", "copy", "popitem"):
+                return self._dict_method(n, f, nm)
             if f.attr != "get":
-                self.err(n, f"dict method '{f.attr}' is not supported (get/keys/values/items in loops)")
+                self.err(n, f"dict method '{f.attr}' is not supported")
             if len(n.args) != 2:
                 self.err(n, "dict.get() needs a key and a default (one-arg get returns None)")
             kt, vt = _dict_kv(self.vars[nm])
@@ -1815,18 +2395,18 @@ class _FnGen:
                     k = self.fresh("k")
                     return (f"{{ let {k} = {kc}; if {k}.fract() == 0.0 && {k} >= -9223372036854775808.0 "
                             f"&& {k} < 9223372036854775808.0 "
-                            f"{{ dict_get_or_i(&{nm}_idx, {nm}_k, {nm}_v, {k} as i64, {dc}) }} else {{ {dc} }} }}"), vt
+                            f"{{ dict_get_or_i(&{nm}.idx, &{nm}.k, &{nm}.v, {k} as i64, {dc}) }} else {{ {dc} }} }}"), vt
                 elif kty != INT:
                     self.err(n, f"dict key must be int, not {kty}")
-                return f"dict_get_or_i(&{nm}_idx, {nm}_k, {nm}_v, {kc}, {dc})", vt
+                return f"dict_get_or_i(&{nm}.idx, &{nm}.k, &{nm}.v, {kc}, {dc})", vt
             ref = self._str_ref(n.args[0])
             if ref is not None:
                 setup, refcode = ref
-                part = f"dict_get_or_str(&{nm}_idx, {nm}_kd, {nm}_ko, {nm}_v, {refcode}, {dc})"
+                part = f"dict_get_or_str(&{nm}.idx, &{nm}.kd, &{nm}.ko, &{nm}.v, {refcode}, {dc})"
                 return (f"{{ {setup}{part} }}" if setup else part), vt
             kc, kty = self.ex(n.args[0])
             if kty == CHAR:
-                return f"dict_get_or_str(&{nm}_idx, {nm}_kd, {nm}_ko, {nm}_v, &[{kc}], {dc})", vt
+                return f"dict_get_or_str(&{nm}.idx, &{nm}.kd, &{nm}.ko, &{nm}.v, &[{kc}], {dc})", vt
             self.err(n, f"dict key must be str, not {kty}")
         # str methods
         if f.attr in ("startswith", "endswith", "find", "count", "index"):
@@ -1869,13 +2449,207 @@ class _FnGen:
                     f"{i} += 1; if {i} + {x}.len() > {w}.len() {{ break {miss}; }} }} }} }}"), INT
         return None
 
+    def _elem_code(self, node, elem_t, err_node):
+        c, t = self.ex(node)
+        if t == CHAR and elem_t == STR:
+            return f"vec![{c}]"
+        if t == STR and elem_t == STR:
+            return f"({c}).to_vec()"
+        if t != elem_t:
+            if elem_t == FLOAT and t == INT:
+                return f"({c} as f64)"
+            self.err(err_node, f"expected {elem_t}, got {t}")
+        return c
+
+    def _list_method(self, n, f):
+        nm = f.value.id
+        t = self.vars[nm]
+        et = ELEM[t]
+        self.need_defined(nm, n)
+        attr = f.attr
+        if attr == "append":
+            if len(n.args) != 1 or n.keywords:
+                self.err(n, "append takes one argument")
+            return f"{{ {nm}.push({self._elem_code(n.args[0], et, n)}); () }}", NONE
+        if attr == "extend":
+            if len(n.args) != 1 or n.keywords:
+                self.err(n, "extend takes one argument")
+            items = self._iterable_vec(n.args[0], et, n)
+            k = self.fresh("v")
+            return f"{{ let {k} = {items}; {nm}.extend({k}); () }}", NONE
+        if attr == "insert":
+            if len(n.args) != 2:
+                self.err(n, "insert takes two arguments")
+            ic, it = self.ex(n.args[0])
+            if it == BOOL:
+                ic = f"({ic} as i64)"
+            elif it != INT:
+                self.err(n, "insert index must be int")
+            return f"{{ list_insert(&mut {nm}, {ic}, {self._elem_code(n.args[1], et, n)}); () }}", NONE
+        if attr == "remove":
+            if len(n.args) != 1:
+                self.err(n, "remove takes one argument")
+            x = self._elem_code(n.args[0], et, n)
+            fn = {INT: "list_remove_i", FLOAT: "list_remove_f", STR: "list_remove_s"}[et]
+            arg = f"&{x}" if et == STR else x
+            if et == STR:
+                k = self.fresh("x")
+                return f"{{ let {k} = {x}; {fn}(&mut {nm}, &{k})?; () }}", NONE
+            return f"{{ {fn}(&mut {nm}, {arg})?; () }}", NONE
+        if attr == "pop":
+            if len(n.args) > 1:
+                self.err(n, "pop takes at most one argument")
+            ic = "-1i64"
+            if n.args:
+                ic, it = self.ex(n.args[0])
+                if it == BOOL:
+                    ic = f"({ic} as i64)"
+                elif it != INT:
+                    self.err(n, "pop index must be int")
+            return f"list_pop(&mut {nm}, {ic})?", et
+        if attr == "clear":
+            return f"{{ {nm}.clear(); () }}", NONE
+        if attr == "reverse":
+            return f"{{ {nm}.reverse(); () }}", NONE
+        if attr == "copy":
+            return f"{nm}.clone()", t
+        if attr == "sort":
+            rev = "false"
+            if n.args:
+                self.err(n, "sort() positional arguments (key= is not supported)")
+            for kw in n.keywords:
+                if kw.arg == "reverse":
+                    rev = self.truth(kw.value)
+                else:
+                    self.err(n, "sort(key=...) is not supported")
+            if et == INT:
+                return f"{{ sort_i(&mut {nm}, {rev}); () }}", NONE
+            if et == FLOAT:
+                return f"{{ sort_f(&mut {nm}, {rev})?; () }}", NONE
+            return f"{{ sort_s(&mut {nm}, {rev}); () }}", NONE
+        if attr in ("index", "count"):
+            if not 1 <= len(n.args) <= 3:
+                self.err(n, f"{attr} takes 1-3 arguments")
+            x = self._elem_code(n.args[0], et, n)
+            lo, hi = "0i64", f"({nm}.len() as i64)"
+            if len(n.args) >= 2:
+                lo, lt = self.ex(n.args[1])
+                if lt != INT:
+                    self.err(n, "index bounds must be int")
+            if len(n.args) == 3:
+                hi, ht = self.ex(n.args[2])
+                if ht != INT:
+                    self.err(n, "index bounds must be int")
+            k, i, cnt, w = self.fresh("x"), self.fresh("i"), self.fresh("c"), self.fresh("w")
+            eq = f"{w}[{i} as usize] == {k}" if et != STR else f"{w}[{i} as usize].as_slice() == {k}.as_slice()"
+            if et == FLOAT:
+                eq = f"{w}[{i} as usize] == {k}"  # NaN never equals: exact
+            body = (f"{{ let {k} = {x}; let {w} = &{nm}[..]; "
+                    f"let __n = {w}.len() as i64; "
+                    f"let mut __lo = {lo}; if __lo < 0 {{ __lo += __n; if __lo < 0 {{ __lo = 0; }} }} "
+                    f"let mut __hi = {hi}; if __hi < 0 {{ __hi += __n; if __hi < 0 {{ __hi = 0; }} }} "
+                    f"if __hi > __n {{ __hi = __n; }} ")
+            if attr == "count":
+                if len(n.args) != 1:
+                    self.err(n, "count takes one argument")
+                return (body + f"let mut {cnt}: i64 = 0; let mut {i} = __lo; "
+                        f"while {i} < __hi {{ if {eq} {{ {cnt} += 1; }} {i} += 1; }} {cnt} }}"), INT
+            return (body + f"let mut {i} = __lo; "
+                    f"loop {{ if {i} >= __hi {{ break Err(2); }} "
+                    f"if {eq} {{ break Ok({i}); }} {i} += 1; }}? }}"), INT
+        self.err(n, f"list method '{attr}' is not supported")
+
+    def _dict_method(self, n, f, nm):
+        t = self.vars[nm]
+        kt, vt = _dict_kv(t)
+        attr = f.attr
+        if attr == "clear":
+            star = "*" if nm in self.arg_set else ""
+            return f"{{ {star}{nm} = {_rs(t)}::default(); () }}", NONE
+        if attr == "copy":
+            return f"{nm}.clone()", t
+        if attr == "update":
+            lines = []
+            if len(n.args) == 1:
+                lines += self._dict_update(n, nm, n.args[0])
+            elif len(n.args) > 1:
+                self.err(n, "update takes at most one argument")
+            for kw in n.keywords:
+                if kt != STR:
+                    self.err(n, "update kwargs need str keys")
+                vc, vty = self.ex(kw.value)
+                if vty != vt:
+                    self.err(n, "update value type mismatch")
+                pts = ", ".join(f"{ord(c)}u32" for c in kw.arg)
+                lines.append(f"{nm}.set(&[{pts}], {vc});")
+            return "{ " + " ".join(lines) + " () }", NONE
+        if attr == "popitem":
+            if n.args:
+                self.err(n, "popitem takes no arguments")
+            if kt != INT:
+                self.err(n, "popitem on str-key dicts is not supported yet")
+            k = self.fresh("k")
+            return (f"{{ if {nm}.v.is_empty() {{ return Err(6); }} "
+                    f"let {k} = {nm}.k[{nm}.k.len() - 1]; "
+                    f"let __v = {nm}.pop({k})?; ({k}, __v) }}"), _tuple_type([INT, vt])
+        # pop / setdefault need key (+ optional default)
+        if attr == "pop" and not 1 <= len(n.args) <= 2:
+            self.err(n, "pop takes 1-2 arguments")
+        if attr == "setdefault" and not 1 <= len(n.args) <= 2:
+            self.err(n, "setdefault takes 1-2 arguments")
+        if len(n.args) == 2:
+            dc, dt = self.ex(n.args[1])
+            if dt != vt:
+                if vt == FLOAT and dt == INT:
+                    dc = f"({dc} as f64)"
+                else:
+                    self.err(n, f"default must be {vt}")
+        elif attr == "setdefault":
+            self.err(n, "setdefault without a default inserts None (not supported)")
+        if kt == INT:
+            kc, kty = self.ex(n.args[0])
+            if kty == BOOL:
+                kc = f"({kc} as i64)"
+            elif kty != INT:
+                self.err(n, "dict key must be int")
+            k = self.fresh("k")
+            if attr == "pop":
+                if len(n.args) == 2:
+                    return (f"{{ let {k} = {kc}; match {nm}.pop({k}) "
+                            f"{{ Ok(v) => v, Err(_) => {dc} }} }}"), vt
+                return f"{nm}.pop({kc})?", vt
+            return (f"{{ let {k} = {kc}; "
+                    f"match dict_find_i(&{nm}.idx, &{nm}.k, {k}) "
+                    f"{{ Some(__i) => {nm}.v[__i], None => {{ {nm}.set({k}, {dc}); {dc} }} }} }}"), vt
+        ref = self._str_ref(n.args[0])
+        if ref is not None:
+            setup, refcode = ref
+            k = self.fresh("k")
+            if attr == "pop":
+                if len(n.args) == 2:
+                    return (f"{{ {setup}let {k} = ({refcode}).to_vec(); "
+                            f"match {nm}.pop(&{k}) {{ Ok(v) => v, Err(_) => {dc} }} }}"), vt
+                return f"{{ {setup}{nm}.pop({refcode})? }}", vt
+            return (f"{{ {setup}let {k} = ({refcode}).to_vec(); "
+                    f"match dict_find_str(&{nm}.idx, &{nm}.kd, &{nm}.ko, {nm}.v.len(), &{k}) "
+                    f"{{ Some(__i) => {nm}.v[__i], None => {{ {nm}.set(&{k}, {dc}); {dc} }} }} }}"), vt
+        kc, kty = self.ex(n.args[0])
+        if kty != CHAR:
+            self.err(n, "dict key must be str")
+        if attr == "pop":
+            if len(n.args) == 2:
+                return f"match {nm}.pop(&[{kc}]) {{ Ok(v) => v, Err(_) => {dc} }}", vt
+            return f"{nm}.pop(&[{kc}])?", vt
+        return (f"match dict_find_str(&{nm}.idx, &{nm}.kd, &{nm}.ko, {nm}.v.len(), &[{kc}]) "
+                f"{{ Some(__i) => {nm}.v[__i], None => {{ {nm}.set(&[{kc}], {dc}); {dc} }} }}"), vt
+
     def call_unit(self, n, jf):
         argc, argt = [], []
         for a in n.args:
             at = self.vars.get(a.id) if isinstance(a, ast.Name) else None
             if at in ELEM:
                 self.need_defined(a.id, a)
-                argc.append(f"&{a.id}[..]")
+                argc.append(f"&mut {a.id}")
                 argt.append(at)
             elif at == STR:
                 self.need_defined(a.id, a)
@@ -1883,11 +2657,7 @@ class _FnGen:
                 argt.append(STR)
             elif _is_dict(at):
                 self.need_defined(a.id, a)
-                kt, _ = _dict_kv(at)
-                if kt == INT:
-                    argc += [f"{a.id}_k", f"{a.id}_v"]
-                else:
-                    argc += [f"{a.id}_kd", f"{a.id}_ko", f"{a.id}_v"]
+                argc.append(f"&mut {a.id}")
                 argt.append(at)
             else:
                 c, t = self.ex(a)
@@ -2022,7 +2792,7 @@ class _FnGen:
         if a is not None:
             nm = self._dict_name(a)
             if nm is not None:
-                return f"({nm}_v.len() as i64)", INT
+                return f"({nm}.v.len() as i64)", INT
             sref = self._str_ref(a)
             if sref is not None:
                 setup, refcode = sref
@@ -2300,6 +3070,8 @@ def _classify(v) -> Optional[str]:
         return FLOAT
     if t is str:
         return STR
+    if t is bytes:
+        return BYTES
     if t is dict:
         if not v:
             return None  # key/value types unknowable; runs in Python
@@ -2331,6 +3103,8 @@ def _classify(v) -> Optional[str]:
             return LINT
         if kinds == {float}:
             return LFLT
+        if kinds == {str}:
+            return LSTR
         return None
     if t is array.array:
         return LINT if v.typecode == "q" else LFLT if v.typecode == "d" else None
@@ -2371,6 +3145,21 @@ def _arg_flat(v, t):
     if t == STR:
         p, n, k = _str_buffer(v)
         return [p, n], [k]
+    if t == BYTES:
+        a = array.array("B", v)
+        p, n = a.buffer_info()
+        return [p, n], [a]
+    if t == LSTR:
+        flat_pts = []
+        offsets = [0]
+        for item in v:
+            flat_pts.extend(ord(ch) for ch in item)
+            offsets.append(len(flat_pts))
+        kd = array.array("I", flat_pts)
+        ko = array.array("q", offsets)
+        kdp, kdn = kd.buffer_info()
+        kop, kon = ko.buffer_info()
+        return [kdp, kdn, kop, kon], [kd, ko]
     if _is_dict(t):
         kt, vt = _dict_kv(t)
         vals = array.array("q" if vt == INT else "d", v.values())
@@ -2393,15 +3182,60 @@ def _arg_flat(v, t):
     return [p, n], [k]
 
 
+def _out_buffers(t):
+    """Buffer element kinds needed to return/copy-back a value of type t.
+    None for scalar/tuple (handled separately)."""
+    if t == STR or t == LSTR:
+        return ["u32"] if t == STR else ["u32", "i64"]
+    if t == LINT:
+        return ["i64"]
+    if t == LFLT:
+        return ["f64"]
+    if t == BYTES:
+        return ["u8"]
+    if _is_dict(t):
+        k, v = _dict_kv(t)
+        vk = "i64" if v == INT else "f64"
+        return ["i64", vk] if k == INT else ["u32", "i64", vk]
+    return None
+
+
+def _decode_buffers(t, bufs):
+    """bufs: list of python lists, one per _out_buffers(t) entry."""
+    if t == STR:
+        return "".join(chr(c) for c in bufs[0])
+    if t in (LINT, LFLT):
+        return list(bufs[0])
+    if t == BYTES:
+        return bytes(bufs[0])
+    if t == LSTR:
+        data, off = bufs
+        return ["".join(chr(c) for c in data[off[i]:off[i + 1]])
+                for i in range(len(off) - 1)]
+    if _is_dict(t):
+        k, v = _dict_kv(t)
+        if k == INT:
+            return dict(zip(bufs[0], bufs[1]))
+        data, off, vals = bufs
+        keys = ["".join(chr(c) for c in data[off[i]:off[i + 1]])
+                for i in range(len(off) - 1)]
+        return dict(zip(keys, vals))
+    raise AssertionError(t)
+
+
 class _Spec:
     """A compiled specialisation ready to call."""
 
-    def __init__(self, lib_path, argtypes, ret, guards, rust_src):
+    def __init__(self, lib_path, argtypes, ret, guards, rust_src, is_generator=False):
         self.lib = ctypes.CDLL(lib_path)  # CDLL => GIL released while Rust runs
         self.argtypes = argtypes
         self.ret = ret
         self.guards = guards
         self.rust_src = rust_src
+        self.is_generator = is_generator
+        # Container params are copied back after the call (mutation support).
+        self.container_params = [i for i, t in enumerate(argtypes)
+                                 if t in ELEM or _is_dict(t)]
         fn = self.lib.cp_entry
         at = []
         for t in argtypes:
@@ -2412,25 +3246,47 @@ class _Spec:
             elif _is_dict(t):
                 kt, _ = _dict_kv(t)
                 at += [ctypes.c_void_p, ctypes.c_size_t] * (3 if kt == STR else 2)
+            elif t == LSTR:
+                at += [ctypes.c_void_p, ctypes.c_size_t] * 2
             else:
                 at += [ctypes.c_void_p, ctypes.c_size_t]
         if _is_tuple(ret):
             at += [ctypes.POINTER(_CTYPE[e]) for e in _tuple_elems(ret)]
-        if ret in (STR, LINT, LFLT):
-            at += [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
-                   ctypes.POINTER(ctypes.c_size_t)]
+        self._ret_bufs = _out_buffers(ret) or []
+        self._cb_bufs = []
+        for i in self.container_params:
+            self._cb_bufs.append(_out_buffers(argtypes[i]))
+        nbufs = len(self._ret_bufs) + sum(len(b) for b in self._cb_bufs)
+        if is_generator:
+            nbufs += len(_out_buffers(ret) or [])  # yielded-values buffer(s) first
+        at += [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
+               ctypes.POINTER(ctypes.c_size_t)] * nbufs
         at.append(ctypes.POINTER(ctypes.c_int32))
         fn.argtypes = at
-        fn.restype = ctypes.c_int64 if (_is_tuple(ret) or ret in (STR, LINT, LFLT)) else _CTYPE[ret]
+        fn.restype = ctypes.c_int64 if (_is_tuple(ret) or self._ret_bufs or ret == NONE) else _CTYPE[ret]
         self.fn = fn
-        if ret in (STR, LINT, LFLT):
-            free = getattr(self.lib, {STR: "cp_free_u32", LINT: "cp_free_i64",
-                                      LFLT: "cp_free_f64"}[ret])
+        self._frees = {}
+        for kind in ("i64", "f64", "u32", "u8"):
+            free = getattr(self.lib, f"cp_free_{kind}")
             free.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
             free.restype = None
-            self._free = free
+            self._frees[kind] = free
+
+    def _read_buf(self, buf, kind):
+        ptr, n, cap = buf[0].value, buf[1].value, buf[2].value
+        try:
+            if n == 0:
+                return []
+            tc = {"u32": ctypes.c_uint32, "i64": ctypes.c_int64,
+                  "f64": ctypes.c_double, "u8": ctypes.c_ubyte}[kind]
+            return list((tc * n).from_address(ptr))
+        finally:
+            if cap:
+                self._frees[kind](ptr, n, cap)
 
     def call(self, args):
+        """Returns (value, copybacks, err_code) or _FALLBACK (guard mismatch,
+        nothing ran). copybacks: {param_index: decoded container}."""
         for name, val, pyfn in self.guards:
             found, cur = _free_lookup(pyfn, name)
             if not found or cur != val or type(cur) is not type(val):
@@ -2445,41 +3301,111 @@ class _Spec:
         if _is_tuple(self.ret):
             outs = [_CTYPE[e]() for e in _tuple_elems(self.ret)]
             flat += [ctypes.byref(o) for o in outs]
-        buf = None
-        if self.ret in (STR, LINT, LFLT):
-            buf = (ctypes.c_void_p(0), ctypes.c_size_t(0), ctypes.c_size_t(0))
-            flat += [ctypes.byref(b) for b in buf]
+        buf_groups = []
+        if self.is_generator:
+            buf_groups.append(list(self._ret_bufs))  # yielded
+        buf_groups.append(list(self._ret_bufs))
+        buf_groups += [list(b) for b in self._cb_bufs]
+        for gi2, group in enumerate(buf_groups):
+            g = []
+            for kind in group:
+                buf = (ctypes.c_void_p(0), ctypes.c_size_t(0), ctypes.c_size_t(0))
+                flat += [ctypes.byref(b) for b in buf]
+                g.append((buf, kind))
+            buf_groups[gi2] = g
         err = ctypes.c_int32(0)
         r = self.fn(*flat, ctypes.byref(err))
-        if err.value:
-            return _FALLBACK
-        if buf is not None:
-            ptr, n, cap = buf[0].value, buf[1].value, buf[2].value
-            try:
-                if n == 0:
-                    return "" if self.ret == STR else []
-                tc = {STR: ctypes.c_uint32, LINT: ctypes.c_int64,
-                      LFLT: ctypes.c_double}[self.ret]
-                data = list((tc * n).from_address(ptr))
-                return "".join(chr(c) for c in data) if self.ret == STR else data
-            finally:
-                self._free(ptr, n, cap)
-        if outs or _is_tuple(self.ret):
-            return tuple(o.value for o in outs)
-        return r
+        # Decode every buffer exactly once (frees Rust memory).
+        decoded = []
+        for group in buf_groups:
+            decoded.append([self._read_buf(buf, kind) for buf, kind in group])
+        gi = 0
+        yielded = None
+        if self.is_generator:
+            yielded = _decode_buffers(self.ret, decoded[gi]) if self._ret_bufs else []
+            gi += 1
+        if self._ret_bufs:
+            value = _decode_buffers(self.ret, decoded[gi])
+        elif outs or _is_tuple(self.ret):
+            value = tuple(o.value for o in outs)
+        elif self.ret == NONE:
+            value = None
+        else:
+            value = r
+        gi += 1
+        copybacks = {}
+        for idx, i in enumerate(self.container_params):
+            copybacks[i] = _decode_buffers(self.argtypes[i], decoded[gi + idx])
+        if self.is_generator:
+            return (yielded, value, copybacks, err.value)
+        return (value, copybacks, err.value)
 
 
 _FALLBACK = object()
 _LOCK = threading.RLock()
 
 
+def _rust_slice(name, elem):
+    return (f"unsafe {{ std::slice::from_raw_parts(if n{name} == 0 "
+            f"{{ std::ptr::NonNull::<{elem}>::dangling().as_ptr() }} else {{ p{name} }}, n{name}) }}")
+
+
+def _write_bufs(var, t, prefix):
+    """Rust statements leaking buffers for value `var` of type t into
+    out-params named {prefix}0_ptr/len/cap, {prefix}1_*, ..."""
+    lines = []
+    if t == STR or t in (LINT, LFLT, BYTES):
+        lines.append(f"{{ let mut b = {var}; unsafe {{ *{prefix}0_ptr = b.as_mut_ptr(); "
+                     f"*{prefix}0_len = b.len(); *{prefix}0_cap = b.capacity(); }} std::mem::forget(b); }}")
+    elif t == LSTR:
+        lines.append(
+            f"{{ let mut data: Vec<u32> = Vec::new(); let mut off: Vec<i64> = vec![0]; "
+            f"for it in {var}.iter() {{ data.extend_from_slice(it); off.push(data.len() as i64); }} "
+            f"unsafe {{ *{prefix}0_ptr = data.as_mut_ptr(); *{prefix}0_len = data.len(); "
+            f"*{prefix}0_cap = data.capacity(); *{prefix}1_ptr = off.as_mut_ptr(); "
+            f"*{prefix}1_len = off.len(); *{prefix}1_cap = off.capacity(); }} "
+            f"std::mem::forget(data); std::mem::forget(off); }}")
+    elif _is_dict(t):
+        k, v = _dict_kv(t)
+        if k == INT:
+            lines.append(
+                f"{{ let mut b0 = {var}.k.clone(); let mut b1 = {var}.v.clone(); "
+                f"unsafe {{ *{prefix}0_ptr = b0.as_mut_ptr(); *{prefix}0_len = b0.len(); "
+                f"*{prefix}0_cap = b0.capacity(); *{prefix}1_ptr = b1.as_mut_ptr(); "
+                f"*{prefix}1_len = b1.len(); *{prefix}1_cap = b1.capacity(); }} "
+                f"std::mem::forget(b0); std::mem::forget(b1); }}")
+        else:
+            lines.append(
+                f"{{ let mut b0 = {var}.kd.clone(); let mut b1 = {var}.ko.clone(); "
+                f"let mut b2 = {var}.v.clone(); "
+                f"unsafe {{ *{prefix}0_ptr = b0.as_mut_ptr(); *{prefix}0_len = b0.len(); "
+                f"*{prefix}0_cap = b0.capacity(); *{prefix}1_ptr = b1.as_mut_ptr(); "
+                f"*{prefix}1_len = b1.len(); *{prefix}1_cap = b1.capacity(); "
+                f"*{prefix}2_ptr = b2.as_mut_ptr(); *{prefix}2_len = b2.len(); "
+                f"*{prefix}2_cap = b2.capacity(); }} "
+                f"std::mem::forget(b0); std::mem::forget(b1); std::mem::forget(b2); }}")
+    return lines
+
+
+def _buf_sig(prefix, t):
+    kinds = _out_buffers(t) or []
+    out = []
+    for j, kind in enumerate(kinds):
+        out.append(f"{prefix}{j}_ptr: *mut *mut {kind}, {prefix}{j}_len: *mut usize, "
+                   f"{prefix}{j}_cap: *mut usize")
+    return out
+
+
 def _build_rust(jf: "JitFunction", argtypes: Tuple[str, ...]):
     crate = _Crate()
     root = crate.unit_for(jf, argtypes)
     parts = [PRELUDE]
+    if getattr(crate, "extra_prelude", ""):
+        parts.append(crate.extra_prelude)
     for u in crate.units.values():
         parts.append(u.code)
-    sig, call = [], []
+    sig, call, setup = [], [], []
+    containers = []  # (index, type, rust var)
     for i, t in enumerate(argtypes):
         if t in SCALARS:
             sig.append(f"a{i}: {RS[t]}")
@@ -2492,56 +3418,93 @@ def _build_rust(jf: "JitFunction", argtypes: Tuple[str, ...]):
             call.append(f"({body}{',' if len(elems) == 1 else ''})")
         elif t == STR:
             sig.append(f"p{i}: *const u32, n{i}: usize")
-            call.append(f"unsafe {{ std::slice::from_raw_parts(if n{i} == 0 {{ std::ptr::NonNull::<u32>::dangling().as_ptr() }} else {{ p{i} }}, n{i}) }}.to_vec()")
+            call.append(_rust_slice(str(i), "u32") + ".to_vec()")
+        elif t == BYTES:
+            sig.append(f"p{i}: *const u8, n{i}: usize")
+            call.append(_rust_slice(str(i), "u8") + ".to_vec()")
+        elif t == LSTR:
+            sig.append(f"p{i}kd: *const u32, n{i}kd: usize, p{i}ko: *const i64, n{i}ko: usize")
+            setup.append(
+                f"let mut c{i}: Vec<Vec<u32>> = {{ let kd = {_rust_slice(f'{i}kd', 'u32')}; "
+                f"let ko = {_rust_slice(f'{i}ko', 'i64')}; "
+                f"(0..ko.len().saturating_sub(1)).map(|j| kd[ko[j] as usize..ko[j+1] as usize].to_vec()).collect() }};")
+            call.append(f"&mut c{i}")
+            containers.append((i, t, f"c{i}"))
         elif _is_dict(t):
             kt, vt = _dict_kv(t)
-            def sl(name, elem):
-                return (f"unsafe {{ std::slice::from_raw_parts(if n{name} == 0 "
-                        f"{{ std::ptr::NonNull::<{elem}>::dangling().as_ptr() }} else {{ p{name} }}, n{name}) }}")
             if kt == INT:
                 sig.append(f"p{i}k: *const i64, n{i}k: usize, p{i}v: *const {RS[vt]}, n{i}v: usize")
-                call += [sl(f"{i}k", "i64"), sl(f"{i}v", RS[vt])]
+                setup.append(
+                    f"let mut c{i} = {_rs(t)} {{ k: {_rust_slice(f'{i}k', 'i64')}.to_vec(), "
+                    f"v: {_rust_slice(f'{i}v', RS[vt])}.to_vec(), idx: Vec::new() }}; "
+                    f"c{i}.idx = dict_index_i(&c{i}.k);")
             else:
                 sig.append(f"p{i}kd: *const u32, n{i}kd: usize, p{i}ko: *const i64, n{i}ko: usize, "
                            f"p{i}v: *const {RS[vt]}, n{i}v: usize")
-                call += [sl(f"{i}kd", "u32"), sl(f"{i}ko", "i64"), sl(f"{i}v", RS[vt])]
-        else:
+                setup.append(
+                    f"let mut c{i} = {_rs(t)} {{ kd: {_rust_slice(f'{i}kd', 'u32')}.to_vec(), "
+                    f"ko: {_rust_slice(f'{i}ko', 'i64')}.to_vec(), "
+                    f"v: {_rust_slice(f'{i}v', RS[vt])}.to_vec(), idx: Vec::new() }}; "
+                    f"c{i}.idx = dict_index_str(&c{i}.kd, &c{i}.ko, c{i}.v.len());")
+            call.append(f"&mut c{i}")
+            containers.append((i, t, f"c{i}"))
+        else:  # list[int] / list[float]
             e = RS[ELEM[t]]
             sig.append(f"p{i}: *const {e}, n{i}: usize")
-            call.append(f"unsafe {{ std::slice::from_raw_parts(if n{i} == 0 {{ std::ptr::NonNull::<{e}>::dangling().as_ptr() }} else {{ p{i} }}, n{i}) }}")
+            setup.append(f"let mut c{i}: {_rs(t)} = {_rust_slice(str(i), e)}.to_vec();")
+            call.append(f"&mut c{i}")
+            containers.append((i, t, f"c{i}"))
+    is_gen = getattr(jf, "_is_generator", False)
+    if is_gen:
+        sig += _buf_sig("y", root.ret)
+        setup.append(f"let mut __yielded: Vec<{_rs(root.ret)}> = Vec::new();")
+        call.append("&mut __yielded")
     if _is_tuple(root.ret):
         elems = _tuple_elems(root.ret)
         for j, e in enumerate(elems):
             sig.append(f"o{j}: *mut {RS[e]}")
-        sig.append("err: *mut i32")
+    sig += _buf_sig("o", root.ret)
+    for i, t, var in containers:
+        sig += _buf_sig(f"m{i}_", t)
+    sig.append("err: *mut i32")
+    cb_writes = []
+    for i, t, var in containers:
+        cb_writes += _write_bufs(f"{var}.clone()", t, f"m{i}_")
+    gen_writes = _write_bufs("__yielded", LSTR if root.ret == STR else
+                             LINT if root.ret == INT else
+                             LFLT if root.ret == FLOAT else root.ret, "y") if is_gen else []
+    # NOTE: yielded buffer encoding reuses list-of-elem encoding; for str
+    # yields that is list[str] encoding, for dict yields list-of-dict is
+    # handled by _write_bufs via the dict branch only when ret is dict --
+    # generator yield types are restricted in _FnGen to encodable ones.
+    if _is_tuple(root.ret):
+        elems = _tuple_elems(root.ret)
         writes = " ".join(f"unsafe {{ *o{j} = v.{j}; }}" for j in range(len(elems)))
-        parts.append(
-            f'#[no_mangle]\npub extern "C" fn cp_entry({", ".join(sig)}) -> i64 {{\n'
-            f'    match {root.name}({", ".join(call + ["0"])}) {{\n'
-            f'        Ok(v) => {{ {writes} 0 }},\n'
-            f'        Err(e) => {{ unsafe {{ *err = e; }} 0 }}\n'
-            f'    }}\n}}\n')
-    elif root.ret in (STR, LINT, LFLT):
-        elem = {STR: "u32", LINT: "i64", LFLT: "f64"}[root.ret]
-        sig.append(f"o_ptr: *mut *mut {elem}, o_len: *mut usize, o_cap: *mut usize")
-        sig.append("err: *mut i32")
-        parts.append(
-            f'#[no_mangle]\npub extern "C" fn cp_entry({", ".join(sig)}) -> i64 {{\n'
-            f'    match {root.name}({", ".join(call + ["0"])}) {{\n'
-            f'        Ok(mut v) => {{ unsafe {{ *o_ptr = v.as_mut_ptr(); *o_len = v.len(); '
-            f'*o_cap = v.capacity(); }} std::mem::forget(v); 0 }},\n'
-            f'        Err(e) => {{ unsafe {{ *err = e; }} 0 }}\n'
-            f'    }}\n}}\n')
+        ok_body = " ".join(gen_writes + [writes] + cb_writes) + " 0"
+        err_body = " ".join(gen_writes + cb_writes) + " unsafe { *err = e; } 0"
+        ret_rs = "i64"
+    elif _out_buffers(root.ret):
+        ok_body = " ".join(gen_writes + _write_bufs("v", root.ret, "o") + cb_writes) + " 0"
+        err_body = " ".join(gen_writes + cb_writes) + " unsafe { *err = e; } 0"
+        ret_rs = "i64"
+    elif root.ret == NONE:
+        ok_body = " ".join(gen_writes + cb_writes) + " 0"
+        err_body = " ".join(gen_writes + cb_writes) + " unsafe { *err = e; } 0"
+        ret_rs = "i64"
     else:
-        sig.append("err: *mut i32")
-        ret = RS[root.ret]
-        parts.append(
-            f'#[no_mangle]\npub extern "C" fn cp_entry({", ".join(sig)}) -> {ret} {{\n'
-            f'    match {root.name}({", ".join(call + ["0"])}) {{\n'
-            f'        Ok(v) => v,\n'
-            f'        Err(e) => {{ unsafe {{ *err = e; }} Default::default() }}\n'
-            f'    }}\n}}\n')
-    return "\n".join(parts), root, crate
+        ok_body = " ".join(gen_writes + cb_writes) + " v"
+        err_body = " ".join(gen_writes + cb_writes) + " unsafe { *err = e; } Default::default()"
+        ret_rs = RS[root.ret]
+    setup_s = ("\n    " + "\n    ".join(setup)) if setup else ""
+    nl = chr(10)
+    parts.append(
+        '#[no_mangle]' + nl +
+        'pub extern "C" fn cp_entry(' + ', '.join(sig) + ') -> ' + ret_rs + ' {' + setup_s + nl +
+        '    match ' + root.name + '(' + ', '.join(call + ['0']) + ') {' + nl +
+        '        Ok(v) => { ' + ok_body + ' },' + nl +
+        '        Err(e) => { ' + err_body + ' }' + nl +
+        '    }' + nl + '}' + nl)
+    return chr(10).join(parts), root, crate
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2686,13 +3649,45 @@ class JitFunction:
         at = self._types_of(args)
         spec = self._get_spec(at) if at is not None else None
         if spec is not None:
+            # Mutation safety: the same container passed twice, or a
+            # container that is not a plain list/dict (array/numpy), runs
+            # in Python so aliasing/identity semantics stay exact.
+            containers = [args[i] for i in spec.container_params]
+            if len({id(c) for c in containers}) != len(containers) or \
+                    any(type(c) not in (list, dict) for c in containers):
+                spec = None
+        if spec is not None:
+            snapshot = {}
+            for i in spec.container_params:
+                a = args[i]
+                snapshot[i] = list(a) if type(a) is list else dict(a)
             try:
                 r = spec.call(args)
             except (OverflowError, TypeError, ValueError, ctypes.ArgumentError):
                 r = _FALLBACK
             if r is not _FALLBACK:
-                self.native_calls += 1
-                return r
+                value, copybacks, err = r
+                if err:
+                    # Restore containers, then re-run in Python for the
+                    # genuine result/exception (partial native mutations
+                    # must not double-apply).
+                    for i, snap in snapshot.items():
+                        a = args[i]
+                        if type(a) is list:
+                            a[:] = snap
+                        else:
+                            a.clear()
+                            a.update(snap)
+                else:
+                    for i, data in copybacks.items():
+                        a = args[i]
+                        if type(a) is list:
+                            a[:] = data
+                        else:
+                            a.clear()
+                            a.update(data)
+                    self.native_calls += 1
+                    return value
         self.python_calls += 1
         return self._py(*args)
 

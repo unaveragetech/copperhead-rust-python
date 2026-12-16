@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Mutating list/dict arguments: append/extend/insert/remove/pop/sort/
+  reverse/clear, item and slice assignment, `del`, `+=`, `*=`, `|=`;
+  changes are copied back preserving object identity, with
+  snapshot/restore before any Python re-run on native error. The same
+  container passed twice, and array/numpy mutation, run in Python.
+- Returning dicts, local dicts and dict literals, dict
+  pop/setdefault/update/clear/copy, list/dict comprehensions.
+
 ## 1.0.0 — 2026-12-16
 
 ### Removed (breaking)

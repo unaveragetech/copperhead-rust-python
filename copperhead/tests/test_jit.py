@@ -347,7 +347,7 @@ def test_unsupported_runs_python_with_one_warning():
 def test_strict_raises():
     @cp.jit(strict=True)
     def bad(xs):
-        return [x for x in xs]
+        return isinstance(xs, list)
 
     with pytest.raises(cp.Unsupported):
         bad([1, 2])

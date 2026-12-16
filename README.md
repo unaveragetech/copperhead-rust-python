@@ -102,21 +102,22 @@ Introspection: `f.explain(*args)` (why is it / isn't it compiled), `f.rust_sourc
 | `int` / `float` / `bool` scalars | classes, `try`/`except` |
 | `list[int]`, `list[float]`, `array.array`, 1-D numpy arrays (read-only) | `try`/`except`, `print`, I/O |
 | `if` / `while` / `for … in range()` / `for x in list`, `break` / `continue` | `isinstance`, generators, `with` |
-| `enumerate(xs[, start])`, `zip(xs, ys)` | mutating arguments |
+| `enumerate(xs[, start])`, `zip(xs, ys)`, list/dict comprehensions | aliasing assignment `a = b` for lists/dicts (use `.copy()`) |
 | local lists (`[0] * n`, `append`, indexing), tuple swaps | anything not reproducible exactly |
 | tuples of scalars: return, index, unpack, arguments | nested tuples / tuples of lists |
-| list slicing `xs[a:b:c]` (negative bounds/steps, exact clamping) | slice assignment |
-| membership `x in xs` / `x not in xs` (exact int/float equality) | returning `dict` |
+| list slicing `xs[a:b:c]` + slice assignment + `del xs[i]` / `del xs[a:b]` | |
+| membership `x in xs` / `x not in xs` (exact int/float equality) | |
 | returning `str`, `list[int]`, `list[float]` (incl. slices, concat, repetition) | |
 | `str` arguments: `len`, indexing, iteration, comparison, slicing, `in`, `+`, `*`, `startswith`/`endswith`/`find`/`count`/`index`, `ord`/`chr`, `min`/`max` — exact Unicode (code points) | most other `str` methods (`split`, `join`, `upper`, …) |
-| `dict[int, int|float]` / `dict[str, int|float]` arguments: `d[k]`, `d.get(k, default)`, `k in d`, `len`, iteration over keys/`keys()`/`values()`/`items()` in insertion order | mutating a dict argument, empty dicts (types unknowable), float/bool keys or values |
+| `dict[int, int|float]` / `dict[str, int|float]`: arguments, locals, literals, returning dicts, `d[k]`, `d.get(k, default)`, `k in d`, `len`, iteration in insertion order, mutation (`d[k]=v`, `del`, `pop`, `setdefault`, `update`, `clear`, `copy`) | empty dicts without annotation (types unknowable), float/bool keys or values |
+| mutating list/dict arguments (`append`/`extend`/`insert`/`remove`/`pop`/`sort`/`reverse`/`clear`, item/slice assignment, `+=`, `*=`, `|=`): changes visible to the caller, identity preserved | same container passed twice, or array/numpy mutation (runs in Python, exact) |
 | `len`, `abs`, `min`, `max` (incl. `min/max(list)`), `sum()` of int lists | |
 | `round(x)` (half-to-even), `q, r = divmod(a, b)` | `round(x, ndigits)` |
 | `int()`, `float()`, `bool()`, `math.*` (sqrt, sin, cos, exp, log, floor, ceil, …) | |
 | calls to other functions in the same module, recursion included | |
 | `raise` / `assert` (re-run in Python for the real exception) | |
 
-Functions must be pure (no I/O, no mutation of arguments). Dict lookup is a
+Functions must not do I/O; list/dict argument mutation is supported via copy-back (identity preserved, snapshot/restore if the native call errors and Python re-runs). Dict lookup is a
 linear scan for small dicts; above 64 entries the compiled function builds
 an open-addressing hash index once at entry (O(n) build, O(1) average
 lookup), so hot-loop lookups into large tables stay fast — measured on a
