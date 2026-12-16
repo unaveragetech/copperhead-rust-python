@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.2.6 — 2026-12-16
+
+### Fixed
+- **Mutable math constants purity bug (independent retest).** The
+  bounded interpreter verified the `math` module by identity but
+  loaded `math.pi`/`e`/`tau` unvalidated; a replaced `math.pi`
+  object had its `__add__` executed during boundary extraction.
+  Math constants are now read via `vars(math)` with exact
+  int/float validation, and **every** value entering the
+  interpreter stack passes central exact-type/bounded validation
+  (`_stack_value`), whatever its origin.
+- **Python 3.13 bytecode.** The interpreter now handles
+  `LOAD_FAST_LOAD_FAST` / `STORE_FAST_LOAD_FAST` /
+  `STORE_FAST_STORE_FAST` superinstructions, `CALL_KW`, and the
+  3.13 callable/self-or-null stack placement (detected by stack
+  shape, so 3.11/3.12 keep working). Positional folding, safe
+  defaults/kwargs, and nested helpers fold again on 3.13.
+  Verified with simulated 3.13 instruction streams (this machine
+  runs 3.12; no 3.13 interpreter available here).
+- **Cache-key repr.** `_eval_safe_call` built its cache key with
+  `repr(args)` before validating arguments, running a custom
+  `__repr__`. Arguments are now exact-type validated first and
+  keyed structurally (`_safe_key`) without repr/hash/eq on user
+  objects. Probe dedup and float equality got the same treatment.
+- **Float summation.** Interpreted `sum()` now uses the genuine
+  builtin on validated exact data, matching CPython's compensated
+  summation: `sum((1e16, 1.0, -1e16))` folds to `1.0`, not `0.0`.
+- **Builtin namespace resolution.** Globals resolution uses
+  `fn.__builtins__` (the namespace CPython actually resolves
+  against, dict or module form) instead of
+  `globals["__builtins__"]`; AST folding resolves safe builtins
+  through a supplied `__builtins__` namespace rather than
+  assuming the real builtin. Optimizer version bumped to 6.
+- 11 new regression tests covering each finding.
+
 ## 1.2.5 — 2026-12-16
 
 ### Fixed

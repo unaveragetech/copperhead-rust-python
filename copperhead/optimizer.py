@@ -39,7 +39,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-OPTIMIZER_VERSION = "5"
+OPTIMIZER_VERSION = "6"
 
 MIN_I64 = -(2 ** 63)
 MAX_I64 = 2 ** 63 - 1
@@ -2715,6 +2715,63 @@ def _interp_data(v):
         return _MISSING
 
 
+def _stack_value(v):
+    """Central operand validation: EVERY value entering the
+    interpreter stack passes through here, whatever its origin
+    (constants, globals, closures, defaults, attributes such as
+    ``math.pi``, subscripts, call results).  Only _NULL, an
+    identity-checked _CallableRef, None, or an exact bounded
+    scalar/container copy may be held; subclasses and arbitrary
+    objects decline so their operators/descriptors never run."""
+    if v is _NULL or isinstance(v, _CallableRef) or v is None:
+        return v
+    return _interp_data(v)
+
+
+def _safe_key(v, _depth=0):
+    """Structural cache/dedup key built without repr()/hash()/eq on
+    user objects.  Exact types only; anything else returns None
+    (caller declines or skips dedup rather than touching it)."""
+    if _depth > 32:
+        return None
+    t = type(v)
+    if v is None or t in (bool, int, str):
+        return (t.__name__, v)
+    if t is float:
+        return ("float", v.hex())  # distinguishes -0.0 / nan payloads
+    if t in (list, tuple):
+        items = [_safe_key(x, _depth + 1) for x in v]
+        if any(k is None for k in items):
+            return None
+        return (t.__name__, tuple(items))
+    if t in (set, frozenset):
+        items = [_safe_key(x, _depth + 1) for x in v]
+        if any(k is None for k in items):
+            return None
+        return (t.__name__, tuple(sorted(items, key=repr)))
+    if t is dict:
+        items = []
+        for k, val in v.items():
+            kk, vv = _safe_key(k, _depth + 1), _safe_key(val, _depth + 1)
+            if kk is None or vv is None:
+                return None
+            items.append((kk, vv))
+        return ("dict", tuple(sorted(items, key=repr)))
+    return None
+
+
+def _math_const(name):
+    """math.pi/e/tau with exact-type validation: the module is
+    genuine (identity) but its attributes are mutable, so a
+    replaced math.pi must never reach the stack unvalidated."""
+    if name not in ("pi", "e", "tau"):
+        return _MISSING
+    value = vars(math).get(name, _MISSING)
+    if type(value) not in (int, float):
+        return _MISSING
+    return _bounded_const(value)
+
+
 def _interp_binop(op, a, b):
     """Arithmetic over exact types only, with size guards.  Operands
     are exact builtin scalars/containers (never subclasses), so the
@@ -2843,13 +2900,17 @@ def _apply_safe_builtin(fn, args, kwargs):
             total = args[1] if len(args) == 2 else 0
             if type(total) not in (bool, int, float):
                 return _MISSING
-            for item in args[0]:
-                if type(item) not in (bool, int, float):
-                    return _MISSING
-                total = total + item
-                if type(total) is int and total.bit_length() > 8192:
-                    return _MISSING
-            return total
+            items = list(args[0])
+            if any(type(item) not in (bool, int, float)
+                   for item in items):
+                return _MISSING
+            # Genuine builtin sum on validated exact data: preserves
+            # CPython's compensated float summation (3.12+), which a
+            # manual loop does not reproduce.
+            result = sum(items, total)
+            if type(result) is int and result.bit_length() > 8192:
+                return _MISSING
+            return result
         if fn is min or fn is max:
             if kwargs:
                 return _MISSING
@@ -2950,10 +3011,15 @@ def _resolve_global(fn, name):
     if name in globs:
         return _external_value(globs[name])
     if name in _SAFE_BUILTINS:
-        builtins_ns = globs.get("__builtins__", _MISSING)
+        # fn.__builtins__ is the namespace CPython actually resolves
+        # against for this function (dict or module form); reading
+        # globs["__builtins__"] can pick the wrong one when the
+        # globals dict was replaced/mutated after creation.
+        try:
+            builtins_ns = fn.__builtins__
+        except Exception:
+            builtins_ns = globs.get("__builtins__", _MISSING)
         if builtins_ns is _MISSING:
-            # No custom namespace recorded: CPython resolves against
-            # the real builtins module.
             return _CallableRef("builtin", _SAFE_BUILTINS[name])
         if type(builtins_ns) is dict:
             value = builtins_ns.get(name, _MISSING)
@@ -2984,7 +3050,8 @@ _BINARY_OPS = {
 }
 
 
-def _interpret_function(fn, args, kwargs, budget, depth):
+def _interpret_function(fn, args, kwargs, budget, depth,
+                        _instructions=None, _py_version=None):
     """Interpret a plain function's bytecode straight-line.
 
     Returns exact bounded data or _MISSING.  The function is never
@@ -3003,11 +3070,23 @@ def _interpret_function(fn, args, kwargs, budget, depth):
     closure = fn.__closure__ or ()
     stack = []
     kw_names = None
+    version = _py_version or sys.version_info
 
     def pop():
         return stack.pop() if stack else _MISSING
 
-    for ins in dis.get_instructions(fn):
+    def push(value):
+        """Every stack entry is centrally validated (see
+        _stack_value); returns False when the value declines."""
+        validated = _stack_value(value)
+        if validated is _MISSING:
+            return False
+        stack.append(validated)
+        return True
+
+    instructions = (_instructions if _instructions is not None
+                    else dis.get_instructions(fn))
+    for ins in instructions:
         budget[0] -= 1
         if budget[0] < 0:
             return _MISSING
@@ -3039,6 +3118,33 @@ def _interpret_function(fn, args, kwargs, budget, depth):
             stack.append(bound[name])
             if op == "LOAD_FAST_AND_CLEAR":
                 del bound[name]
+        elif op in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
+            # 3.13+ superinstruction: argval is the (name, name) pair.
+            names = ins.argval
+            if type(names) is not tuple or len(names) != 2:
+                return _MISSING
+            for name in names:
+                if name not in bound or not push(bound[name]):
+                    return _MISSING
+        elif op == "STORE_FAST_LOAD_FAST":
+            names = ins.argval
+            if type(names) is not tuple or len(names) != 2:
+                return _MISSING
+            value = pop()
+            if value is _MISSING or value is _NULL:
+                return _MISSING
+            bound[names[0]] = value
+            if names[1] not in bound or not push(bound[names[1]]):
+                return _MISSING
+        elif op == "STORE_FAST_STORE_FAST":
+            names = ins.argval
+            if type(names) is not tuple or len(names) != 2:
+                return _MISSING
+            for name in names:
+                value = pop()
+                if value is _MISSING or value is _NULL:
+                    return _MISSING
+                bound[name] = value
         elif op == "STORE_FAST":
             value = pop()
             if value is _MISSING or value is _NULL:
@@ -3047,12 +3153,16 @@ def _interpret_function(fn, args, kwargs, budget, depth):
         elif op == "DELETE_FAST":
             bound.pop(ins.argval, None)
         elif op == "LOAD_GLOBAL":
-            if sys.version_info >= (3, 11) and ins.arg & 1:
+            # 3.11/3.12: NULL pushed before the callable.
+            # 3.13+: callable first, NULL (self-or-null) after it.
+            push_null = ins.arg is not None and ins.arg & 1
+            if push_null and (3, 11) <= version < (3, 13):
                 stack.append(_NULL)
             value = _resolve_global(fn, ins.argval)
-            if value is _MISSING:
+            if value is _MISSING or not push(value):
                 return _MISSING
-            stack.append(value)
+            if push_null and version >= (3, 13):
+                stack.append(_NULL)
         elif op == "LOAD_DEREF":
             name = ins.argval
             if name in bound:
@@ -3078,7 +3188,9 @@ def _interpret_function(fn, args, kwargs, budget, depth):
                     and base.kind == "math"
                     and ins.argval in ("pi", "e", "tau")):
                 return _MISSING
-            stack.append(getattr(math, ins.argval))
+            value = _math_const(ins.argval)
+            if value is _MISSING or not push(value):
+                return _MISSING
         elif op == "POP_TOP":
             if pop() is _MISSING:
                 return _MISSING
@@ -3159,6 +3271,11 @@ def _interpret_function(fn, args, kwargs, budget, depth):
                     or a is _NULL or b is _NULL:
                 return _MISSING
             symbol = ins.argrepr or ins.argval
+            if symbol not in ("==", "!=", "<", "<=", ">", ">="):
+                # 3.13 encodes comparison index in oparg high bits.
+                idx = (ins.arg >> 4) if type(ins.arg) is int else -1
+                symbol = ("<", "<=", "==", "!=", ">", ">=")[idx] \
+                    if 0 <= idx < 6 else None
             try:
                 if symbol == "==":
                     result = a == b
@@ -3259,25 +3376,40 @@ def _interpret_function(fn, args, kwargs, budget, depth):
                     or type(key) not in (bool, int, str):
                 return _MISSING
             try:
-                stack.append(base[key])
+                item = base[key]
             except Exception:
                 return _MISSING
-        elif op in ("CALL", "CALL_FUNCTION", "CALL_FUNCTION_KW"):
-            if op == "CALL_FUNCTION_KW":
+            if not push(item):
+                return _MISSING
+        elif op in ("CALL", "CALL_KW", "CALL_FUNCTION",
+                    "CALL_FUNCTION_KW"):
+            if op in ("CALL_FUNCTION_KW", "CALL_KW"):
+                # Keyword names tuple sits on top of the stack
+                # (3.13 CALL_KW; pre-3.11 CALL_FUNCTION_KW).
                 kw_tuple = pop()
-                if type(kw_tuple) is not tuple:
+                if type(kw_tuple) is not tuple or any(
+                        type(k) is not str for k in kw_tuple):
                     return _MISSING
                 kw_names = tuple(kw_tuple)
             nargs = ins.arg
-            if len(stack) < nargs + 1:
+            if nargs is None or len(stack) < nargs + 1:
                 return _MISSING
             call_args = stack[len(stack) - nargs:] if nargs else []
             del stack[len(stack) - nargs:]
-            callee = pop()
-            if op == "CALL" and sys.version_info >= (3, 11):
-                self_or_null = pop()
-                if self_or_null is not _NULL:
-                    return _MISSING  # method call: not interpreted
+            # Callable/NULL placement differs by version and is
+            # detected by stack shape, not assumed:
+            #   3.11/3.12: [NULL, callable, args...]
+            #   3.13+:     [callable, self-or-null, args...]
+            # A non-NULL self is a method call: not interpreted.
+            if stack and stack[-1] is _NULL and len(stack) >= 2 \
+                    and isinstance(stack[-2], _CallableRef):
+                pop()  # self-or-null (3.13+)
+                callee = pop()
+            else:
+                callee = pop()
+                if op in ("CALL", "CALL_KW") and stack \
+                        and stack[-1] is _NULL:
+                    pop()  # NULL below callable (3.11/3.12)
             if not isinstance(callee, _CallableRef):
                 return _MISSING
             call_kwargs = {}
@@ -3300,9 +3432,8 @@ def _interpret_function(fn, args, kwargs, budget, depth):
                                              depth + 1)
             else:
                 return _MISSING
-            if result is _MISSING:
+            if result is _MISSING or not push(result):
                 return _MISSING
-            stack.append(result)
         elif op == "RETURN_VALUE":
             value = pop()
             if value is _MISSING:
@@ -3322,7 +3453,29 @@ def _eval_safe_call(fn, args, kwargs, cache):
     ``fn`` must be a genuine allowlisted builtin (identity) or a
     plain Python function, which is interpreted -- never invoked.
     Anything else returns _MISSING and the boundary is skipped."""
-    key = (id(fn), repr(args), repr(sorted(kwargs.items())))
+    # Validate exact types BEFORE building any cache key: repr()
+    # on an unvalidated argument would run a custom __repr__.
+    safe_args = []
+    for v in args:
+        converted = _stack_value(v)
+        if converted is _MISSING or isinstance(converted, _CallableRef) \
+                or converted is _NULL:
+            return _MISSING
+        safe_args.append(converted)
+    safe_kwargs = {}
+    for k, v in kwargs.items():
+        if type(k) is not str:
+            return _MISSING
+        converted = _stack_value(v)
+        if converted is _MISSING or isinstance(converted, _CallableRef) \
+                or converted is _NULL:
+            return _MISSING
+        safe_kwargs[k] = converted
+    args, kwargs = tuple(safe_args), safe_kwargs
+    key = (id(fn), _safe_key(args),
+           _safe_key(tuple(sorted(kwargs.items()))))
+    if key[1] is None or key[2] is None:
+        return _MISSING
     if key in cache:
         return cache[key]
     result = _MISSING
@@ -3559,14 +3712,30 @@ class _ProbeAnalysis:
             if isinstance(node.value, ast.Name):
                 mod = self.env.get(node.value.id)
                 if mod is math and node.attr in ("pi", "e", "tau"):
-                    add(getattr(math, node.attr))
+                    value = _math_const(node.attr)
+                    if value is not _MISSING:
+                        add(value)
         elif isinstance(node, ast.Call):
             fn = _MISSING
             if isinstance(node.func, ast.Name):
                 if node.func.id in _SAFE_BUILTINS and \
                         node.func.id not in self.local_defs:
-                    fn = self.env.get(node.func.id,
-                                      _SAFE_BUILTINS[node.func.id])
+                    if node.func.id in self.env:
+                        fn = self.env[node.func.id]
+                    elif "__builtins__" in self.env:
+                        # Resolve through the supplied namespace --
+                        # assuming the real builtin here picks the
+                        # wrong namespace when it was replaced.
+                        ns = self.env["__builtins__"]
+                        if type(ns) is dict:
+                            fn = ns.get(node.func.id, _MISSING)
+                        else:
+                            import types as _t
+                            fn = (vars(ns).get(node.func.id, _MISSING)
+                                  if type(ns) is _t.ModuleType
+                                  else _MISSING)
+                    else:
+                        fn = _SAFE_BUILTINS[node.func.id]
                 elif node.func.id in self.env:
                     fn = self.env[node.func.id]
             import types as _types
@@ -4226,7 +4395,9 @@ def probe_inputs(sample: Sequence, tree=None, params=None,
     seen = set()
 
     def add(args) -> None:
-        key = repr(args)
+        key = _safe_key(tuple(args))
+        if key is None:
+            key = ("unkeyable", len(probes))  # never repr user data
         if key not in seen and list(args) != sample:
             seen.add(key)
             probes.append(tuple(copy.deepcopy(list(args))))
@@ -4274,8 +4445,9 @@ def probe_inputs(sample: Sequence, tree=None, params=None,
     return probes[:32 if magic_count else 16]
 
 def _values_equal(a, b) -> bool:
-    if isinstance(a, float) or isinstance(b, float):
-        return repr(a) == repr(b)
+    if type(a) is float or type(b) is float:
+        return type(a) is float and type(b) is float \
+            and a.hex() == b.hex()
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
         return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b))
     if isinstance(a, dict) and isinstance(b, dict):
