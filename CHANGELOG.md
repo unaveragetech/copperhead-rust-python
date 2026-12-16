@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.2.5 — 2026-12-16
+
+### Fixed
+- **Magic-boundary purity bug (independent review).** Probe
+  extraction previously *executed* "pure-looking" helper functions
+  to learn comparison boundaries, allowlisting builtin names rather
+  than objects: a user function named `abs` shadowing the builtin
+  was run during speculative extraction, side effects included.
+  Constant calls are now resolved by **bounded interpretation**
+  instead of execution: allowlisted builtins are resolved by object
+  identity, plain helpers are interpreted straight-line over exact
+  bounded scalars/containers (subclasses decline), globals and
+  closure cells are read without invoking their contents, control
+  flow and unsupported operations decline the boundary, and a fixed
+  instruction budget bounds the work. The helper is never called.
+  Coverage preserved: literal returns, scalar globals/closures,
+  simple arithmetic, genuine builtin calls, safe defaults/kwargs,
+  positional arguments, nested helpers, real `math` constants.
+  Coverage lost, by design: helpers with branches/loops or other
+  unsupported bytecode no longer yield boundaries (ordinary
+  verification still runs). Optimizer version bumped to 5.
+- **Export load hardening.** `copperhead optimize --export-rust` no
+  longer evaluates non-literal module assignments or function
+  defaults/annotations while loading a file; non-literal assignments
+  are skipped with a warning. A fake `math` module object is no
+  longer trusted for `math.pi`-style constants (identity check).
+- 25 new purity regression tests (shadowed builtin, custom builtin
+  namespace, impure default callable, overloaded equality, custom
+  int operators, fake math module, unsupported control flow, unsafe
+  subclasses, custom conversion/repr, export load, ...).
+  237 tests passed.
+
 ## 1.2.4 — 2026-12-16
 
 ### Added

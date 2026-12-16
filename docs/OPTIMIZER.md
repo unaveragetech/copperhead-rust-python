@@ -100,9 +100,13 @@ Key design points:
   derived from them: comparison boundaries extracted from the AST
   and hit exactly with +/-1 / nextafter neighbours. Boundaries may
   be literals, folded globals/closure values, simple local
-  definitions, arithmetic over those, safe constant calls
-  (allowlisted builtins and pure-looking user functions evaluated
-  with a timeout; impure/unresolvable calls are never evaluated),
+  definitions, arithmetic over those, constant calls resolved by
+  **bounded interpretation** (allowlisted builtins resolved by
+  object identity -- a user function merely *named* `abs` is not
+  trusted -- and plain user helpers interpreted straight-line over
+  exact bounded scalars, never invoked; control flow, attribute or
+  method access, subclasses, and anything unsupported decline the
+  boundary, which is then simply skipped),
   linear forms in one or more parameters (`x + 1 == 12345`,
   `x + y == LIMIT` solved against the sample), `in` collections,
   match patterns, and element paths deep in containers
@@ -490,9 +494,12 @@ Details:
 
 - Functions decorated with `@cp.jit` / `@cp.compile` are exported; if
   none are decorated, all top-level functions are. Only `math` imports,
-  module-level constants, and function definitions are extracted and
-  executed — other module-level code is skipped with a warning, so
-  importing the file's application logic does not run.
+  literal module-level constants, and function definitions (defaults
+  and annotations stripped) are extracted — non-literal assignments
+  and other module-level code are skipped with a warning, so merely
+  loading the file does not run application logic. The exported
+  functions themselves are then called for equivalence/benchmarks,
+  which is the explicit purpose of the command.
 - Parameter types come from annotations (`int`, `float`, `bool`, `str`,
   `list[int]`, `list[float]`, `list[str]`, and several `dict[...]` forms).
   Unannotated parameters default to `int`; the report records whether a

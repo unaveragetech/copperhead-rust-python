@@ -39,7 +39,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-OPTIMIZER_VERSION = "4"
+OPTIMIZER_VERSION = "5"
 
 MIN_I64 = -(2 ** 63)
 MAX_I64 = 2 ** 63 - 1
@@ -2608,8 +2608,12 @@ def _is_scalar(v) -> bool:
     return type(v) in (bool, int, float, str)
 
 
-def _bounded_const(v):
-    """Accept folded values only when small enough to probe with."""
+def _bounded_const(v, _depth=0):
+    """Accept folded values only when small enough to probe with.
+    Exact types only -- subclasses decline, so no user operator or
+    descriptor can run during folding."""
+    if _depth > 32:
+        return _MISSING
     if type(v) is int:
         return v if MIN_I64 <= v <= MAX_I64 else _MISSING
     if type(v) is float:
@@ -2621,7 +2625,7 @@ def _bounded_const(v):
     if type(v) in (list, tuple, set, frozenset):
         if len(v) > 256:
             return _MISSING
-        vals = [_bounded_const(x) for x in v]
+        vals = [_bounded_const(x, _depth + 1) for x in v]
         if any(x is _MISSING for x in vals):
             return _MISSING
         return type(v)(vals)
@@ -2630,7 +2634,8 @@ def _bounded_const(v):
             return _MISSING
         out = {}
         for k, val in v.items():
-            bk, bv = _bounded_const(k), _bounded_const(val)
+            bk = _bounded_const(k, _depth + 1)
+            bv = _bounded_const(val, _depth + 1)
             if bk is _MISSING or bv is _MISSING:
                 return _MISSING
             out[bk] = bv
@@ -2638,71 +2643,697 @@ def _bounded_const(v):
     return _MISSING
 
 
-def _pure_callable(fn) -> bool:
-    """Conservative purity screen for evaluating a constant call at
-    probe-extraction time.  Only plain Python functions whose bytecode
-    cannot store to globals/attributes/subscripts, import, raise,
-    yield, access attributes/methods, or call anything except a small
-    builtin allowlist (or read scalar globals / closure cells) qualify.
-    Anything else is not evaluated -- documented, never guessed."""
-    code = getattr(fn, "__code__", None)
-    if code is None:
-        return False
+# --- Bounded interpretation of constant calls -------------------------
+# Magic-boundary extraction must never *execute* a user helper to learn
+# its return value: compilation and execution are different things, and
+# a helper that looks pure by name (a shadowed ``abs``, an impure
+# default-argument callable, a custom ``int`` subclass with overloaded
+# operators, a callable whose ``__eq__`` has side effects) can mutate
+# application state during what should be a read-only probe.  Instead,
+# helper bytecode is *interpreted* by the restricted straight-line
+# interpreter below: builtin callables are resolved by object identity,
+# only exact bounded scalar/container values flow through it, globals
+# and closure cells are read without invoking their contents, only a
+# small set of arithmetic/stack operations is understood, control flow
+# and unsupported operations decline (``_MISSING`` -- the boundary is
+# skipped and ordinary verification still runs), and a fixed
+# instruction budget bounds the work.  The helper itself is never
+# called.  A missing optimization hint is preferable to an unexpected
+# change in application state.
+_INTERP_BUDGET = 512
+_INTERP_MAX_DEPTH = 8
+_NULL = object()
+
+
+class _CallableRef:
+    """A callable the interpreter may *interpret* (never invoke):
+    a genuine allowlisted builtin (identity-checked) or a plain
+    Python function whose bytecode will be interpreted in turn."""
+    __slots__ = ("kind", "obj")
+
+    def __init__(self, kind, obj):
+        self.kind = kind      # "builtin" | "function" | "math"
+        self.obj = obj
+
+
+def _is_safe_builtin(fn) -> bool:
+    # Identity only: ``fn in _SAFE_BUILTINS.values()`` would invoke a
+    # user-defined __eq__ during the membership test itself.
+    return any(fn is allowed for allowed in _SAFE_BUILTINS.values())
+
+
+def _external_value(v):
+    """Convert a value read from globals/closure/defaults into
+    something the interpreter may hold: an identity-checked builtin
+    or plain function reference, the real ``math`` module, or an
+    exact bounded scalar/container copy.  Subclasses and arbitrary
+    objects decline -- their operators/descriptors are never run."""
+    import types
+    if _is_safe_builtin(v):
+        return _CallableRef("builtin", v)
+    if type(v) is types.FunctionType:
+        return _CallableRef("function", v)
+    if v is math:
+        return _CallableRef("math", v)
+    if v is None:
+        return None
+    try:
+        return _bounded_const(v)
+    except RecursionError:
+        return _MISSING
+
+
+def _interp_data(v):
+    """Validate an interpreter stack value as exact bounded data."""
+    if isinstance(v, _CallableRef) or v is _NULL:
+        return _MISSING
+    if v is None:
+        return None
+    try:
+        return _bounded_const(v)
+    except RecursionError:
+        return _MISSING
+
+
+def _interp_binop(op, a, b):
+    """Arithmetic over exact types only, with size guards.  Operands
+    are exact builtin scalars/containers (never subclasses), so the
+    operators below cannot dispatch to user code."""
+    if isinstance(a, _CallableRef) or isinstance(b, _CallableRef) \
+            or a is _NULL or b is _NULL:
+        return _MISSING
+    # Repeat / power / shift explosion guards.
+    if op == "**" and type(b) is int and abs(b) > 64:
+        return _MISSING
+    if op in ("<<", ">>") and type(b) is int and abs(b) > 4096:
+        return _MISSING
+    if op == "*" and ((type(a) in (str, list, tuple) and type(b) is int
+                       and abs(b) > 256)
+                      or (type(b) in (str, list, tuple)
+                          and type(a) is int and abs(a) > 256)):
+        return _MISSING
+    try:
+        if op == "+":
+            result = a + b
+        elif op == "-":
+            result = a - b
+        elif op == "*":
+            result = a * b
+        elif op == "/":
+            result = a / b
+        elif op == "//":
+            result = a // b
+        elif op == "%":
+            if type(a) is str:
+                return _MISSING  # %-formatting: not interpreted
+            result = a % b
+        elif op == "**":
+            result = a ** b
+        elif op == "<<":
+            result = a << b
+        elif op == ">>":
+            result = a >> b
+        elif op == "|":
+            result = a | b
+        elif op == "&":
+            result = a & b
+        elif op == "^":
+            result = a ^ b
+        elif op == "@":
+            return _MISSING
+        else:
+            return _MISSING
+    except Exception:
+        return _MISSING
+    # Intermediate size caps (final results are bounded tighter).
+    if type(result) is int and result.bit_length() > 8192:
+        return _MISSING
+    if type(result) in (str, list, tuple, set, frozenset, dict) \
+            and len(result) > 8192:
+        return _MISSING
+    if type(result) is float and not math.isfinite(result):
+        return _MISSING
+    # Exact-type check on the way out (e.g. int subclasses cannot
+    # arise from exact operands, but stay explicit).
+    if result is not None and type(result) not in (
+            bool, int, float, str, list, tuple, set, frozenset, dict):
+        return _MISSING
+    return result
+
+
+def _apply_safe_builtin(fn, args, kwargs):
+    """Apply a genuine allowlisted builtin to exact bounded data.
+    ``fn`` is identity-checked by the caller; arguments are exact
+    types, so no user code can run.  Implemented by dispatching to
+    the builtin itself only where that is plainly inert."""
+    for v in list(args) + list(kwargs.values()):
+        if _interp_data(v) is _MISSING and v is not None:
+            return _MISSING
+    try:
+        if fn is abs:
+            if len(args) != 1 or kwargs or type(args[0]) not in (
+                    bool, int, float):
+                return _MISSING
+            return abs(args[0])
+        if fn is len:
+            if len(args) != 1 or kwargs or type(args[0]) not in (
+                    str, list, tuple, set, frozenset, dict):
+                return _MISSING
+            return len(args[0])
+        if fn is bool:
+            if len(args) > 1 or kwargs:
+                return _MISSING
+            return bool(args[0]) if args else False
+        if fn is int:
+            if kwargs or not 1 <= len(args) <= 2:
+                return _MISSING
+            if len(args) == 2:
+                if type(args[0]) is not str or type(args[1]) is not int \
+                        or len(args[0]) > 128:
+                    return _MISSING
+                return int(args[0], args[1])
+            if type(args[0]) not in (bool, int, float, str) \
+                    or (type(args[0]) is str and len(args[0]) > 128):
+                return _MISSING
+            return int(args[0])
+        if fn is float:
+            if kwargs or len(args) != 1 or type(args[0]) not in (
+                    bool, int, float, str) \
+                    or (type(args[0]) is str and len(args[0]) > 128):
+                return _MISSING
+            return float(args[0])
+        if fn is str:
+            if kwargs or len(args) != 1 or type(args[0]) not in (
+                    bool, int, float, str):
+                return _MISSING
+            return str(args[0])
+        if fn is round:
+            if kwargs or not 1 <= len(args) <= 2 \
+                    or type(args[0]) not in (bool, int, float):
+                return _MISSING
+            if len(args) == 2:
+                if type(args[1]) is not int or abs(args[1]) > 100:
+                    return _MISSING
+                return round(args[0], args[1])
+            return round(args[0])
+        if fn is sum:
+            if kwargs or not 1 <= len(args) <= 2 \
+                    or type(args[0]) not in (list, tuple, set, frozenset):
+                return _MISSING
+            total = args[1] if len(args) == 2 else 0
+            if type(total) not in (bool, int, float):
+                return _MISSING
+            for item in args[0]:
+                if type(item) not in (bool, int, float):
+                    return _MISSING
+                total = total + item
+                if type(total) is int and total.bit_length() > 8192:
+                    return _MISSING
+            return total
+        if fn is min or fn is max:
+            if kwargs:
+                return _MISSING
+            if len(args) == 1 and type(args[0]) in (
+                    list, tuple, set, frozenset, str):
+                items = list(args[0])
+            else:
+                items = list(args)
+            if not items or any(type(v) not in (bool, int, float, str)
+                                for v in items):
+                return _MISSING
+            return min(items) if fn is min else max(items)
+    except Exception:
+        return _MISSING
+    return _MISSING
+
+
+def _bind_interp_args(fn, args, kwargs):
+    """Bind call arguments to parameter names without invoking
+    anything.  Defaults are read (never called) and must convert to
+    exact data or an interpretable reference.  Returns a locals
+    dict or _MISSING."""
+    code = fn.__code__
+    flags = code.co_flags
+    if flags & 0x20 or flags & 0x80 or flags & 0x100:  # gen/coro/async
+        return _MISSING
+    pos_count = code.co_argcount + getattr(code, "co_posonlyargcount", 0)
+    pos_names = list(code.co_varnames[:pos_count])
+    kwonly_names = list(code.co_varnames[pos_count:
+                                         pos_count + code.co_kwonlyargcount])
+    defaults = fn.__defaults__ or ()
+    kwdefaults = fn.__kwdefaults__ or {}
+    bound = {}
+    extra_pos = []
+    for i, value in enumerate(args):
+        if i < len(pos_names):
+            bound[pos_names[i]] = value
+        else:
+            extra_pos.append(value)
+    if extra_pos and not flags & 0x04:  # no *args parameter
+        return _MISSING
+    extra_kw = {}
+    for name, value in kwargs.items():
+        if name in pos_names or name in kwonly_names:
+            if name in bound:
+                return _MISSING
+            bound[name] = value
+        elif flags & 0x08:  # **kwargs parameter
+            extra_kw[name] = value
+        else:
+            return _MISSING
+    # Positional defaults align with the tail of pos_names.
+    default_map = {}
+    if defaults:
+        for name, value in zip(pos_names[len(pos_names) - len(defaults):],
+                               defaults):
+            default_map[name] = value
+    for name in pos_names:
+        if name not in bound:
+            if name not in default_map:
+                return _MISSING
+            converted = _external_value(default_map[name])
+            if converted is _MISSING:
+                return _MISSING
+            bound[name] = converted
+    for name in kwonly_names:
+        if name not in bound:
+            if name not in kwdefaults:
+                return _MISSING
+            converted = _external_value(kwdefaults[name])
+            if converted is _MISSING:
+                return _MISSING
+            bound[name] = converted
+    # *args / **kwargs locals, as exact data.
+    idx = pos_count + code.co_kwonlyargcount
+    if flags & 0x04:
+        bound[code.co_varnames[idx]] = tuple(extra_pos)
+        idx += 1
+    if flags & 0x08:
+        bound[code.co_varnames[idx]] = dict(extra_kw)
+    # Arguments themselves must be exact data (references may only
+    # arrive via defaults/globals/closure, where they are checked).
+    for name, value in list(bound.items()):
+        if isinstance(value, _CallableRef):
+            continue
+        if value is not None and _interp_data(value) is _MISSING:
+            return _MISSING
+    return bound
+
+
+def _resolve_global(fn, name):
+    """Resolve a global name for the interpreter without invoking
+    anything.  A name that merely *matches* an allowlisted builtin
+    is not trusted: the resolved object must be that builtin."""
+    globs = fn.__globals__
+    if type(globs) is not dict:
+        return _MISSING
+    if name in globs:
+        return _external_value(globs[name])
+    if name in _SAFE_BUILTINS:
+        builtins_ns = globs.get("__builtins__", _MISSING)
+        if builtins_ns is _MISSING:
+            # No custom namespace recorded: CPython resolves against
+            # the real builtins module.
+            return _CallableRef("builtin", _SAFE_BUILTINS[name])
+        if type(builtins_ns) is dict:
+            value = builtins_ns.get(name, _MISSING)
+        else:
+            import types
+            if type(builtins_ns) is not types.ModuleType:
+                return _MISSING
+            value = vars(builtins_ns).get(name, _MISSING)
+        if value is _SAFE_BUILTINS[name]:
+            return _CallableRef("builtin", value)
+        return _MISSING
+    return _MISSING
+
+
+_BINARY_OPS = {
+    "BINARY_ADD": "+", "BINARY_SUBTRACT": "-", "BINARY_MULTIPLY": "*",
+    "BINARY_TRUE_DIVIDE": "/", "BINARY_FLOOR_DIVIDE": "//",
+    "BINARY_MODULO": "%", "BINARY_POWER": "**",
+    "BINARY_LSHIFT": "<<", "BINARY_RSHIFT": ">>",
+    "BINARY_OR": "|", "BINARY_AND": "&", "BINARY_XOR": "^",
+    "BINARY_MATRIX_MULTIPLY": "@",
+    "INPLACE_ADD": "+", "INPLACE_SUBTRACT": "-",
+    "INPLACE_MULTIPLY": "*", "INPLACE_TRUE_DIVIDE": "/",
+    "INPLACE_FLOOR_DIVIDE": "//", "INPLACE_MODULO": "%",
+    "INPLACE_POWER": "**", "INPLACE_LSHIFT": "<<",
+    "INPLACE_RSHIFT": ">>", "INPLACE_OR": "|", "INPLACE_AND": "&",
+    "INPLACE_XOR": "^", "INPLACE_MATRIX_MULTIPLY": "@",
+}
+
+
+def _interpret_function(fn, args, kwargs, budget, depth):
+    """Interpret a plain function's bytecode straight-line.
+
+    Returns exact bounded data or _MISSING.  The function is never
+    invoked; unsupported bytecode (control flow, attribute/method
+    access, stores beyond locals, imports, comprehensions, ...)
+    declines the whole boundary."""
     import dis
-    globs = getattr(fn, "__globals__", {}) or {}
-    closure = getattr(fn, "__closure__", None) or ()
+    import sys
+    if depth > _INTERP_MAX_DEPTH:
+        return _MISSING
+    bound = _bind_interp_args(fn, args, kwargs)
+    if bound is _MISSING:
+        return _MISSING
+    code = fn.__code__
     freevars = code.co_freevars
+    closure = fn.__closure__ or ()
+    stack = []
+    kw_names = None
+
+    def pop():
+        return stack.pop() if stack else _MISSING
+
     for ins in dis.get_instructions(fn):
+        budget[0] -= 1
+        if budget[0] < 0:
+            return _MISSING
         op = ins.opname
-        if op.startswith(("STORE_GLOBAL", "DELETE_", "IMPORT_",
-                          "STORE_ATTR", "STORE_SUBSCR", "LOAD_ATTR",
-                          "LOAD_METHOD", "YIELD", "RAISE",
-                          "CALL_FUNCTION_EX", "BUILD_CLASS",
-                          "LOAD_BUILD_CLASS", "STORE_DEREF")):
-            return False
-        if op == "LOAD_GLOBAL":
+        if op in ("RESUME", "NOP", "CACHE", "PRECALL", "KW_NAMES",
+                  "COPY_FREE_VARS", "MAKE_CELL"):
+            if op == "KW_NAMES":
+                kw_names = tuple(ins.argval)
+            continue
+        elif op == "PUSH_NULL":
+            stack.append(_NULL)
+        elif op == "LOAD_CONST":
+            value = ins.argval
+            if value is None:
+                stack.append(None)
+            else:
+                converted = _interp_data(value)
+                if converted is _MISSING:
+                    return _MISSING
+                stack.append(converted)
+        elif op == "RETURN_CONST":
+            value = ins.argval
+            return None if value is None else _interp_data(value)
+        elif op in ("LOAD_FAST", "LOAD_FAST_CHECK",
+                    "LOAD_FAST_AND_CLEAR"):
             name = ins.argval
-            if name in _SAFE_BUILTINS:
-                continue
-            value = globs.get(name, _MISSING)
-            if value is _MISSING or not _is_scalar(value):
-                return False
+            if name not in bound:
+                return _MISSING
+            stack.append(bound[name])
+            if op == "LOAD_FAST_AND_CLEAR":
+                del bound[name]
+        elif op == "STORE_FAST":
+            value = pop()
+            if value is _MISSING or value is _NULL:
+                return _MISSING
+            bound[ins.argval] = value
+        elif op == "DELETE_FAST":
+            bound.pop(ins.argval, None)
+        elif op == "LOAD_GLOBAL":
+            if sys.version_info >= (3, 11) and ins.arg & 1:
+                stack.append(_NULL)
+            value = _resolve_global(fn, ins.argval)
+            if value is _MISSING:
+                return _MISSING
+            stack.append(value)
         elif op == "LOAD_DEREF":
             name = ins.argval
-            if name in freevars:
+            if name in bound:
+                stack.append(bound[name])
+            elif name in freevars:
                 idx = freevars.index(name)
+                if idx >= len(closure):
+                    return _MISSING
                 try:
-                    value = closure[idx].cell_contents
-                except (IndexError, ValueError):
-                    return False
-                if not _is_scalar(value):
-                    return False
-    return True
+                    cell_value = closure[idx].cell_contents
+                except ValueError:
+                    return _MISSING
+                value = _external_value(cell_value)
+                if value is _MISSING:
+                    return _MISSING
+                stack.append(value)
+            else:
+                return _MISSING
+        elif op == "LOAD_ATTR":
+            # Only real math-module scalar constants.
+            base = pop()
+            if not (isinstance(base, _CallableRef)
+                    and base.kind == "math"
+                    and ins.argval in ("pi", "e", "tau")):
+                return _MISSING
+            stack.append(getattr(math, ins.argval))
+        elif op == "POP_TOP":
+            if pop() is _MISSING:
+                return _MISSING
+        elif op == "DUP_TOP":
+            if not stack:
+                return _MISSING
+            stack.append(stack[-1])
+        elif op == "DUP_TOP_TWO":
+            if len(stack) < 2:
+                return _MISSING
+            stack.extend(stack[-2:])
+        elif op == "ROT_TWO":
+            if len(stack) < 2:
+                return _MISSING
+            stack[-1], stack[-2] = stack[-2], stack[-1]
+        elif op == "ROT_THREE":
+            if len(stack) < 3:
+                return _MISSING
+            stack[-1], stack[-2], stack[-3] = \
+                stack[-2], stack[-3], stack[-1]
+        elif op == "ROT_FOUR":
+            if len(stack) < 4:
+                return _MISSING
+            stack[-1], stack[-2], stack[-3], stack[-4] = \
+                stack[-2], stack[-3], stack[-4], stack[-1]
+        elif op == "SWAP":
+            n = ins.arg
+            if n < 2 or len(stack) < n:
+                return _MISSING
+            stack[-1], stack[-n] = stack[-n], stack[-1]
+        elif op == "COPY":
+            n = ins.arg
+            if n < 1 or len(stack) < n:
+                return _MISSING
+            stack.append(stack[-n])
+        elif op in ("UNARY_NEGATIVE", "UNARY_POSITIVE", "UNARY_NOT",
+                    "UNARY_INVERT"):
+            value = pop()
+            if value is _MISSING or isinstance(value, _CallableRef) \
+                    or value is _NULL:
+                return _MISSING
+            try:
+                if op == "UNARY_NEGATIVE":
+                    if type(value) not in (bool, int, float):
+                        return _MISSING
+                    stack.append(-value)
+                elif op == "UNARY_POSITIVE":
+                    if type(value) not in (bool, int, float):
+                        return _MISSING
+                    stack.append(+value)
+                elif op == "UNARY_NOT":
+                    stack.append(not value)
+                else:
+                    if type(value) not in (bool, int):
+                        return _MISSING
+                    stack.append(~value)
+            except Exception:
+                return _MISSING
+        elif op == "BINARY_OP" or op in _BINARY_OPS:
+            symbol = ins.argrepr if op == "BINARY_OP" else _BINARY_OPS[op]
+            # 3.12 BINARY_OP argval is the symbol; in-place variants
+            # report e.g. '+=' on some versions -- normalize.
+            if type(symbol) is str and symbol.endswith("=") \
+                    and symbol not in ("==", "<=", ">=", "!="):
+                symbol = symbol[:-1]
+            b, a = pop(), pop()
+            if a is _MISSING or b is _MISSING:
+                return _MISSING
+            result = _interp_binop(symbol, a, b)
+            if result is _MISSING:
+                return _MISSING
+            stack.append(result)
+        elif op == "COMPARE_OP":
+            b, a = pop(), pop()
+            if a is _MISSING or b is _MISSING \
+                    or isinstance(a, _CallableRef) \
+                    or isinstance(b, _CallableRef) \
+                    or a is _NULL or b is _NULL:
+                return _MISSING
+            symbol = ins.argrepr or ins.argval
+            try:
+                if symbol == "==":
+                    result = a == b
+                elif symbol == "!=":
+                    result = a != b
+                elif symbol == "<":
+                    result = a < b
+                elif symbol == "<=":
+                    result = a <= b
+                elif symbol == ">":
+                    result = a > b
+                elif symbol == ">=":
+                    result = a >= b
+                else:
+                    return _MISSING
+            except Exception:
+                return _MISSING
+            if type(result) is not bool:
+                return _MISSING
+            stack.append(result)
+        elif op == "IS_OP":
+            b, a = pop(), pop()
+            if a is _MISSING or b is _MISSING:
+                return _MISSING
+            result = a is b
+            stack.append(not result if ins.arg else result)
+        elif op == "CONTAINS_OP":
+            b, a = pop(), pop()
+            if a is _MISSING or b is _MISSING \
+                    or isinstance(a, _CallableRef) \
+                    or type(b) not in (str, list, tuple, set, frozenset,
+                                       dict):
+                return _MISSING
+            try:
+                result = a in b
+            except Exception:
+                return _MISSING
+            stack.append(not result if ins.arg else result)
+        elif op in ("BUILD_TUPLE", "BUILD_LIST", "BUILD_SET"):
+            n = ins.arg
+            if len(stack) < n:
+                return _MISSING
+            items = stack[len(stack) - n:] if n else []
+            del stack[len(stack) - n:]
+            if any(isinstance(v, _CallableRef) or v is _NULL
+                   for v in items):
+                return _MISSING
+            try:
+                built = {"BUILD_TUPLE": tuple, "BUILD_LIST": list,
+                         "BUILD_SET": set}[op](items)
+            except Exception:
+                return _MISSING
+            stack.append(built)
+        elif op == "BUILD_MAP":
+            n = ins.arg
+            if len(stack) < 2 * n:
+                return _MISSING
+            items = stack[len(stack) - 2 * n:] if n else []
+            del stack[len(stack) - 2 * n:]
+            built = {}
+            for i in range(0, len(items), 2):
+                k, v = items[i], items[i + 1]
+                if isinstance(k, _CallableRef) or isinstance(
+                        v, _CallableRef) or k is _NULL or v is _NULL:
+                    return _MISSING
+                try:
+                    built[k] = v
+                except Exception:
+                    return _MISSING
+            stack.append(built)
+        elif op == "BUILD_CONST_KEY_MAP":
+            n = ins.arg
+            keys = pop()
+            if keys is _MISSING or type(keys) is not tuple \
+                    or len(keys) != n or len(stack) < n:
+                return _MISSING
+            values = stack[len(stack) - n:] if n else []
+            del stack[len(stack) - n:]
+            if any(isinstance(v, _CallableRef) or v is _NULL
+                   for v in values):
+                return _MISSING
+            try:
+                stack.append(dict(zip(keys, values)))
+            except Exception:
+                return _MISSING
+        elif op == "UNPACK_SEQUENCE":
+            value = pop()
+            if type(value) not in (list, tuple) \
+                    or len(value) != ins.arg:
+                return _MISSING
+            stack.extend(reversed(value))
+        elif op == "BINARY_SUBSCR":
+            key, base = pop(), pop()
+            if base is _MISSING or key is _MISSING \
+                    or isinstance(base, _CallableRef) \
+                    or isinstance(key, _CallableRef) \
+                    or type(base) not in (str, list, tuple, dict) \
+                    or type(key) not in (bool, int, str):
+                return _MISSING
+            try:
+                stack.append(base[key])
+            except Exception:
+                return _MISSING
+        elif op in ("CALL", "CALL_FUNCTION", "CALL_FUNCTION_KW"):
+            if op == "CALL_FUNCTION_KW":
+                kw_tuple = pop()
+                if type(kw_tuple) is not tuple:
+                    return _MISSING
+                kw_names = tuple(kw_tuple)
+            nargs = ins.arg
+            if len(stack) < nargs + 1:
+                return _MISSING
+            call_args = stack[len(stack) - nargs:] if nargs else []
+            del stack[len(stack) - nargs:]
+            callee = pop()
+            if op == "CALL" and sys.version_info >= (3, 11):
+                self_or_null = pop()
+                if self_or_null is not _NULL:
+                    return _MISSING  # method call: not interpreted
+            if not isinstance(callee, _CallableRef):
+                return _MISSING
+            call_kwargs = {}
+            if kw_names:
+                if len(kw_names) > len(call_args):
+                    return _MISSING
+                kw_values = call_args[len(call_args) - len(kw_names):]
+                call_args = call_args[:len(call_args) - len(kw_names)]
+                call_kwargs = dict(zip(kw_names, kw_values))
+                kw_names = None
+            if any(isinstance(v, _CallableRef) or v is _NULL
+                   for v in list(call_args) + list(call_kwargs.values())):
+                return _MISSING
+            if callee.kind == "builtin":
+                result = _apply_safe_builtin(callee.obj, call_args,
+                                             call_kwargs)
+            elif callee.kind == "function":
+                result = _interpret_function(callee.obj, call_args,
+                                             call_kwargs, budget,
+                                             depth + 1)
+            else:
+                return _MISSING
+            if result is _MISSING:
+                return _MISSING
+            stack.append(result)
+        elif op == "RETURN_VALUE":
+            value = pop()
+            if value is _MISSING:
+                return _MISSING
+            return None if value is None else _interp_data(value)
+        else:
+            # Control flow, attribute/method access, imports, stores
+            # beyond locals, comprehensions, formatting, class
+            # creation, ... -- decline, never guess.
+            return _MISSING
+    return _MISSING
 
 
 def _eval_safe_call(fn, args, kwargs, cache):
-    """Evaluate an allowlisted builtin or pure-looking user function
-    with folded constant arguments, in a daemon thread with a short
-    timeout.  Returns a bounded scalar/container or _MISSING."""
+    """Resolve a constant call by bounded interpretation.
+
+    ``fn`` must be a genuine allowlisted builtin (identity) or a
+    plain Python function, which is interpreted -- never invoked.
+    Anything else returns _MISSING and the boundary is skipped."""
     key = (id(fn), repr(args), repr(sorted(kwargs.items())))
     if key in cache:
         return cache[key]
     result = _MISSING
-    if fn in _SAFE_BUILTINS.values() or _pure_callable(fn):
-        import threading
-        outcome = {}
-
-        def run():
-            try:
-                outcome["v"] = fn(*args, **kwargs)
-            except Exception:
-                outcome["v"] = _MISSING
-
-        thread = threading.Thread(target=run, daemon=True)
-        thread.start()
-        thread.join(timeout=0.25)
-        if "v" in outcome:
-            result = _bounded_const(outcome["v"])
+    import types
+    if _is_safe_builtin(fn):
+        result = _apply_safe_builtin(fn, list(args), dict(kwargs))
+    elif type(fn) is types.FunctionType:
+        result = _interpret_function(fn, list(args), dict(kwargs),
+                                     [_INTERP_BUDGET], 0)
+    if result is not None:
+        result = _interp_data(result)
     cache[key] = result
     return result
 
@@ -2922,13 +3553,13 @@ class _ProbeAnalysis:
                     except Exception:
                         pass
         elif isinstance(node, ast.Attribute):
-            # math.pi / math.e style module constants only.
+            # math.pi / math.e style constants, real math module only
+            # (identity -- a fake module named "math" with attribute
+            # descriptors must never be touched).
             if isinstance(node.value, ast.Name):
                 mod = self.env.get(node.value.id)
-                if mod is not None and getattr(mod, "__name__", None) == "math":
-                    value = getattr(mod, node.attr, _MISSING)
-                    if _is_scalar(value):
-                        add(value)
+                if mod is math and node.attr in ("pi", "e", "tau"):
+                    add(getattr(math, node.attr))
         elif isinstance(node, ast.Call):
             fn = _MISSING
             if isinstance(node.func, ast.Name):
@@ -2938,7 +3569,9 @@ class _ProbeAnalysis:
                                       _SAFE_BUILTINS[node.func.id])
                 elif node.func.id in self.env:
                     fn = self.env[node.func.id]
-            if fn is not _MISSING and callable(fn):
+            import types as _types
+            if fn is not _MISSING and (type(fn) is _types.FunctionType
+                                       or _is_safe_builtin(fn)):
                 arg_options = [self.fold_variants(a, depth + 1)
                                for a in node.args]
                 kw_options = []
@@ -3236,9 +3869,10 @@ def extract_magic_constants(tree, params, globals=None, closure=None) -> Dict[in
     in containers (``xs[k] == c`` as ``(k, c)``, ``xs[i][j] == c``
     as ``((i, j), c)``, ``d["k"] == c`` as ``("k", c)``).  Constants
     may be literals, folded globals/closure values, simple local
-    definitions, arithmetic over those, or safe constant calls
-    (allowlisted builtins and pure-looking user functions evaluated
-    with a timeout; anything else is not evaluated).  Multi-atom
+    definitions, arithmetic over those, or constant calls resolved
+    by bounded interpretation (identity-checked allowlisted
+    builtins; plain user functions are interpreted straight-line,
+    never invoked; anything unsupported declines the boundary).  Multi-atom
     boundaries are reported under the first atom's index as
     ``("multi", ((index, path, value), ...))`` solved with the other
     atoms at zero -- probe_inputs solves them against the actual
@@ -4494,14 +5128,49 @@ def _annotation_sample(ann) -> Tuple[object, str]:
     return table.get(text, (3, "int"))
 
 
+def _is_literal_expr(node, known_names) -> bool:
+    """Literal-only expression: safe to evaluate at export load time
+    without running user code (no calls, no attribute access beyond
+    math constants, no names except earlier literal constants)."""
+    import ast as _ast
+    if isinstance(node, _ast.Constant):
+        return node.value is None or type(node.value) in (
+            bool, int, float, str, bytes)
+    if isinstance(node, (_ast.Tuple, _ast.List, _ast.Set)):
+        return all(_is_literal_expr(e, known_names) for e in node.elts)
+    if isinstance(node, _ast.Dict):
+        return all(k is not None and _is_literal_expr(k, known_names)
+                   and _is_literal_expr(v, known_names)
+                   for k, v in zip(node.keys, node.values))
+    if isinstance(node, _ast.UnaryOp):
+        return _is_literal_expr(node.operand, known_names)
+    if isinstance(node, _ast.BinOp):
+        return (_is_literal_expr(node.left, known_names)
+                and _is_literal_expr(node.right, known_names))
+    if isinstance(node, _ast.Name):
+        return node.id in known_names
+    if isinstance(node, _ast.Attribute):
+        return (isinstance(node.value, _ast.Name)
+                and node.value.id == "math"
+                and node.attr in ("pi", "e", "tau"))
+    return False
+
+
 def _load_export_functions(py_path: str):
-    """Extract functions/constants/math imports from a Python file and
-    exec only those (module-level application code does not run)."""
+    """Extract functions/literal constants/math imports from a Python
+    file and exec only those.  Module-level application code does not
+    run: non-literal assignments are skipped with a warning, and
+    function defaults/annotations are stripped before exec so merely
+    loading the file cannot invoke user code.  (Export later calls
+    the exported functions themselves for equivalence/benchmarks --
+    that is the explicit purpose of the export command.)"""
     import ast as _ast
     with open(py_path, encoding="utf-8") as f:
         source = f.read()
     tree = _ast.parse(source, filename=py_path)
     kept, decorated, warnings = [], [], []
+    literal_names = set()
+    saved_annotations = {}
     for node in tree.body:
         if isinstance(node, _ast.Import) and all(
                 a.name == "math" for a in node.names):
@@ -4509,13 +5178,39 @@ def _load_export_functions(py_path: str):
         elif isinstance(node, _ast.ImportFrom) and node.module == "math":
             kept.append(node)
         elif isinstance(node, (_ast.Assign, _ast.AnnAssign)):
-            kept.append(node)  # module constants (inlined by the JIT)
+            targets = node.targets if isinstance(
+                node, _ast.Assign) else [node.target]
+            names = [t.id for t in targets
+                     if isinstance(t, _ast.Name)]
+            if node.value is not None and len(names) == len(targets) \
+                    and _is_literal_expr(node.value, literal_names):
+                kept.append(node)  # literal constants (inlined)
+                literal_names.update(names)
+            else:
+                warnings.append(
+                    f"skipped non-literal module assignment at line "
+                    f"{getattr(node, 'lineno', '?')} (not evaluated)")
         elif isinstance(node, _ast.FunctionDef):
             dec_names = [_ast.unparse(d) for d in node.decorator_list]
             if any(d.startswith(("cp.jit", "cp.compile", "copperhead.jit",
                                  "copperhead.compile")) for d in dec_names):
                 decorated.append(node.name)
             node.decorator_list = []
+            saved_annotations[node.name] = {
+                a.arg: a.annotation
+                for a in node.args.posonlyargs + node.args.args}
+            # Defaults/annotations would evaluate at def time; the
+            # exporter reads them from the AST, so strip for exec.
+            node.args.defaults = []
+            node.args.kw_defaults = [None] * len(node.args.kw_defaults)
+            for arg in (node.args.posonlyargs + node.args.args
+                        + node.args.kwonlyargs):
+                arg.annotation = None
+            if node.args.vararg is not None:
+                node.args.vararg.annotation = None
+            if node.args.kwarg is not None:
+                node.args.kwarg.annotation = None
+            node.returns = None
             kept.append(node)
         else:
             warnings.append(
@@ -4537,8 +5232,7 @@ def _load_export_functions(py_path: str):
         tree_fn = next(n for n in kept
                        if isinstance(n, _ast.FunctionDef) and n.name == name)
         params = [a.arg for a in tree_fn.args.posonlyargs + tree_fn.args.args]
-        anns = {a.arg: a.annotation
-                for a in tree_fn.args.posonlyargs + tree_fn.args.args}
+        anns = saved_annotations.get(name, {})
         samples, argtypes = [], []
         for param in params:
             sample, argtype = _annotation_sample(anns.get(param))
