@@ -1,0 +1,15 @@
+{
+  "width": 176,
+  "height": 132,
+  "max_iter": 220,
+  "py_ms": 991.8824930416766,
+  "jit_ms": 25.193373224999505,
+  "py_fps": 1.0081839401494328,
+  "jit_fps": 39.6929776361863,
+  "speedup": 39.370769614027985,
+  "compile_s": 0.032288769999922806,
+  "py_frames_measured": 48,
+  "jit_frames_measured": 120,
+  "python": "3.12.3",
+  "platform": "Linux-7.0.0-57-generic-x86_64-with-glibc2.39"
+}

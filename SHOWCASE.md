@@ -43,6 +43,64 @@ with live counters, then read the Python next to the actual generated Rust.
 Works as a local file too: [`docs/viewer.html`](docs/viewer.html). Regenerate
 everything with `python benchmarks/animated.py`.
 
+## 🎬 Real-time animation: 1 fps vs 40 fps
+
+Benchmarks are numbers. This is a movie. One Python function draws a
+morphing Mandelbrot zoom through Seahorse Valley — orbit-trap glow, a
+travelling wave field, smooth escape-time banding — up to **220 iterations
+for every one of 176×132 pixels, recomputed from scratch every frame**.
+The zoom breathes, the centre drifts, the colours cycle. Nothing is
+pre-rendered in the measurement: every frame is the function running.
+
+![Real-time race: CPython vs Copperhead](docs/assets/realtime-race.gif)
+
+| | CPython | `@cp.jit` |
+|---|---:|---:|
+| ms per frame | 992 ms | 25.2 ms |
+| frames per second | **1.0 fps** | **39.7 fps** |
+| frames measured | 48 | 120 |
+
+**39× faster** — the difference between a slideshow and an animation.
+Sampled frames from both sides were verified **exactly equal**, pixel for
+pixel: same function, same output, one decorator.
+
+**[▶ Watch it live](https://unaveragetech.github.io/copperhead-rust-python/realtime.html)**
+— play/pause, true-proportion or synced playback, live frame counters, and
+the full source underneath. Works as a local file too:
+[`docs/realtime.html`](docs/realtime.html).
+
+```python
+import math
+import copperhead as cp
+
+def render_frame(w, h, t):
+    out = [0.0] * (w * h)
+    zoom = 0.38 + 0.20 * math.sin(t * 0.30)
+    cx = -0.745 + 0.05 * math.sin(t * 0.17)
+    cy = 0.113 + 0.035 * math.cos(t * 0.13)
+    for py in range(h):
+        ci = cy + (py / h - 0.5) * 2.0 * zoom
+        for px in range(w):
+            cr = cx + (px / w - 0.5) * 2.0 * zoom * w / h
+            zr = zi = 0.0
+            it = 0
+            trap = 1e9
+            while zr * zr + zi * zi <= 16.0 and it < 220:
+                tmp = zr * zr - zi * zi + cr
+                zi = 2.0 * zr * zi + ci
+                zr = tmp
+                it += 1
+                trap = min(trap, zr * zr + zi * zi)
+            # ... smooth escape banding + orbit-trap glow + wave field
+            out[py * w + px] = shade
+    return out
+
+jitted = cp.jit(render_frame)   # 1.0 fps -> 39.7 fps
+```
+
+Full function, measurement, GIF and viewer generation:
+[`benchmarks/realtime_showcase.py`](benchmarks/realtime_showcase.py).
+
 ![CPython vs Copperhead](docs/assets/python-vs-jit.png)
 
 That's not a micro-benchmark trick. The N-body case is a real 5-body
