@@ -1,0 +1,30 @@
+# Changelog
+
+## Unreleased
+
+### Fixed
+- int/int division is now correctly rounded, matching CPython exactly
+  (previously 1 ulp off for large ints).
+- Chained assignment of a list (`a = b = [...]`) falls back to Python
+  instead of breaking aliasing semantics.
+- Bool/mixed lists are no longer compiled as `list[int]` (element type
+  changed `True` to `1`).
+
+### Added
+- `enumerate(xs[, start])` and `zip(xs, ys)` in for loops.
+- `min(xs)` / `max(xs)` over a list.
+- `round(x)` with Python half-to-even semantics.
+- `q, r = divmod(a, b)` for int and float.
+- Differential fuzz tests against CPython.
+
+### Performance
+- Redundant bounds checks elided after index validation
+  (sieve benchmark ~99ms → ~90ms on the development machine).
+- Generated code built with `codegen-units=1`.
+
+## 0.2.0
+
+- `@cp.jit`: decorate a Python function, get a native Rust
+  implementation compiled with `rustc` and called via `ctypes`.
+- Exact CPython semantics with loud fallback for anything unsupported.
+- Published to PyPI as `copperhead-rust-python` via trusted publishing.

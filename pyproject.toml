@@ -11,7 +11,7 @@ license = {text = "SDUC-1.1"}
 authors = [
     {name = "Unaveraged Tech", email = "hello@unaveragetech.com"}
 ]
-keywords = ["jit", "decorator", "rustc", "python", "rust", "transpilation", "ffi", "performance", "ai", "code-generation"]
+keywords = ["jit", "decorator", "rustc", "python", "rust", "transpilation", "ffi", "performance"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -35,6 +35,7 @@ Documentation = "https://copperhead-ad8qypth.manus.space"
 Repository = "https://github.com/unaveragetech/copperhead-rust-puthon"
 Issues = "https://github.com/unaveragetech/copperhead-rust-puthon/issues"
 Roadmap = "https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/ROADMAP.md"
+Changelog = "https://github.com/unaveragetech/copperhead-rust-puthon/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 numpy = ["numpy"]

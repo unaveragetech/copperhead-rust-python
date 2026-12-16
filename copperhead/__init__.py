@@ -1,16 +1,15 @@
 """
-Copperhead: A Granular Transpilation Framework for Seamless Rust-Python Interoperability
+Copperhead: Write Python. Run Rust.
 
-Copperhead allows developers to write "rich Python blocks" that can be compiled
-to Rust for high-performance execution while remaining fully executable as
-standard Python scripts.
+Add ``@cp.jit`` to a function and it is compiled to native Rust on first
+call (specialised on argument types, built with rustc, cached on disk,
+called through ctypes with the GIL released). Anything that cannot be
+translated with exact CPython semantics falls back to plain Python with
+one warning. See ``copperhead.jit``.
 
-Features:
-- Rich Python Blocks (RPBs) with Rust-compatible type hints
-- Dual compilation modes (module and bundle)
-- LLM-powered code generation from natural language
-- Automatic test generation
-- Interactive code generation mode
+The legacy v0.1.0 modules (transpiler, parser, registry, llm,
+interpreter, debugger) back the ``copperhead`` console script; the JIT
+above is the current product.
 """
 
 import sys
