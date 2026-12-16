@@ -24,16 +24,24 @@ python benchmarks/showcase.py --charts
 
 | workload | CPython | `@cp.jit` | speed-up |
 |---|---:|---:|---:|
-| N-body gravity, 20,000 steps | 232 ms | 3.7 ms | **62.5×** |
-| Monte Carlo π, 2M samples | 1,274 ms | 21.2 ms | **60.2×** |
-| Matrix multiply 90×90×90 | 73 ms | 1.2 ms | **58.7×** |
-| Collatz up to 300,000 | 3,763 ms | 98.9 ms | **38.0×** |
-| Mandelbrot 400×400 | 1,595 ms | 48.5 ms | **32.9×** |
-| fib(30), plain recursion | 182 ms | 8.6 ms | **21.2×** |
-| Sieve of Eratosthenes, n = 5M | 904 ms | 87.8 ms | **10.3×** |
-| Raytrace grid 400×400 | 118 ms | 14.9 ms | **8.0×** |
+| N-body gravity, 20,000 steps | 227 ms | 3.7 ms | **60.5×** |
+| Monte Carlo π, 2M samples | 1,274 ms | 21.0 ms | **60.5×** |
+| Matrix multiply 90×90×90 | 78 ms | 1.3 ms | **59.4×** |
+| Collatz up to 300,000 | 3,765 ms | 99.7 ms | **37.8×** |
+| Mandelbrot 400×400 | 1,612 ms | 49.0 ms | **32.9×** |
+| fib(30), plain recursion | 184 ms | 9.1 ms | **20.3×** |
+| Sieve of Eratosthenes, n = 5M | 907 ms | 88.1 ms | **10.3×** |
+| Raytrace grid 400×400 | 118 ms | 15.0 ms | **7.9×** |
 
-![Speed-up by workload](docs/assets/speedup.png)
+![The race: Collatz, Python vs Copperhead](docs/assets/race.gif)
+
+![Speed-up by workload, animated](docs/assets/speedup-animated.gif)
+
+**[▶ Side-by-side execution viewer](https://unaveragetech.github.io/copperhead-rust-python/viewer.html)**
+— pick a workload, press run, watch both panels execute in true proportion
+with live counters, then read the Python next to the actual generated Rust.
+Works as a local file too: [`docs/viewer.html`](docs/viewer.html). Regenerate
+everything with `python benchmarks/animated.py`.
 
 ![CPython vs Copperhead](docs/assets/python-vs-jit.png)
 
@@ -230,6 +238,78 @@ cache: ~/.cache/copperhead (475 files, 536.1 MB)
 $ copperhead cache info
 $ copperhead cache clear
 ```
+
+## 🔍 Code comparison: what the translator actually emits
+
+No hand-written Rust below — every line is captured from
+`f.rust_source(*args)`, the same source `rustc` compiles. A compiled
+function is ~298 lines of Rust: a shared 262-line prelude of
+checked-arithmetic helpers plus a ~35-line body per function. You never
+write or maintain it; it's cached on disk by content hash.
+
+### Collatz: 10 lines of Python → 35-line Rust body (37.8×)
+
+| Python | Generated Rust | What happened |
+|---|---|---|
+| `def collatz(limit):` | `fn cp_collatz_1(mut limit: i64, __d: u32) -> R<i64>` | **Type specialisation**: first call saw an `int`, so this specialisation is `i64` in, `i64` out. `R<T> = Result<T, i32>` carries error codes back. `__d` is a recursion-depth guard. |
+| `best = 0` | `let mut best: i64 = 0; … best = (0i64);` | Every local is declared up front with its inferred type, then assigned. Verbose, mechanical, zero guesswork. |
+| `for start in range(1, limit):` | `let mut __i1: i64 = 1; let __e2 = limit; let __s3 = 1; loop { if __dn4 \|\| !(__i1 < __e2) { break; } … }` | `range` becomes an explicit counter loop handling negative steps and step-0 (`Err(2)` → re-run in Python for the real `ValueError`). |
+| `n = n // 2 if n % 2 == 0 else 3 * n + 1` | `n = if mod_i(n, 2)? == 0 { fdiv_i(n, 2)? } else { ck(ck(3i64.checked_mul(n))?.checked_add(1))? };` | **Exact semantics**: `//` and `%` are helpers implementing CPython floor division/modulo (Rust's `/` truncates toward zero — wrong for negatives). `checked_mul`/`checked_add` mean overflow returns an error code and the call **re-runs in Python**, returning the true big int. |
+| `best = max(best, steps)` | `best = { let __m5 = best; let __m6 = steps; if __m6 > __m5 { __m6 } else { __m5 } };` | `max` inlined as a comparison — no call overhead, NaN fold order preserved for floats. |
+| `return best` | `return Ok(best);` + `pub extern "C" fn cp_entry(a0: i64, err: *mut i32) -> i64` | **ctypes boundary**: one C-ABI entry point; errors write a code through `err` instead of unwinding across FFI. The call releases the GIL, so threads scale. |
+
+### Monte Carlo π: where the 60.5× comes from
+
+```python
+state = (1103515245 * state + 12345) % 2147483648
+x = state / 2147483648.0
+```
+
+```rust
+state = mod_i(ck(ck((1103515245i64).checked_mul(state))?.checked_add((12345i64)))?, (2147483648i64))?;
+x = div_f(((state as f64)) as f64, ((2147483648.0f64)) as f64)?;
+```
+
+Same operations, no interpreter: `checked_mul` compiles to a multiply plus a
+branch rustc usually proves away, `mod_i` is CPython-sign modulo, `div_f`
+checks for zero division (CPython raises; Rust floats would give `inf`).
+The redundant `as f64` casts are the translator being mechanical rather
+than clever — rustc erases them. 2M iterations of this loop: 1,274 ms in
+CPython, 21 ms native, bit-identical result `3.140472`.
+
+### Sieve: bounds handling without paying for it twice
+
+```python
+if flags[i] == 1:
+    ...
+    flags[j] = 0
+```
+
+```rust
+if ((unsafe { *flags.get_unchecked(ix(i, flags.len())?) } == (1i64))) {
+    ...
+    let __i5 = ix(j, flags.len())?;
+    *unsafe { flags.get_unchecked_mut(__i5) } = (0i64);
+```
+
+`ix()` does the CPython index check once — negative-index adjustment plus
+range validation, error code on failure so Python re-runs and raises the
+real `IndexError`. Only after `ix()` proves the index valid does the code
+use `get_unchecked`, so there's no second bounds check in the hot loop.
+That elision is worth ~10% on the sieve and is provably safe: the unchecked
+access can only receive an index `ix()` already validated.
+
+### Honest notes on the generated code
+
+- **Size**: ~298 lines per specialisation, but 262 are the shared prelude
+  (floor-div/mod, correctly-rounded int division, string/dict helpers).
+  The per-function body is 16–88 lines for the showcase cases.
+- **Readability**: it's machine code in Rust clothing — `__i1`, `ck(...)`,
+  double parentheses. Fine to inspect via `rust_source()`, not meant to be
+  edited. If you want hand-written Rust, write hand-written Rust.
+- **Safety**: the only `unsafe` is bounds-elided indexing after validation
+  and the FFI entry point. Everything else is checked arithmetic returning
+  error codes; a wrong answer is treated as a bug, not a trade-off.
 
 ## 🔒 Semantics guarantees
 

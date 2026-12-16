@@ -44,9 +44,11 @@ Measured 2026-12-16, Python 3.12.3, Linux x86_64, best of 3, compile excluded, r
 
 Speed-ups depend on the workload; code dominated by calls into other libraries will not speed up.
 
-**[📊 Full showcase](SHOWCASE.md)** — N-body at 62.5×, Monte Carlo π at 60×, raytracing, thread scaling, and a tour of every feature, all measured with results verified equal:
+**[📊 Full showcase](SHOWCASE.md)** — N-body at 60×, Monte Carlo π at 60×, raytracing, thread scaling, and a tour of every feature, all measured with results verified equal:
 
-![Copperhead speed-up by workload](docs/assets/speedup.png)
+![The race: Collatz, Python vs Copperhead](docs/assets/race.gif)
+
+**[▶ Side-by-side execution viewer](https://unaveragetech.github.io/copperhead-rust-python/viewer.html)** — watch both execute, read the generated Rust.
 
 ## 🚀 Quick start
 
