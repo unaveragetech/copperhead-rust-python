@@ -15,6 +15,15 @@
   bare re-raise, `assert` with message, `str(e)` in handlers.
   Uncaught errors re-run in Python for the genuine exception/message.
 - `str(x)`, `int(str[, base])`, `float(str)` with CPython parsing rules.
+- Complete `str` method set with exact Unicode semantics (case mapping
+  incl. multi-char and final sigma, split/join/strip/replace/search,
+  partition, padding, predicates, format/format_map/f-strings with the
+  full format-spec language, encode/decode utf-8/ascii/latin-1,
+  translate/maketrans, repr/ascii). Tables generated from CPython's
+  unicodedata at codegen time, cached, embedded only when needed.
+- Tuples may contain str/list/dict/bytes values; tuple returns encode
+  buffer elements. `sorted`/`list`/`dict()` builtins; `list(reversed())`
+  (bare `reversed()` falls back: it is an iterator in Python).
 
 ## 1.0.0 — 2026-12-16
 

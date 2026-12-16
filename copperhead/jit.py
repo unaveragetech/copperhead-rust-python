@@ -89,7 +89,21 @@ def _is_tuple(t) -> bool:
 
 def _tuple_elems(t) -> List[str]:
     inner = t[len("tuple["):-1]
-    return inner.split(",") if inner else []
+    if not inner:
+        return []
+    out, depth, cur = [], 0, ""
+    for ch in inner:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    out.append(cur)
+    return out
 
 
 def _rs(t: str) -> str:
@@ -97,8 +111,8 @@ def _rs(t: str) -> str:
     if _is_tuple(t):
         elems = _tuple_elems(t)
         if len(elems) == 1:
-            return f"({RS[elems[0]]},)"
-        return "(" + ", ".join(RS[e] for e in elems) + ")"
+            return f"({_rs(elems[0])},)"
+        return "(" + ", ".join(_rs(e) for e in elems) + ")"
     if _is_dict(t):
         k, v = _dict_kv(t)
         return "Dict" + ("I" if k == INT else "S") + ("I" if v == INT else "F")
@@ -554,19 +568,7 @@ fn str_of_i(x: i64) -> Vec<u32> { x.to_string().chars().map(|c| c as u32).collec
 fn str_of_b(x: bool) -> Vec<u32> {
     (if x { "True" } else { "False" }).chars().map(|c| c as u32).collect()
 }
-fn str_of_f(x: f64) -> Vec<u32> {
-    // CPython repr(float): shortest round-trip, .0 for integral, inf/nan.
-    let m = if x.is_nan() { "nan".to_string() }
-        else if x.is_infinite() { if x > 0.0 { "inf".into() } else { "-inf".into() } }
-        else {
-            let mut r = format!("{:?}", x);
-            if !r.contains('.') && !r.contains('e') && !r.contains("inf") && !r.contains("NaN") {
-                r.push_str(".0");
-            }
-            r
-        };
-    m.chars().map(|c| c as u32).collect()
-}
+fn str_of_f(x: f64) -> Vec<u32> { to_cps(&py_float_repr(x)) }
 
 fn parse_int_str(s: &[u32], base: i64) -> R<i64> {
     let txt: String = s.iter().filter_map(|&c| char::from_u32(c)).collect();
@@ -633,6 +635,289 @@ fn parse_float_str(s: &[u32]) -> R<f64> {
 #[no_mangle] pub extern "C" fn cp_free_u8(p: *mut u8, n: usize, c: usize) {
     if c > 0 { unsafe { drop(Vec::from_raw_parts(p, n, c)); } }
 }
+// ---- format-spec mini-language (CPython) ----
+struct FSpec {
+    fill: u32, align: u8, sign: u8, alt: bool, zero: bool,
+    width: i64, group: u8, prec: i64, typ: u8,
+}
+fn parse_spec(s: &[u32]) -> R<FSpec> {
+    let mut sp = FSpec { fill: 32, align: 0, sign: 0, alt: false, zero: false,
+                         width: -1, group: 0, prec: -1, typ: 0 };
+    let mut i = 0usize;
+    let is_align = |c: u32| c == 60 || c == 62 || c == 94 || c == 61;
+    if s.len() >= 2 && is_align(s[1]) && s[0] != 123 && s[0] != 125 {
+        sp.fill = s[0];
+        sp.align = s[1] as u8;
+        i = 2;
+    } else if !s.is_empty() && is_align(s[0]) {
+        sp.align = s[0] as u8;
+        i = 1;
+    }
+    if i < s.len() && (s[i] == 43 || s[i] == 45 || s[i] == 32) {
+        sp.sign = s[i] as u8;
+        i += 1;
+    }
+    if i < s.len() && s[i] == 35 { sp.alt = true; i += 1; }
+    if i < s.len() && s[i] == 48 { sp.zero = true; i += 1; }
+    let mut w = -1i64;
+    while i < s.len() && (48..=57).contains(&s[i]) {
+        w = if w < 0 { (s[i] - 48) as i64 } else { w * 10 + (s[i] - 48) as i64 };
+        i += 1;
+    }
+    sp.width = w;
+    if i < s.len() && (s[i] == 44 || s[i] == 95) {
+        sp.group = s[i] as u8;
+        i += 1;
+    }
+    if i < s.len() && s[i] == 46 {
+        i += 1;
+        let mut p = 0i64;
+        let mut any = false;
+        while i < s.len() && (48..=57).contains(&s[i]) {
+            p = p * 10 + (s[i] - 48) as i64;
+            any = true;
+            i += 1;
+        }
+        if !any { return Err(2); }
+        sp.prec = p;
+    }
+    if i < s.len() {
+        sp.typ = s[i] as u8;
+        i += 1;
+    }
+    if i != s.len() { return Err(2); }
+    Ok(sp)
+}
+fn group_digits(digits: &str, sep: u8, every: usize) -> String {
+    if sep == 0 || digits.len() <= every { return digits.to_string(); }
+    let mut out = String::new();
+    let bytes = digits.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (digits.len() - i) % every == 0 { out.push(sep as char); }
+        out.push(b as char);
+    }
+    out
+}
+fn apply_pad(body: Vec<u32>, sp: &FSpec, numeric: bool, sign_len: usize) -> Vec<u32> {
+    if sp.width < 0 || (body.len() as i64) >= sp.width { return body; }
+    let total = (sp.width as usize) - body.len();
+    let align = if sp.align != 0 { sp.align }
+        else if sp.zero && numeric { b'=' }
+        else if numeric { b'>' } else { b'<' };
+    let fill = if sp.zero && sp.align == 0 && numeric { 48 } else { sp.fill };
+    match align {
+        b'<' => {
+            let mut out = body;
+            out.extend(std::iter::repeat(fill).take(total));
+            out
+        }
+        b'>' => {
+            let mut out = vec![fill; total];
+            out.extend(body);
+            out
+        }
+        b'^' => {
+            let left = total / 2;
+            let mut out = vec![fill; left];
+            out.extend(body);
+            out.extend(std::iter::repeat(fill).take(total - left));
+            out
+        }
+        b'=' => {
+            let mut out: Vec<u32> = body[..sign_len].to_vec();
+            out.extend(std::iter::repeat(fill).take(total));
+            out.extend_from_slice(&body[sign_len..]);
+            out
+        }
+        _ => body,
+    }
+}
+fn to_cps(txt: &str) -> Vec<u32> { txt.chars().map(|c| c as u32).collect() }
+fn fmt_int(x: i64, spec: &[u32]) -> R<Vec<u32>> {
+    let sp = parse_spec(spec)?;
+    let typ = if sp.typ == 0 { b'd' } else { sp.typ };
+    if typ == b'c' {
+        if x < 0 || x > 0x10FFFF { return Err(2); }
+        if sp.sign != 0 || sp.alt || sp.group != 0 || sp.prec >= 0 { return Err(2); }
+        return Ok(apply_pad(vec![x as u32], &sp, false, 0));
+    }
+    if ![b'd', b'b', b'o', b'x', b'X', b'n'].contains(&typ) { return Err(2); }
+    if sp.prec >= 0 { return Err(2); }
+    let neg = x < 0;
+    let mag = (x as i128).unsigned_abs() as u64;
+    let (digits, prefix) = match typ {
+        b'b' => (format!("{:b}", mag), if sp.alt { "0b" } else { "" }),
+        b'o' => (format!("{:o}", mag), if sp.alt { "0o" } else { "" }),
+        b'x' => (format!("{:x}", mag), if sp.alt { "0x" } else { "" }),
+        b'X' => (format!("{:X}", mag), if sp.alt { "0X" } else { "" }),
+        _ => (format!("{}", mag), ""),
+    };
+    let group = if typ == b'n' && sp.group == 0 { b',' } else { sp.group };
+    let every = if typ == b'b' || typ == b'o' || typ == b'x' || typ == b'X' { 4 } else { 3 };
+    let digits = group_digits(&digits, group, every);
+    let sign = if neg { "-" } else if sp.sign == b'+' { "+" }
+        else if sp.sign == b' ' { " " } else { "" };
+    let body = format!("{}{}{}", sign, prefix, digits);
+    Ok(apply_pad(to_cps(&body), &sp, true, sign.len() + prefix.len()))
+}
+fn fmt_float(x: f64, spec: &[u32]) -> R<Vec<u32>> {
+    let sp = parse_spec(spec)?;
+    let typ = sp.typ;
+    if typ != 0 && ![b'e', b'E', b'f', b'F', b'g', b'G', b'%'].contains(&typ) {
+        return Err(2);
+    }
+    if x.is_nan() || x.is_infinite() {
+        let base = if x.is_nan() { "nan" } else if x > 0.0 { "inf" } else { "-inf" };
+        let upper = typ == b'E' || typ == b'F' || typ == b'G';
+        let mut body = if upper { base.to_uppercase() } else { base.to_string() };
+        if !body.starts_with('-') {
+            if sp.sign == b'+' { body = format!("+{}", body); }
+            else if sp.sign == b' ' { body = format!(" {}", body); }
+        }
+        if typ == b'%' { body.push('%'); }
+        let sl = if body.starts_with('-') || body.starts_with('+') || body.starts_with(' ') { 1 } else { 0 };
+        // zero padding does not apply to inf/nan in CPython (spaces used)
+        let mut sp2 = FSpec { fill: 32, align: sp.align, sign: sp.sign, alt: sp.alt,
+                              zero: false, width: sp.width, group: sp.group,
+                              prec: sp.prec, typ: sp.typ };
+        if sp2.align == b'=' { sp2.align = b'>'; }
+        return Ok(apply_pad(to_cps(&body), &sp2, true, sl));
+    }
+    let prec = if sp.prec >= 0 { sp.prec as usize } else { 6 };
+    let mut body: String;
+    match typ {
+        0 => {
+            if sp.prec >= 0 {
+                // format(x, '.3') == g-style with prec significant digits
+                body = fmt_g(x, sp.prec as usize, sp.alt, false);
+            } else {
+                body = py_float_repr(x);
+            }
+        }
+        b'f' | b'F' => { body = format!("{:.*}", prec, x); }
+        b'e' | b'E' => {
+            body = format!("{:.*e}", prec, x);
+            body = fix_exp(&body, typ == b'E');
+        }
+        b'g' | b'G' => {
+            body = fmt_g(x, if sp.prec < 0 { 6 } else { sp.prec as usize }, sp.alt, typ == b'G');
+        }
+        b'%' => {
+            body = format!("{:.*}", prec, x * 100.0);
+            body.push('%');
+        }
+        _ => return Err(2),
+    }
+    if sp.alt && typ != 0 && !body.contains('.') && !body.contains('e') && !body.contains('E') {
+        if typ == b'%' {
+            body.insert(body.len() - 1, '.');
+        } else {
+            body.push('.');
+        }
+    }
+    // sign handling: Rust already emitted '-' for negatives
+    let mut sign_len = 0usize;
+    if body.starts_with('-') {
+        sign_len = 1;
+    } else if sp.sign == b'+' {
+        body = format!("+{}", body);
+        sign_len = 1;
+    } else if sp.sign == b' ' {
+        body = format!(" {}", body);
+        sign_len = 1;
+    }
+    if sp.group != 0 {
+        body = group_float(&body, sp.group, sign_len);
+    }
+    Ok(apply_pad(to_cps(&body), &sp, true, sign_len))
+}
+fn group_float(body: &str, sep: u8, sign_len: usize) -> String {
+    let (sign, rest) = body.split_at(sign_len);
+    let (int_part, tail) = match rest.find(|c| c == '.' || c == 'e' || c == 'E' || c == '%') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    format!("{}{}{}", sign, group_digits(int_part, sep, 3), tail)
+}
+fn fix_exp(body: &str, upper: bool) -> String {
+    // Rust: 1.000000e16 / 1e-5 ; CPython: 1.000000e+16 / 1e-05
+    if let Some(pos) = body.find('e') {
+        let (mant, exp) = body.split_at(pos);
+        let exp = &exp[1..];
+        let (esign, edigits) = if let Some(r) = exp.strip_prefix('-') {
+            ("-", r)
+        } else if let Some(r) = exp.strip_prefix('+') {
+            ("+", r)
+        } else { ("+", exp) };
+        let ed = if edigits.len() < 2 { format!("0{}", edigits) } else { edigits.to_string() };
+        format!("{}{}{}{}", mant, if upper { "E" } else { "e" }, esign, ed)
+    } else {
+        body.to_string()
+    }
+}
+fn py_float_repr(x: f64) -> String {
+    if x.is_nan() { return "nan".into(); }
+    if x.is_infinite() { return if x > 0.0 { "inf".into() } else { "-inf".into() }; }
+    if x == 0.0 {
+        return if x.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+    }
+    let r = format!("{:?}", x);
+    if r.contains('e') {
+        let fixed = fix_exp(&r, false);
+        // CPython uses exponent form only for exp < -4 or >= 16
+        if let Some(pos) = fixed.find('e') {
+            let exp: i32 = fixed[pos + 2..].parse().unwrap_or(0);
+            let sign = &fixed[pos + 1..pos + 2];
+            let exp = if sign == "-" { -exp } else { exp };
+            if (-4..16).contains(&exp) {
+                return format!("{}", x);
+            }
+        }
+        return fixed;
+    }
+    if r.contains('.') { r } else { format!("{}.0", r) }
+}
+fn fmt_g(x: f64, prec: usize, alt: bool, upper: bool) -> String {
+    let p = if prec == 0 { 1 } else { prec };
+    if x == 0.0 {
+        let mut body = if alt {
+            if p > 1 { format!("0.{}", "0".repeat(p - 1)) } else { "0.".into() }
+        } else { "0".into() };
+        if x.is_sign_negative() { body = format!("-{}", body); }
+        return body;
+    }
+    let exp = x.abs().log10().floor() as i32;
+    if exp < -4 || exp >= p as i32 {
+        // scientific, prec-1 digits after point, strip trailing zeros
+        let mut body = format!("{:.*e}", p - 1, x);
+        if !alt {
+            if let Some(pos) = body.find('e') {
+                let (mant, e) = body.split_at(pos);
+                let mant = mant.trim_end_matches('0').trim_end_matches('.');
+                body = format!("{}{}", mant, e);
+            }
+        }
+        fix_exp(&body, upper)
+    } else {
+        let decimals = (p as i32 - 1 - exp).max(0) as usize;
+        let mut body = format!("{:.*}", decimals, x);
+        if !alt && body.contains('.') {
+            body = body.trim_end_matches('0').trim_end_matches('.').to_string();
+        }
+        body
+    }
+}
+fn fmt_str(s: &[u32], spec: &[u32]) -> R<Vec<u32>> {
+    let sp = parse_spec(spec)?;
+    if sp.typ != 0 && sp.typ != b's' { return Err(2); }
+    if sp.sign != 0 || sp.alt || sp.group != 0 { return Err(2); }
+    if sp.align == b'=' { return Err(2); }
+    let mut body: Vec<u32> = s.to_vec();
+    if sp.prec >= 0 && (body.len() as i64) > sp.prec {
+        body.truncate(sp.prec as usize);
+    }
+    Ok(apply_pad(body, &sp, false, 0))
+}
 fn mk_vec<T: Clone>(x: T, n: i64) -> R<Vec<T>> {
     if n <= 0 { return Ok(Vec::new()); }
     if n > (1i64 << 28) { return Err(10); }
@@ -641,6 +926,596 @@ fn mk_vec<T: Clone>(x: T, n: i64) -> R<Vec<T>> {
 '''
 
 MAX_DEPTH = 1500  # native recursion depth before handing back to Python
+
+
+_STR_HELPERS = r'''
+fn in_ranges(t: &[(u32, u32)], c: u32) -> bool {
+    t.binary_search_by(|&(a, b)| {
+        if c < a { std::cmp::Ordering::Greater }
+        else if c > b { std::cmp::Ordering::Less }
+        else { std::cmp::Ordering::Equal }
+    }).is_ok()
+}
+fn map_lookup(t: &[(u32, u32)], c: u32) -> Option<u32> {
+    t.binary_search_by_key(&c, |&(a, _)| a).ok().map(|i| t[i].1)
+}
+fn multi_lookup(t: &[(u32, u32, u32, u32, u32)], c: u32) -> Option<(u32, [u32; 3])> {
+    t.binary_search_by_key(&c, |&(a, _, _, _, _)| a).ok()
+        .map(|i| (t[i].1, [t[i].2, t[i].3, t[i].4]))
+}
+fn case_map(s: &[u32], single: &[(u32, u32)], multi: &[(u32, u32, u32, u32, u32)],
+            lower_sigma: bool) -> Vec<u32> {
+    let mut out = Vec::with_capacity(s.len());
+    for (i, &c) in s.iter().enumerate() {
+        if lower_sigma && c == 0x3A3 {
+            // Final sigma: preceded by cased (ignoring case-ignorable
+            // approximations: combining marks Mn/Me/Cf/Lm/Sk are in the
+            // printable complement mostly) and not followed by cased.
+            let mut prev_cased = false;
+            for &p in s[..i].iter().rev() {
+                if in_ranges(U_CASED, p) { prev_cased = true; break; }
+                if in_ranges(U_ALPHA, p) { break; }
+            }
+            let mut next_cased = false;
+            for &p in s[i + 1..].iter() {
+                if in_ranges(U_CASED, p) { next_cased = true; break; }
+                if in_ranges(U_ALPHA, p) { break; }
+            }
+            out.push(if prev_cased && !next_cased { 0x3C2 } else { 0x3C3 });
+            continue;
+        }
+        if let Some((n, ms)) = multi_lookup(multi, c) {
+            out.extend_from_slice(&ms[..n as usize]);
+        } else if let Some(m) = map_lookup(single, c) {
+            out.push(m);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+fn str_upper(s: &[u32]) -> Vec<u32> { case_map(s, U_MAP_UPPER, U_MULTI_UPPER, false) }
+fn str_lower(s: &[u32]) -> Vec<u32> { case_map(s, U_MAP_LOWER, U_MULTI_LOWER, true) }
+fn str_casefold(s: &[u32]) -> Vec<u32> { case_map(s, U_MAP_CASEFOLD, U_MULTI_CASEFOLD, false) }
+fn str_swapcase(s: &[u32]) -> Vec<u32> { case_map(s, U_MAP_SWAPCASE, U_MULTI_SWAPCASE, true) }
+fn str_title(s: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut prev_cased = false;
+    for (i, &c) in s.iter().enumerate() {
+        if in_ranges(U_CASED, c) {
+            if prev_cased {
+                if c == 0x3A3 {
+                    let next_cased = s[i + 1..].iter()
+                        .find(|&&p| in_ranges(U_CASED, p) || in_ranges(U_ALPHA, p))
+                        .map(|&p| in_ranges(U_CASED, p)).unwrap_or(false);
+                    out.push(if next_cased { 0x3C3 } else { 0x3C2 });
+                }
+                else if let Some((n, ms)) = multi_lookup(U_MULTI_LOWER, c) {
+                    out.extend_from_slice(&ms[..n as usize]);
+                } else if let Some(m) = map_lookup(U_MAP_LOWER, c) { out.push(m); }
+                else { out.push(c); }
+            } else {
+                if let Some((n, ms)) = multi_lookup(U_MULTI_TITLE, c) {
+                    out.extend_from_slice(&ms[..n as usize]);
+                } else if let Some(m) = map_lookup(U_MAP_TITLE, c) { out.push(m); }
+                else { out.push(c); }
+            }
+            prev_cased = true;
+        } else {
+            out.push(c);
+            prev_cased = false;
+        }
+    }
+    out
+}
+fn str_capitalize(s: &[u32]) -> Vec<u32> {
+    if s.is_empty() { return Vec::new(); }
+    // Lowercase the whole string first so final-sigma context is right,
+    // then titlecase the first character.
+    let lowered = str_lower(s);
+    let mut out = Vec::with_capacity(s.len());
+    let c = s[0];
+    if let Some((n, ms)) = multi_lookup(U_MULTI_TITLE, c) {
+        out.extend_from_slice(&ms[..n as usize]);
+    } else if let Some(m) = map_lookup(U_MAP_TITLE, c) { out.push(m); }
+    else { out.push(c); }
+    let drop = match multi_lookup(U_MULTI_LOWER, c) {
+        Some((n, _)) => n as usize,
+        None => 1,
+    };
+    out.extend_from_slice(&lowered[drop.min(lowered.len())..]);
+    out
+}
+fn is_space_c(c: u32) -> bool { in_ranges(U_SPACE, c) }
+fn str_split_ws(s: &[u32], maxsplit: i64, right: bool) -> Vec<Vec<u32>> {
+    let mut parts: Vec<Vec<u32>> = Vec::new();
+    if !right {
+        let mut i = 0usize;
+        while i < s.len() {
+            while i < s.len() && is_space_c(s[i]) { i += 1; }
+            if i >= s.len() { break; }
+            if maxsplit >= 0 && parts.len() as i64 >= maxsplit {
+                parts.push(s[i..].to_vec());
+                return parts;
+            }
+            let start = i;
+            while i < s.len() && !is_space_c(s[i]) { i += 1; }
+            parts.push(s[start..i].to_vec());
+        }
+        parts
+    } else {
+        let mut end = s.len();
+        while end > 0 {
+            while end > 0 && is_space_c(s[end - 1]) { end -= 1; }
+            if end == 0 { break; }
+            if maxsplit >= 0 && parts.len() as i64 >= maxsplit {
+                parts.push(s[..end].to_vec());
+                parts.reverse();
+                return parts;
+            }
+            let mut start = end;
+            while start > 0 && !is_space_c(s[start - 1]) { start -= 1; }
+            parts.push(s[start..end].to_vec());
+            end = start;
+        }
+        parts.reverse();
+        parts
+    }
+}
+fn find_sub(hay: &[u32], needle: &[u32], from: usize) -> Option<usize> {
+    if needle.is_empty() { return if from <= hay.len() { Some(from) } else { None }; }
+    if needle.len() > hay.len() || from > hay.len() - needle.len() { return None; }
+    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+fn rfind_sub(hay: &[u32], needle: &[u32], upto: usize) -> Option<usize> {
+    if needle.is_empty() { return Some(upto.min(hay.len())); }
+    if needle.len() > hay.len() { return None; }
+    let max_start = upto.min(hay.len()).saturating_sub(needle.len());
+    if upto < needle.len() { return None; }
+    (0..=max_start).rev().find(|&i| &hay[i..i + needle.len()] == needle)
+}
+fn str_split_sep(s: &[u32], sep: &[u32], maxsplit: i64, right: bool) -> R<Vec<Vec<u32>>> {
+    if sep.is_empty() { return Err(2); }
+    let mut parts: Vec<Vec<u32>> = Vec::new();
+    if !right {
+        let mut start = 0usize;
+        loop {
+            if maxsplit >= 0 && parts.len() as i64 >= maxsplit { break; }
+            match find_sub(s, sep, start) {
+                Some(i) => { parts.push(s[start..i].to_vec()); start = i + sep.len(); }
+                None => break,
+            }
+        }
+        parts.push(s[start..].to_vec());
+        Ok(parts)
+    } else {
+        let mut end = s.len();
+        loop {
+            if maxsplit >= 0 && parts.len() as i64 >= maxsplit { break; }
+            match rfind_sub(&s[..end], sep, end) {
+                Some(i) => { parts.push(s[i + sep.len()..end].to_vec()); end = i; }
+                None => break,
+            }
+        }
+        parts.push(s[..end].to_vec());
+        parts.reverse();
+        Ok(parts)
+    }
+}
+fn str_splitlines(s: &[u32], keepends: bool) -> Vec<Vec<u32>> {
+    let mut out: Vec<Vec<u32>> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = s[i];
+        let brk = match c {
+            0x0A | 0x0B | 0x0C | 0x1C | 0x1D | 0x1E | 0x85 | 0x2028 | 0x2029 => Some(1),
+            0x0D => Some(if i + 1 < s.len() && s[i + 1] == 0x0A { 2 } else { 1 }),
+            _ => None,
+        };
+        if let Some(w) = brk {
+            let end = if keepends { i + w } else { i };
+            out.push(s[start..end].to_vec());
+            i += w;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < s.len() { out.push(s[start..].to_vec()); }
+    out
+}
+fn str_strip(s: &[u32], chars: Option<&[u32]>, left: bool, right: bool) -> Vec<u32> {
+    let pred = |c: u32| match chars {
+        Some(cs) => cs.contains(&c),
+        None => is_space_c(c),
+    };
+    let mut a = 0usize;
+    let mut b = s.len();
+    if left { while a < b && pred(s[a]) { a += 1; } }
+    if right { while b > a && pred(s[b - 1]) { b -= 1; } }
+    s[a..b].to_vec()
+}
+fn str_replace(s: &[u32], old: &[u32], new: &[u32], count: i64) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut done = 0i64;
+    if old.is_empty() {
+        // Insert new before each char and at end, up to count times.
+        for &c in s {
+            if count < 0 || done < count { out.extend_from_slice(new); done += 1; }
+            out.push(c);
+        }
+        if count < 0 || done < count { out.extend_from_slice(new); }
+        return out;
+    }
+    let mut start = 0usize;
+    loop {
+        if count >= 0 && done >= count { break; }
+        match find_sub(s, old, start) {
+            Some(i) => {
+                out.extend_from_slice(&s[start..i]);
+                out.extend_from_slice(new);
+                start = i + old.len();
+                done += 1;
+            }
+            None => break,
+        }
+    }
+    out.extend_from_slice(&s[start..]);
+    out
+}
+fn adjust_bounds(len: usize, start: Option<i64>, end: Option<i64>) -> (usize, usize) {
+    let n = len as i64;
+    let mut a = start.unwrap_or(0);
+    let mut b = end.unwrap_or(n);
+    if a < 0 { a += n; if a < 0 { a = 0; } }
+    if b < 0 { b += n; if b < 0 { b = 0; } }
+    if b > n { b = n; }
+    (a as usize, b as usize)
+}
+fn str_find_b(s: &[u32], needle: &[u32], start: Option<i64>, end: Option<i64>,
+              right: bool) -> i64 {
+    let (a, b) = adjust_bounds(s.len(), start, end);
+    if a > s.len() { return -1; }
+    if needle.is_empty() {
+        if right {
+            return if a <= b { b as i64 } else { -1 };
+        }
+        return if a <= b { a as i64 } else { -1 };
+    }
+    if b < a || b - a < needle.len() { return -1; }
+    let hay = &s[a..b];
+    let r = if right { rfind_sub(hay, needle, hay.len()) } else { find_sub(hay, needle, 0) };
+    match r { Some(i) => (a + i) as i64, None => -1 }
+}
+fn str_count_b(s: &[u32], needle: &[u32], start: Option<i64>, end: Option<i64>) -> i64 {
+    let (a, b) = adjust_bounds(s.len(), start, end);
+    if a > b { return 0; }
+    let hay = &s[a..b];
+    if needle.is_empty() { return hay.len() as i64 + 1; }
+    let mut cnt = 0i64;
+    let mut i = 0usize;
+    while let Some(j) = find_sub(hay, needle, i) {
+        cnt += 1;
+        i = j + needle.len();
+    }
+    cnt
+}
+fn str_startswith_b(s: &[u32], prefix: &[u32], start: Option<i64>, end: Option<i64>) -> bool {
+    let (a, b) = adjust_bounds(s.len(), start, end);
+    if a > b { return prefix.is_empty() && a <= s.len(); }
+    s[a..b].starts_with(prefix)
+}
+fn str_endswith_b(s: &[u32], suffix: &[u32], start: Option<i64>, end: Option<i64>) -> bool {
+    let (a, b) = adjust_bounds(s.len(), start, end);
+    if a > b { return suffix.is_empty() && a <= s.len(); }
+    s[a..b].ends_with(suffix)
+}
+fn pad_str(s: &[u32], width: i64, fill: u32, side: i64) -> Vec<u32> {
+    // side: -1 left-justify, 1 right-justify, 0 center (extra on right
+    // when odd? CPython: left gets (width-len)/2 + (width&len&1))
+    let n = s.len() as i64;
+    if width <= n { return s.to_vec(); }
+    let total = (width - n) as usize;
+    let (l, r) = match side {
+        -1 => (0, total),
+        1 => (total, 0),
+        _ => {
+            let left = total / 2 + (if ((total as i64) & width & 1) != 0 { 1 } else { 0 });
+            (left, total - left)
+        }
+    };
+    let mut out = vec![fill; l];
+    out.extend_from_slice(s);
+    out.extend(std::iter::repeat(fill).take(r));
+    out
+}
+fn str_zfill(s: &[u32], width: i64) -> Vec<u32> {
+    let n = s.len() as i64;
+    if width <= n { return s.to_vec(); }
+    let zeros = (width - n) as usize;
+    let mut out: Vec<u32> = Vec::new();
+    let mut start = 0usize;
+    if !s.is_empty() && (s[0] == 43 || s[0] == 45) {
+        out.push(s[0]);
+        start = 1;
+    }
+    out.extend(std::iter::repeat(48u32).take(zeros));
+    out.extend_from_slice(&s[start..]);
+    out
+}
+fn str_expandtabs(s: &[u32], tabsize: i64) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut col = 0i64;
+    for &c in s {
+        if c == 9 {
+            if tabsize > 0 {
+                let n = tabsize - (col % tabsize);
+                out.extend(std::iter::repeat(32u32).take(n as usize));
+                col += n;
+            }
+        } else {
+            out.push(c);
+            if c == 10 || c == 13 { col = 0; } else { col += 1; }
+        }
+    }
+    out
+}
+fn str_join(sep: &[u32], parts: &[Vec<u32>]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 { out.extend_from_slice(sep); }
+        out.extend_from_slice(p);
+    }
+    out
+}
+fn all_pred(s: &[u32], t: &[(u32, u32)]) -> bool {
+    !s.is_empty() && s.iter().all(|&c| in_ranges(t, c))
+}
+fn str_isalpha(s: &[u32]) -> bool { all_pred(s, U_ALPHA) }
+fn str_isdecimal(s: &[u32]) -> bool { all_pred(s, U_DECIMAL) }
+fn str_isdigit(s: &[u32]) -> bool { all_pred(s, U_DIGIT) }
+fn str_isnumeric(s: &[u32]) -> bool { all_pred(s, U_NUMERIC) }
+fn str_isspace(s: &[u32]) -> bool { all_pred(s, U_SPACE) }
+fn str_isalnum(s: &[u32]) -> bool {
+    !s.is_empty() && s.iter().all(|&c| in_ranges(U_ALPHA, c) || in_ranges(U_DECIMAL, c)
+        || in_ranges(U_DIGIT, c) || in_ranges(U_NUMERIC, c))
+}
+fn str_isascii(s: &[u32]) -> bool { s.iter().all(|&c| c < 128) }
+fn str_isprintable(s: &[u32]) -> bool { s.iter().all(|&c| in_ranges(U_PRINTABLE, c)) }
+fn str_isidentifier(s: &[u32]) -> bool {
+    !s.is_empty() && in_ranges(U_XID_START, s[0])
+        && s[1..].iter().all(|&c| in_ranges(U_XID_CONT, c))
+}
+fn str_islower(s: &[u32]) -> bool {
+    let mut cased = false;
+    for &c in s {
+        if in_ranges(U_CASED, c) {
+            cased = true;
+            if !in_ranges(U_LOWER_C, c) { return false; }
+        }
+    }
+    cased
+}
+fn str_isupper(s: &[u32]) -> bool {
+    let mut cased = false;
+    for &c in s {
+        if in_ranges(U_CASED, c) {
+            cased = true;
+            if !in_ranges(U_UPPER_C, c) { return false; }
+        }
+    }
+    cased
+}
+fn str_istitle(s: &[u32]) -> bool {
+    let mut cased = false;
+    let mut prev_cased = false;
+    for &c in s {
+        if in_ranges(U_CASED, c) {
+            cased = true;
+            if prev_cased {
+                if !in_ranges(U_LOWER_C, c) { return false; }
+            } else if !in_ranges(U_TITLE_C, c) && !in_ranges(U_UPPER_C, c) {
+                return false;
+            }
+            prev_cased = true;
+        } else {
+            prev_cased = false;
+        }
+    }
+    cased
+}
+fn encode_utf8(s: &[u32], errors: i64) -> R<Vec<u8>> {
+    // errors: 0 strict, 1 replace, 2 ignore, 3 backslashreplace
+    let mut out: Vec<u8> = Vec::new();
+    for &c in s {
+        match char::from_u32(c) {
+            Some(ch) => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            None => match errors {
+                0 => return Err(15),
+                1 => out.push(63),
+                2 => {}
+                _ => out.extend_from_slice(format!("\\u{:04x}", c).as_bytes()),
+            },
+        }
+    }
+    Ok(out)
+}
+fn encode_ascii(s: &[u32], errors: i64, latin: bool) -> R<Vec<u8>> {
+    let limit = if latin { 256 } else { 128 };
+    let mut out: Vec<u8> = Vec::new();
+    for &c in s {
+        if c < limit { out.push(c as u8); }
+        else {
+            match errors {
+                0 => return Err(15),
+                1 => out.push(63),
+                2 => {}
+                _ => out.extend_from_slice(format!("\\u{:04x}", c).as_bytes()),
+            }
+        }
+    }
+    Ok(out)
+}
+fn decode_utf8(b: &[u8], errors: i64) -> R<Vec<u32>> {
+    // errors: 0 strict, 1 replace, 2 ignore
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        match std::str::from_utf8(&b[i..]) {
+            Ok(txt) => {
+                out.extend(txt.chars().map(|c| c as u32));
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                let txt = std::str::from_utf8(&b[i..i + valid]).unwrap();
+                out.extend(txt.chars().map(|c| c as u32));
+                if errors == 0 { return Err(16); }
+                if errors == 1 { out.push(0xFFFD); }
+                let skip = e.error_len().unwrap_or(b.len() - i - valid);
+                i += valid + skip.max(1);
+            }
+        }
+    }
+    Ok(out)
+}
+fn repr_str(s: &[u32], ascii_only: bool) -> Vec<u32> {
+    let has_single = s.contains(&39);
+    let has_double = s.contains(&34);
+    let quote = if has_single && !has_double { 34u32 } else { 39u32 };
+    let mut out: Vec<u32> = vec![quote];
+    for &c in s {
+        match c {
+            92 => out.extend_from_slice(&[92, 92]),
+            10 => out.extend_from_slice(&[92, 110]),
+            13 => out.extend_from_slice(&[92, 114]),
+            9 => out.extend_from_slice(&[92, 116]),
+            c if c == quote => { out.push(92); out.push(c); }
+            c if (ascii_only && c >= 128) || !in_ranges(U_PRINTABLE, c) => {
+                let esc = if c < 0x100 { format!("\\x{:02x}", c) }
+                    else if c < 0x10000 { format!("\\u{:04x}", c) }
+                    else { format!("\\U{:08x}", c) };
+                out.extend(esc.chars().map(|x| x as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+'''
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Unicode tables for str methods, generated from this Python's unicodedata
+# so case mapping / categories match CPython exactly (incl. multi-char
+# mappings like ß -> SS). Cached on disk; embedded only when a str method
+# that needs them is compiled.
+# ─────────────────────────────────────────────────────────────────────────────
+_UNICODE_PRELUDE = None
+
+
+def _ranges(cps):
+    out = []
+    for c in cps:
+        if out and c == out[-1][1] + 1:
+            out[-1][1] = c
+        else:
+            out.append([c, c])
+    return out
+
+
+def _unicode_prelude() -> str:
+    global _UNICODE_PRELUDE
+    if _UNICODE_PRELUDE is not None:
+        return _UNICODE_PRELUDE
+    import unicodedata
+    import hashlib
+    h = hashlib.sha1(_STR_HELPERS.encode()).hexdigest()[:8]
+    cache = os.path.join(cache_dir(),
+                         f"unicode-{sys.version_info[0]}.{sys.version_info[1]}-"
+                         f"{unicodedata.unidata_version}-{h}.rs")
+    try:
+        with open(cache, encoding="utf-8") as f:
+            _UNICODE_PRELUDE = f.read()
+            return _UNICODE_PRELUDE
+    except OSError:
+        pass
+    preds = {k: [] for k in ("alpha", "decimal", "digit", "numeric", "space",
+                             "printable", "xid_start", "xid_cont", "cased",
+                             "lower_c", "upper_c", "title_c")}
+    maps = {k: ([], []) for k in ("upper", "lower", "title", "casefold", "swapcase")}
+    for c in range(0x110000):
+        if 0xD800 <= c <= 0xDFFF:
+            continue
+        ch = chr(c)
+        cat = unicodedata.category(ch)
+        if cat[0] == "L":
+            preds["alpha"].append(c)
+        if cat == "Nd":
+            preds["decimal"].append(c)
+        try:
+            unicodedata.digit(ch)
+            preds["digit"].append(c)
+        except ValueError:
+            pass
+        try:
+            unicodedata.numeric(ch)
+            preds["numeric"].append(c)
+        except ValueError:
+            pass
+        if ch.isspace():
+            preds["space"].append(c)
+        if ch.isprintable():
+            preds["printable"].append(c)
+        if ch.isidentifier():
+            preds["xid_start"].append(c)
+        if ("a" + ch).isidentifier():
+            preds["xid_cont"].append(c)
+        if cat in ("Ll", "Lu", "Lt"):
+            preds["cased"].append(c)
+        if ch.islower():
+            preds["lower_c"].append(c)
+        if ch.isupper():
+            preds["upper_c"].append(c)
+        if ch.istitle():
+            preds["title_c"].append(c)
+        for name, fn in (("upper", str.upper), ("lower", str.lower),
+                         ("title", str.title), ("casefold", str.casefold),
+                         ("swapcase", str.swapcase)):
+            m = fn(ch)
+            if m != ch:
+                single, multi = maps[name]
+                if len(m) == 1:
+                    single.append((c, ord(m)))
+                else:
+                    multi.append((c, [ord(x) for x in m]))
+    parts = []
+    for name, cps in preds.items():
+        rs = _ranges(cps)
+        body = ",".join(f"({a},{b})" for a, b in rs)
+        parts.append(f"static U_{name.upper()}: &[(u32,u32)] = &[{body}];")
+    for name, (single, multi) in maps.items():
+        body = ",".join(f"({a},{b})" for a, b in single)
+        parts.append(f"static U_MAP_{name.upper()}: &[(u32,u32)] = &[{body}];")
+        mb = []
+        for a, ms in multi:
+            padded = (ms + [0, 0, 0])[:3]
+            mb.append(f"({a},{len(ms)},{padded[0]},{padded[1]},{padded[2]})")
+        parts.append(f"static U_MULTI_{name.upper()}: &[(u32,u32,u32,u32,u32)] = "
+                     f"&[{','.join(mb)}];")
+    parts.append(_STR_HELPERS)
+    _UNICODE_PRELUDE = "\n".join(parts)
+    try:
+        with open(cache, "w", encoding="utf-8") as f:
+            f.write(_UNICODE_PRELUDE)
+    except OSError:
+        pass
+    return _UNICODE_PRELUDE
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1323,8 +2198,8 @@ class _FnGen:
                 tmps = []
                 for e in s.value.elts:
                     c, t = self.ex(e)
-                    if t in ELEM or t == STR or _is_dict(t):
-                        self.err(s, "lists/strings/dicts in tuple assignment")
+                    if t == CHAR:
+                        c, t = f"vec![{c}]", STR
                     k = self.fresh("u")
                     lines.append(f"let {k} = {c};")
                     tmps.append((k, t))
@@ -1334,6 +2209,14 @@ class _FnGen:
                 return lines, False
             # Unpack a tuple value: call result, tuple variable, etc.
             c, t = self.ex(s.value)
+            if t == LSTR:
+                k = self.fresh("u")
+                lines.append(f"let {k} = {c};")
+                lines.append(f"if {k}.len() != {len(tgt.elts)} {{ return Err(2); }}")
+                for i, e in enumerate(tgt.elts):
+                    self.declare(s, e.id, STR)
+                    lines.append(f"{e.id} = {k}[{i}].clone();")
+                return lines, False
             if not _is_tuple(t):
                 self.err(s, "only tuple values can be unpacked")
             k = self.fresh("u")
@@ -1712,9 +2595,11 @@ class _FnGen:
             body, _, _ = self.block(s.body)
             self.loop_depth -= 1
             self.defined = d0
+            elem = (f"{w}[{k}].clone()" if ELEM[lt] == STR
+                    else f"unsafe {{ *{w}.get_unchecked({k}) }}")
             out = ["{ " + setup + f"let {w} = {refcode};",
                    f"for {k} in 0..{w}.len() {{",
-                   f"    {tgt} = unsafe {{ *{w}.get_unchecked({k}) }};"] \
+                   f"    {tgt} = {elem};"] \
                 + ["    " + l for l in body] + ["}", "}"]
             return out, False
         # for x in tuple (variable or literal, one element type)
@@ -1827,9 +2712,12 @@ class _FnGen:
                     self.err(s, f"{kind}() arguments must be lists, slices, strings or dicts")
                 setup, refcode, lt = ref
                 w = self.fresh("w")
+                if ELEM[lt] == STR:
+                    elem_fn = (lambda w: lambda k: f"{w}[{k}].clone()")(w)
+                else:
+                    elem_fn = (lambda w: lambda k: f"unsafe {{ *{w}.get_unchecked({k}) }}")(w)
                 seq = (setup + f"let {w} = {refcode}; ", f"{w}.len()",
-                       (lambda w: lambda k: f"unsafe {{ *{w}.get_unchecked({k}) }}")(w),
-                       ELEM[lt])
+                       elem_fn, ELEM[lt])
             seqs.append(seq)
         d0 = set(self.defined) if self.defined is not ALL else ALL
         if kind == "enumerate":
@@ -2292,8 +3180,13 @@ class _FnGen:
         codes = []
         for e in n.elts:
             c, t = self.ex(e)
-            if t not in SCALARS:
-                self.err(n, "tuples may only contain int / float / bool values")
+            if t == NONE or t == CHAR:
+                if t == CHAR:
+                    c, t = f"vec![{c}]", STR
+                else:
+                    self.err(n, "tuples containing None are not supported")
+            if isinstance(e, ast.Name) and (t in ELEM or _is_dict(t)):
+                c = f"{e.id}.clone()"
             codes.append((c, t))
         body = ", ".join(c for c, _ in codes) + ("," if len(codes) == 1 else "")
         return f"({body})", _tuple_type([t for _, t in codes])
@@ -2620,6 +3513,8 @@ class _FnGen:
                 ic = f"({ic} as i64)"
             elif it != INT:
                 self.err(n, "list index must be int")
+            if ELEM[self.vars[nm]] == STR:
+                return f"{nm}[ix({ic}, {nm}.len())?].clone()", STR
             return f"unsafe {{ *{nm}.get_unchecked(ix({ic}, {nm}.len())?) }}", ELEM[self.vars[nm]]
         if isinstance(n.value, ast.Subscript) and isinstance(n.value.slice, ast.Slice) \
                 and not isinstance(n.slice, ast.Slice):
@@ -2653,9 +3548,12 @@ class _FnGen:
         self.err(n, "attribute access is not supported")
 
     def e_Call(self, n):
-        if n.keywords and not (isinstance(n.func, ast.Attribute)
-                               and n.func.attr in ("sort", "format", "format_map",
-                                                   "encode", "decode", "split", "rsplit")):
+        if n.keywords and not (
+                (isinstance(n.func, ast.Attribute)
+                 and n.func.attr in ("sort", "format", "format_map", "encode",
+                                     "decode", "split", "rsplit", "splitlines"))
+                or (isinstance(n.func, ast.Name)
+                    and n.func.id in ("sorted", "dict", "enumerate", "zip"))):
             self.err(n, "keyword arguments in calls")
         f = n.func
         if isinstance(f, ast.Name):
@@ -2671,6 +3569,10 @@ class _FnGen:
                 if builtin is not None and not ok:
                     return builtin(n)
                 self.err(n, f"call to '{nm}' is not supported (only @cp.jit functions, math.* and a few builtins)")
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) \
+                and f.value.id == "str" and f.attr == "maketrans" \
+                and "str" not in self.vars:
+            return self._maketrans(n)
         if isinstance(f, ast.Attribute):
             m = self.method_call(n, f)
             if m is not None:
@@ -2681,6 +3583,37 @@ class _FnGen:
                 return self.math_call(n, f.attr)
         self.err(n, "unsupported call")
 
+
+    def _need_unicode(self):
+        if not getattr(self.crate, "extra_prelude", ""):
+            self.crate.extra_prelude = _unicode_prelude()
+
+    def _str_arg(self, node):
+        """(setup, &[u32] code) for a str/char expression, else err."""
+        ref = self._str_ref(node)
+        if ref is not None:
+            return ref
+        c, t = self.ex(node)
+        if t == CHAR:
+            k = self.fresh("v")
+            return f"let {k} = vec![{c}]; ", f"&{k}[..]"
+        if t == STR:
+            k = self.fresh("v")
+            return f"let {k} = {c}; ", f"&{k}[..]"
+        self.err(node, f"expected str, got {t}")
+
+    def _int_arg(self, node, what="argument"):
+        c, t = self.ex(node)
+        if t == BOOL:
+            return f"({c} as i64)"
+        if t != INT:
+            self.err(node, f"{what} must be int")
+        return c
+
+    def _opt_bound(self, node):
+        if node is None or (isinstance(node, ast.Constant) and node.value is None):
+            return "None"
+        return f"Some({self._int_arg(node, 'bound')})"
 
     def method_call(self, n, f):
         """Methods on list/dict/str/bytes variables.
@@ -2722,46 +3655,580 @@ class _FnGen:
             if kty == CHAR:
                 return f"dict_get_or_str(&{nm}.idx, &{nm}.kd, &{nm}.ko, &{nm}.v, &[{kc}], {dc})", vt
             self.err(n, f"dict key must be str, not {kty}")
-        # str methods
-        if f.attr in ("startswith", "endswith", "find", "count", "index"):
-            ref = self._str_ref(f.value)
-            if ref is None:
-                return None
-            if len(n.args) != 1:
-                self.err(n, f"str.{f.attr}() with start/end bounds is not supported")
-            setup, refcode = ref
-            nref = self._str_ref(n.args[0])
-            if nref is not None:
-                nsetup, nrefcode = nref
-                setup = setup + nsetup
-                needle = nrefcode
+        # str / bytes methods
+        if isinstance(f.value, ast.Name) and self.vars.get(f.value.id) == BYTES:
+            return self._bytes_method(n, f)
+        ref = self._str_ref(f.value)
+        if ref is None:
+            # method on a str expression (call/slice/concat/char var)
+            vt = self.vars.get(f.value.id) if isinstance(f.value, ast.Name) else None
+            if vt == CHAR or isinstance(f.value, (ast.Call, ast.Subscript, ast.BinOp)):
+                try:
+                    ref = self._str_arg(f.value)
+                except Unsupported:
+                    return None
             else:
-                nc, nt = self.ex(n.args[0])
-                if nt != CHAR:
-                    self.err(n, f"str.{f.attr}() argument must be str")
-                needle = f"&[{nc}]"
-            w, x = self.fresh("w"), self.fresh("x")
-            base = f"{{ {setup}let {w} = {refcode}; let {x} = {needle}; "
-            if f.attr == "startswith":
-                return base + f"{w}.starts_with({x}) }}", BOOL
-            if f.attr == "endswith":
-                return base + f"{w}.ends_with({x}) }}", BOOL
-            if f.attr == "count":
-                # CPython counts non-overlapping; empty needle counts len+1.
-                i, cnt = self.fresh("i"), self.fresh("c")
-                return (base + f"if {x}.is_empty() {{ ({w}.len() + 1) as i64 }} else {{ "
-                        f"let mut {cnt}: i64 = 0; let mut {i}: usize = 0; "
-                        f"while {i} + {x}.len() <= {w}.len() {{ "
-                        f"if &{w}[{i}..{i} + {x}.len()] == {x} {{ {cnt} += 1; {i} += {x}.len(); }} "
-                        f"else {{ {i} += 1; }} }} {cnt} }} }}"), INT
-            # find / index
-            i = self.fresh("i")
-            miss = "-1i64" if f.attr == "find" else "return Err(2)"
-            return (base + f"if {x}.is_empty() {{ 0i64 }} else if {x}.len() > {w}.len() {{ {miss} }} "
-                    f"else {{ let mut {i}: usize = 0; loop {{ "
-                    f"if &{w}[{i}..{i} + {x}.len()] == {x} {{ break {i} as i64; }} "
-                    f"{i} += 1; if {i} + {x}.len() > {w}.len() {{ break {miss}; }} }} }} }}"), INT
-        return None
+                return None
+        return self._str_method(n, f, ref)
+
+    def _str_method(self, n, f, ref):
+        self._need_unicode()
+        setup, r = ref
+        attr = f.attr
+        args = n.args
+        kw = {k.arg: k.value for k in n.keywords}
+
+        def wrap(code, t):
+            return (f"{{ {setup}{code} }}" if setup else code), t
+
+        def noargs():
+            if args or kw:
+                self.err(n, f"str.{attr}() takes no arguments")
+
+        if attr in ("upper", "lower", "title", "capitalize", "swapcase", "casefold"):
+            noargs()
+            return wrap(f"str_{attr}({r})", STR)
+        if attr in ("isalpha", "isdecimal", "isdigit", "isnumeric", "isspace",
+                    "isalnum", "isascii", "isprintable", "isidentifier",
+                    "islower", "isupper", "istitle"):
+            noargs()
+            return wrap(f"str_{attr}({r})", BOOL)
+        if attr in ("split", "rsplit"):
+            right = "true" if attr == "rsplit" else "false"
+            sep_node = args[0] if args else kw.get("sep")
+            ms_node = args[1] if len(args) > 1 else kw.get("maxsplit")
+            ms = self._int_arg(ms_node, "maxsplit") if ms_node is not None else "-1"
+            if sep_node is None or (isinstance(sep_node, ast.Constant)
+                                    and sep_node.value is None):
+                return wrap(f"str_split_ws({r}, {ms}, {right})", LSTR)
+            s2, r2 = self._str_arg(sep_node)
+            return wrap(f"{{ {s2}str_split_sep({r}, {r2}, {ms}, {right})? }}", LSTR)
+        if attr == "splitlines":
+            keep = args[0] if args else kw.get("keepends")
+            kc = "false"
+            if keep is not None:
+                kc = f"({self.truth(keep)})"
+            return wrap(f"str_splitlines({r}, {kc})", LSTR)
+        if attr in ("strip", "lstrip", "rstrip"):
+            left = "true" if attr != "rstrip" else "false"
+            right = "true" if attr != "lstrip" else "false"
+            if not args or (isinstance(args[0], ast.Constant) and args[0].value is None):
+                return wrap(f"str_strip({r}, None, {left}, {right})", STR)
+            s2, r2 = self._str_arg(args[0])
+            return wrap(f"{{ {s2}str_strip({r}, Some({r2}), {left}, {right}) }}", STR)
+        if attr == "replace":
+            if len(args) < 2:
+                self.err(n, "replace needs old and new")
+            s2, r2 = self._str_arg(args[0])
+            s3, r3 = self._str_arg(args[1])
+            cnt = self._int_arg(args[2], "count") if len(args) > 2 else "-1"
+            return wrap(f"{{ {s2}{s3}str_replace({r}, {r2}, {r3}, {cnt}) }}", STR)
+        if attr in ("find", "rfind", "index", "rindex", "count",
+                    "startswith", "endswith"):
+            if not args:
+                self.err(n, f"{attr} needs an argument")
+            start = self._opt_bound(args[1] if len(args) > 1 else None)
+            end = self._opt_bound(args[2] if len(args) > 2 else None)
+            right = "true" if attr in ("rfind", "rindex") else "false"
+            if attr in ("startswith", "endswith") and isinstance(args[0], ast.Tuple):
+                parts = []
+                fn = "str_startswith_b" if attr == "startswith" else "str_endswith_b"
+                for el in args[0].elts:
+                    s2, r2 = self._str_arg(el)
+                    parts.append(f"{{ {s2}{fn}({r}, {r2}, {start}, {end}) }}")
+                if not parts:
+                    self.err(n, f"{attr}() with empty tuple")
+                return wrap("(" + " || ".join(parts) + ")", BOOL)
+            s2, r2 = self._str_arg(args[0])
+            if attr in ("find", "rfind"):
+                return wrap(f"{{ {s2}str_find_b({r}, {r2}, {start}, {end}, {right}) }}", INT)
+            if attr in ("index", "rindex"):
+                k = self.fresh("i")
+                return wrap(f"{{ {s2}let {k} = str_find_b({r}, {r2}, {start}, {end}, {right}); "
+                            f"if {k} < 0 {{ return Err(2); }} {k} }}", INT)
+            if attr == "count":
+                return wrap(f"{{ {s2}str_count_b({r}, {r2}, {start}, {end}) }}", INT)
+            fn = "str_startswith_b" if attr == "startswith" else "str_endswith_b"
+            return wrap(f"{{ {s2}{fn}({r}, {r2}, {start}, {end}) }}", BOOL)
+        if attr in ("partition", "rpartition"):
+            # Returns a 3-tuple of str; represented as list[str] internally
+            # and unpacked by s_Assign. Direct use as a value falls back
+            # at type-check points that expect a tuple.
+            s2, r2 = self._str_arg(args[0])
+            k = self.fresh("i")
+            if attr == "partition":
+                code = (f"{{ {s2}match find_sub({r}, {r2}, 0) {{ "
+                        f"Some({k}) => vec![({r})[..{k}].to_vec(), ({r2}).to_vec(), "
+                        f"({r})[{k} + ({r2}).len()..].to_vec()], "
+                        f"None => vec![({r}).to_vec(), Vec::new(), Vec::new()] }} }}")
+            else:
+                code = (f"{{ {s2}match rfind_sub({r}, {r2}, ({r}).len()) {{ "
+                        f"Some({k}) => vec![({r})[..{k}].to_vec(), ({r2}).to_vec(), "
+                        f"({r})[{k} + ({r2}).len()..].to_vec()], "
+                        f"None => vec![Vec::new(), Vec::new(), ({r}).to_vec()] }} }}")
+            return wrap(code, LSTR)
+        if attr in ("removeprefix", "removesuffix"):
+            s2, r2 = self._str_arg(args[0])
+            if attr == "removeprefix":
+                code = f"{{ {s2}if ({r}).starts_with({r2}) {{ ({r})[({r2}).len()..].to_vec() }} else {{ ({r}).to_vec() }} }}"
+            else:
+                code = f"{{ {s2}if ({r}).ends_with({r2}) && !({r2}).is_empty() {{ ({r})[..({r}).len() - ({r2}).len()].to_vec() }} else {{ ({r}).to_vec() }} }}"
+            return wrap(code, STR)
+        if attr in ("center", "ljust", "rjust"):
+            width = self._int_arg(args[0], "width")
+            fill = "32u32"
+            if len(args) > 1:
+                s2, r2 = self._str_arg(args[1])
+                k = self.fresh("v")
+                side = {"center": 0, "ljust": -1, "rjust": 1}[attr]
+                return wrap(f"{{ {s2}let {k} = {r2}; if {k}.len() != 1 {{ return Err(7); }} "
+                            f"pad_str({r}, {width}, {k}[0], {side}) }}", STR)
+            side = {"center": 0, "ljust": -1, "rjust": 1}[attr]
+            return wrap(f"pad_str({r}, {width}, {fill}, {side})", STR)
+        if attr == "zfill":
+            width = self._int_arg(args[0], "width")
+            return wrap(f"str_zfill({r}, {width})", STR)
+        if attr == "expandtabs":
+            ts = self._int_arg(args[0], "tabsize") if args else "8"
+            return wrap(f"str_expandtabs({r}, {ts})", STR)
+        if attr == "join":
+            if len(args) != 1:
+                self.err(n, "join takes one argument")
+            parts = self._join_parts(args[0], n)
+            return wrap(f"str_join({r}, &{parts})", STR)
+        if attr == "format":
+            return self._str_format(n, f, ref)
+        if attr == "format_map":
+            return self._str_format_map(n, f, ref)
+        if attr == "encode":
+            enc = "utf-8"
+            errors = 0
+            if args:
+                if not (isinstance(args[0], ast.Constant) and isinstance(args[0].value, str)):
+                    self.err(n, "encode() encoding must be a literal")
+                enc = args[0].value.lower().replace("_", "-")
+            if len(args) > 1:
+                if not (isinstance(args[1], ast.Constant) and isinstance(args[1].value, str)):
+                    self.err(n, "encode() errors must be a literal")
+                errors = {"strict": 0, "replace": 1, "ignore": 2,
+                          "backslashreplace": 3}.get(args[1].value)
+                if errors is None:
+                    self.err(n, f"encode() errors={args[1].value!r} is not supported")
+            if enc in ("utf-8", "utf8"):
+                return wrap(f"encode_utf8({r}, {errors})?", BYTES)
+            if enc in ("ascii", "us-ascii"):
+                return wrap(f"encode_ascii({r}, {errors}, false)?", BYTES)
+            if enc in ("latin-1", "latin1", "iso-8859-1"):
+                return wrap(f"encode_ascii({r}, {errors}, true)?", BYTES)
+            self.err(n, f"encode({enc!r}) is not supported (utf-8/ascii/latin-1)")
+        if attr == "translate":
+            return self._str_translate(n, f, ref)
+        self.err(n, f"str method '{attr}' is not supported")
+
+    def _join_parts(self, node, n):
+        """Code producing Vec<Vec<u32>> for join()."""
+        if isinstance(node, ast.Name) and self.vars.get(node.id) == LSTR:
+            self.need_defined(node.id, n)
+            return f"{node.id}.clone()"
+        if isinstance(node, (ast.List, ast.Tuple)):
+            items = []
+            for el in node.elts:
+                s2, r2 = self._str_arg(el)
+                items.append(f"{{ {s2}({r2}).to_vec() }}")
+            return f"vec![{', '.join(items)}]"
+        if isinstance(node, ast.GeneratorExp):
+            return self._comprehension_vec(node, STR, n)
+        if isinstance(node, ast.Call):
+            c, t = self.ex(node)
+            if t == LSTR:
+                return c
+        ref = self._str_ref(node)
+        if ref is not None:
+            s2, r2 = ref
+            return f"{{ {s2}({r2}).iter().map(|&c| vec![c]).collect::<Vec<_>>() }}"
+        nm = self._dict_name(node)
+        if nm is not None and _dict_kv(self.vars[nm])[0] == STR:
+            k = self.fresh("i")
+            return (f"(0..{nm}.ko.len() - 1).map(|{k}| "
+                    f"{nm}.kd[{nm}.ko[{k}] as usize..{nm}.ko[{k} + 1] as usize].to_vec())"
+                    f".collect::<Vec<_>>()")
+        self.err(n, "join() argument must be list[str], a str, or dict[str, ...] keys")
+
+    def _maketrans(self, n):
+        # str.maketrans(x, y[, z]) / str.maketrans(dict) -> dict[int, int]
+        # (deletions via z or None values need translate's literal table)
+        if len(n.args) == 1 and isinstance(n.args[0], ast.Dict):
+            pairs = []
+            for kn, vn in zip(n.args[0].keys, n.args[0].values):
+                if isinstance(kn, ast.Constant) and isinstance(kn.value, str) \
+                        and len(kn.value) == 1 and isinstance(vn, ast.Constant) \
+                        and isinstance(vn.value, str) and len(vn.value) == 1:
+                    pairs.append((ord(kn.value), ord(vn.value)))
+                elif isinstance(kn, ast.Constant) and isinstance(kn.value, int) \
+                        and isinstance(vn, ast.Constant) and isinstance(vn.value, int):
+                    pairs.append((kn.value, vn.value))
+                else:
+                    self.err(n, "str.maketrans() dict must map single chars/ints "
+                                "to single chars/ints (use translate literal for more)")
+        elif len(n.args) in (2, 3) and all(
+                isinstance(a, ast.Constant) and isinstance(a.value, str)
+                for a in n.args):
+            if len(n.args) == 3 and n.args[2].value:
+                self.err(n, "str.maketrans() deletions are not supported; "
+                            "use a translate literal table with None")
+            x, y = n.args[0].value, n.args[1].value
+            if len(x) != len(y):
+                self.err(n, "str.maketrans() arguments must have equal length")
+            pairs = [(ord(a), ord(b)) for a, b in zip(x, y)]
+        else:
+            self.err(n, "str.maketrans() needs literal string/dict arguments")
+        k = self.fresh("d")
+        sets = " ".join(f"{k}.set({a}i64, {b}i64);" for a, b in pairs)
+        return (f"{{ let mut {k} = DictII::default(); {sets} {k} }}",
+                "dict[int,int]")
+
+    def _str_translate(self, n, f, ref):
+        setup, r = ref
+        if len(n.args) != 1:
+            self.err(n, "translate takes one argument")
+        table = n.args[0]
+        k = self.fresh("c")
+        if isinstance(table, ast.Name) and self.vars.get(table.id) == "dict[int,int]":
+            nm = table.id
+            self.need_defined(nm, n)
+            code = (f"({r}).iter().map(|&{k}| dict_get_or_i(&{nm}.idx, &{nm}.k, &{nm}.v, "
+                    f"{k} as i64, {k} as i64) as u32).collect::<Vec<_>>()")
+            return (f"{{ {setup}{code} }}" if setup else code), STR
+        if isinstance(table, ast.Dict):
+            arms = []
+            for kn, vn in zip(table.keys, table.values):
+                if not (isinstance(kn, ast.Constant) and isinstance(kn.value, int)):
+                    self.err(n, "translate table keys must be int literals")
+                if isinstance(vn, ast.Constant) and vn.value is None:
+                    arms.append(f"{kn.value} => {{}}")
+                elif isinstance(vn, ast.Constant) and isinstance(vn.value, int):
+                    arms.append(f"{kn.value} => out.push({vn.value}u32),")
+                elif isinstance(vn, ast.Constant) and isinstance(vn.value, str):
+                    cps = ", ".join(f"{ord(c)}u32" for c in vn.value)
+                    arms.append(f"{kn.value} => out.extend_from_slice(&[{cps}]),")
+                else:
+                    self.err(n, "translate table values must be int/str/None literals")
+            body = " ".join(arms)
+            code = (f"{{ let mut out: Vec<u32> = Vec::new(); "
+                    f"for &{k} in ({r}).iter() {{ match {k} {{ {body} _ => out.push({k}), }} }} out }}")
+            return (f"{{ {setup}{code} }}" if setup else code), STR
+        self.err(n, "translate() table must be dict[int, int] or a literal dict")
+
+    def _bytes_method(self, n, f):
+        nm = f.value.id
+        self.need_defined(nm, n)
+        attr = f.attr
+        args = n.args
+        if attr == "decode":
+            self._need_unicode()
+            enc = "utf-8"
+            errors = 0
+            if args:
+                if not (isinstance(args[0], ast.Constant) and isinstance(args[0].value, str)):
+                    self.err(n, "decode() encoding must be a literal")
+                enc = args[0].value.lower().replace("_", "-")
+            if len(args) > 1:
+                if not (isinstance(args[1], ast.Constant) and isinstance(args[1].value, str)):
+                    self.err(n, "decode() errors must be a literal")
+                errors = {"strict": 0, "replace": 1, "ignore": 2}.get(args[1].value)
+                if errors is None:
+                    self.err(n, f"decode() errors={args[1].value!r} is not supported")
+            if enc in ("utf-8", "utf8"):
+                return f"decode_utf8(&{nm}, {errors})?", STR
+            if enc in ("ascii", "us-ascii"):
+                k = self.fresh("b")
+                if errors == 0:
+                    return (f"{{ if {nm}.iter().any(|&{k}| {k} >= 128) {{ return Err(16); }} "
+                            f"{nm}.iter().map(|&{k}| {k} as u32).collect::<Vec<_>>() }}"), STR
+                rep = "0xFFFDu32" if errors == 1 else "0u32"
+                if errors == 1:
+                    return (f"{nm}.iter().map(|&{k}| if {k} < 128 {{ {k} as u32 }} "
+                            f"else {{ {rep} }}).collect::<Vec<_>>()"), STR
+                return (f"{nm}.iter().filter(|&&{k}| {k} < 128)"
+                        f".map(|&{k}| {k} as u32).collect::<Vec<_>>()"), STR
+            if enc in ("latin-1", "latin1", "iso-8859-1"):
+                k = self.fresh("b")
+                return f"{nm}.iter().map(|&{k}| {k} as u32).collect::<Vec<_>>()", STR
+            self.err(n, f"decode({enc!r}) is not supported (utf-8/ascii/latin-1)")
+        if attr == "hex":
+            sep = None
+            if args:
+                if not (isinstance(args[0], ast.Constant) and isinstance(args[0].value, str)
+                        and len(args[0].value) == 1):
+                    self.err(n, "hex() separator must be a one-character literal")
+                sep = ord(args[0].value)
+            k = self.fresh("b")
+            if sep is None:
+                code = (f"{nm}.iter().flat_map(|&{k}| {{ let h = format!(\"{{:02x}}\", {k}); "
+                        f"h.chars().map(|c| c as u32).collect::<Vec<_>>() }})"
+                        f".collect::<Vec<_>>()")
+            else:
+                code = (f"{{ let mut out: Vec<u32> = Vec::new(); "
+                        f"for (i, &{k}) in {nm}.iter().enumerate() {{ "
+                        f"if i > 0 {{ out.push({sep}u32); }} "
+                        f"out.extend(format!(\"{{:02x}}\", {k}).chars().map(|c| c as u32)); }} out }}")
+            return code, STR
+        if attr in ("upper", "lower", "title", "capitalize", "swapcase"):
+            self._need_unicode()
+            k = self.fresh("v")
+            return (f"{{ let {k}: Vec<u32> = {nm}.iter().map(|&b| b as u32).collect(); "
+                    f"str_{attr}(&{k}).iter().map(|&c| c as u8).collect::<Vec<_>>() }}"), BYTES
+        self.err(n, f"bytes method '{attr}' is not supported")
+
+    def _repr_code(self, node):
+        """Code producing repr(node) as Vec<u32>."""
+        c, t = self.ex(node)
+        if t == INT:
+            return f"str_of_i({c})"
+        if t == FLOAT:
+            return f"str_of_f({c})"
+        if t == BOOL:
+            return f"str_of_b({c})"
+        if t == NONE:
+            return "vec![78u32, 111u32, 110u32, 101u32]"
+        if t in (STR, CHAR):
+            self._need_unicode()
+            ref = self._str_arg(node)
+            return f"{{ {ref[0]}repr_str({ref[1]}, false) }}"
+        if t in ELEM and isinstance(node, ast.Name):
+            nm = node.id
+            et = ELEM[t]
+            k = self.fresh("i")
+            if et == STR:
+                self._need_unicode()
+                elem = f"repr_str(&{nm}[{k}], false)"
+            elif et == FLOAT:
+                elem = f"str_of_f({nm}[{k}])"
+            else:
+                elem = f"str_of_i({nm}[{k}])"
+            return (f"{{ let mut out: Vec<u32> = vec![91]; "
+                    f"for {k} in 0..{nm}.len() {{ if {k} > 0 {{ out.extend_from_slice(&[44, 32]); }} "
+                    f"out.extend({elem}); }} out.push(93); out }}")
+        if _is_dict(t) and isinstance(node, ast.Name):
+            nm = node.id
+            kt, vt = _dict_kv(t)
+            k = self.fresh("i")
+            if kt == INT:
+                key = f"str_of_i({nm}.k[{k}])"
+                rng = f"0..{nm}.k.len()"
+            else:
+                self._need_unicode()
+                key = f"repr_str(&{nm}.kd[{nm}.ko[{k}] as usize..{nm}.ko[{k} + 1] as usize], false)"
+                rng = f"0..{nm}.ko.len() - 1"
+            val = f"str_of_f({nm}.v[{k}])" if vt == FLOAT else f"str_of_i({nm}.v[{k}])"
+            return (f"{{ let mut out: Vec<u32> = vec![123]; "
+                    f"for {k} in {rng} {{ if {k} > 0 {{ out.extend_from_slice(&[44, 32]); }} "
+                    f"out.extend({key}); out.extend_from_slice(&[58, 32]); "
+                    f"out.extend({val}); }} out.push(125); out }}")
+        self.err(node, f"repr() of {t} is not supported")
+
+    def _format_value(self, node, conv, spec_code):
+        """Code formatting node with conversion (-1/114/115/97) and a
+        Vec<u32> spec expression."""
+        if conv == 114:  # !r
+            return f"fmt_str(&{self._repr_code(node)}, &{spec_code})?"
+        if conv == 97:  # !a
+            c, t = self.ex(node)
+            if t in (STR, CHAR):
+                self._need_unicode()
+                ref = self._str_arg(node)
+                base = f"{{ {ref[0]}repr_str({ref[1]}, true) }}"
+            else:
+                base = self._repr_code(node)
+            return f"fmt_str(&{base}, &{spec_code})?"
+        c, t = self.ex(node)
+        if conv == 115 or t in (STR, CHAR):
+            if t in (STR, CHAR):
+                ref = self._str_arg(node)
+                return f"{{ {ref[0]}fmt_str({ref[1]}, &{spec_code})? }}"
+            if t == INT:
+                return f"fmt_str(&str_of_i({c}), &{spec_code})?"
+            if t == FLOAT:
+                return f"fmt_str(&str_of_f({c}), &{spec_code})?"
+            if t == BOOL:
+                return f"fmt_str(&str_of_b({c}), &{spec_code})?"
+            if t == NONE:
+                return f"fmt_str(&[78u32, 111u32, 110u32, 101u32], &{spec_code})?"
+            return f"fmt_str(&{self._repr_code(node)}, &{spec_code})?"
+        if t == INT:
+            return f"fmt_int({c}, &{spec_code})?"
+        if t == FLOAT:
+            return f"fmt_float({c}, &{spec_code})?"
+        if t == BOOL:
+            # format(True, '') == 'True'; format(True, 'd') == '1'
+            k = self.fresh("v")
+            return (f"{{ let {k} = {spec_code}; if {k}.is_empty() "
+                    f"{{ str_of_b({c}) }} else {{ fmt_int({c} as i64, &{k})? }} }}")
+        if t == NONE:
+            return f"fmt_str(&[78u32, 111u32, 110u32, 101u32], &{spec_code})?"
+        self.err(node, f"cannot format {t}")
+
+    @staticmethod
+    def _cps_code(text):
+        return "vec![" + ", ".join(f"{ord(c)}u32" for c in text) + "]"
+
+    def _parse_format_template(self, template, get_field, n):
+        """Build Vec<u32> code for a format template. get_field(name, conv,
+        spec_code) -> code. Handles {{ }} and nested spec fields."""
+        parts = []
+        i = 0
+        auto = [0]
+
+        def parse_spec(spec, depth=0):
+            # spec may contain nested {field} replacements
+            if "{" not in spec:
+                return self._cps_code(spec)
+            sub = []
+            j = 0
+            while j < len(spec):
+                if spec[j] == "{":
+                    k = spec.index("}", j)
+                    name = spec[j + 1:k]
+                    sub.append(get_field(name, -1, self._cps_code("")))
+                    j = k + 1
+                else:
+                    k = spec.find("{", j)
+                    if k < 0:
+                        k = len(spec)
+                    sub.append(self._cps_code(spec[j:k]))
+                    j = k
+            return self._join_cps(sub)
+
+        while i < len(template):
+            ch = template[i]
+            if ch == "{":
+                if i + 1 < len(template) and template[i + 1] == "{":
+                    parts.append(self._cps_code("{"))
+                    i += 2
+                    continue
+                # find matching close, tracking nested braces in spec
+                depth = 1
+                j = i + 1
+                while j < len(template) and depth:
+                    if template[j] == "{":
+                        depth += 1
+                    elif template[j] == "}":
+                        depth -= 1
+                    j += 1
+                if depth:
+                    self.err(n, "unbalanced braces in format string")
+                field = template[i + 1:j - 1]
+                i = j
+                # split spec at first ':' not in nested braces
+                spec = ""
+                d = 0
+                for pos, c2 in enumerate(field):
+                    if c2 == "{":
+                        d += 1
+                    elif c2 == "}":
+                        d -= 1
+                    elif c2 == ":" and d == 0:
+                        spec = field[pos + 1:]
+                        field = field[:pos]
+                        break
+                conv = -1
+                if "!" in field:
+                    field, _, convs = field.partition("!")
+                    conv = {"r": 114, "s": 115, "a": 97}.get(convs)
+                    if conv is None:
+                        self.err(n, f"unknown conversion !{convs}")
+                if field == "":
+                    field = str(auto[0])
+                    auto[0] += 1
+                parts.append(get_field(field, conv, parse_spec(spec)))
+            elif ch == "}":
+                if i + 1 < len(template) and template[i + 1] == "}":
+                    parts.append(self._cps_code("}"))
+                    i += 2
+                else:
+                    self.err(n, "single '}' in format string")
+            else:
+                j = i
+                while j < len(template) and template[j] not in "{}":
+                    j += 1
+                parts.append(self._cps_code(template[i:j]))
+                i = j
+        if not parts:
+            return "Vec::new()"
+        return self._join_cps(parts)
+
+    def _join_cps(self, parts):
+        if len(parts) == 1:
+            return parts[0]
+        k = self.fresh("o")
+        body = " ".join(f"{k}.extend({p});" for p in parts)
+        return f"{{ let mut {k}: Vec<u32> = Vec::new(); {body} {k} }}"
+
+    def _str_format(self, n, f, ref):
+        if not (isinstance(f.value, ast.Constant) and isinstance(f.value.value, str)):
+            self.err(n, "str.format() template must be a literal")
+        template = f.value.value
+        kw = {k.arg: k.value for k in n.keywords}
+
+        def get_field(name, conv, spec_code):
+            if name.isdigit():
+                idx = int(name)
+                if idx >= len(n.args):
+                    self.err(n, f"format field {{{name}}} out of range")
+                return self._format_value(n.args[idx], conv, spec_code)
+            if name in kw:
+                return self._format_value(kw[name], conv, spec_code)
+            self.err(n, f"format field {{{name}}} is not supported "
+                        "(positional/keyword only)")
+
+        return self._parse_format_template(template, get_field, n), STR
+
+    def _str_format_map(self, n, f, ref):
+        if not (isinstance(f.value, ast.Constant) and isinstance(f.value.value, str)):
+            self.err(n, "str.format_map() template must be a literal")
+        if len(n.args) != 1:
+            self.err(n, "format_map takes one argument")
+        nm = self._dict_name(n.args[0])
+        if nm is None or _dict_kv(self.vars[nm])[0] != STR:
+            self.err(n, "format_map() needs a dict[str, ...] variable")
+        vt = _dict_kv(self.vars[nm])[1]
+
+        def get_field(name, conv, spec_code):
+            if conv != -1:
+                self.err(n, "format_map conversions are not supported")
+            key = self._cps_code(name)
+            lookup = (f"{{ let __k = {key}; "
+                      f"dict_get_str(&{nm}.idx, &{nm}.kd, &{nm}.ko, &{nm}.v, &__k)? }}")
+            if vt == FLOAT:
+                return f"fmt_float({lookup}, &{spec_code})?"
+            return f"fmt_int({lookup}, &{spec_code})?"
+
+        return self._parse_format_template(f.value.value, get_field, n), STR
+
+    def e_JoinedStr(self, n):
+        parts = []
+        for v in n.values:
+            if isinstance(v, ast.Constant):
+                if v.value:
+                    parts.append(self._cps_code(v.value))
+            elif isinstance(v, ast.FormattedValue):
+                if v.format_spec is not None:
+                    spec_parts = []
+                    for sv in v.format_spec.values:
+                        if isinstance(sv, ast.Constant):
+                            if sv.value:
+                                spec_parts.append(self._cps_code(sv.value))
+                        elif isinstance(sv, ast.FormattedValue):
+                            spec_parts.append(
+                                self._format_value(sv.value, sv.conversion,
+                                                   self._cps_code("")))
+                    spec_code = self._join_cps(spec_parts) if spec_parts else "Vec::new()"
+                else:
+                    spec_code = "Vec::new()"
+                parts.append(self._format_value(v.value, v.conversion, spec_code))
+        if not parts:
+            return "Vec::new()", STR
+        return self._join_cps(parts), STR
 
     def _elem_code(self, node, elem_t, err_node):
         c, t = self.ex(node)
@@ -3095,6 +4562,145 @@ class _FnGen:
             return f"parse_float_str(&[{c}])?", FLOAT
         self.err(n, "float() argument")
 
+    def b_sorted(self, n):
+        if len(n.args) != 1 or any(k.arg not in ("reverse",) for k in n.keywords):
+            self.err(n, "sorted() with key= is not supported")
+        rev = "false"
+        for k in n.keywords:
+            rev = f"({self.truth(k.value)})"
+        node = n.args[0]
+        if isinstance(node, ast.Name) and self.vars.get(node.id) in ELEM:
+            nm, lt = node.id, self.vars[node.id]
+            self.need_defined(nm, n)
+            k = self.fresh("v")
+            if lt == LINT:
+                cmp_ = f"{k}.sort_unstable();"
+            elif lt == LFLOAT:
+                cmp_ = f"{k}.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));"
+            else:
+                cmp_ = f"{k}.sort();"
+            return (f"{{ let mut {k} = {nm}.clone(); {cmp_} "
+                    f"if {rev} {{ {k}.reverse(); }} {k} }}"), lt
+        ref = self._str_ref(node)
+        if ref is not None:
+            setup, refcode = ref
+            k = self.fresh("v")
+            return (f"{{ {setup}let mut {k}: Vec<u32> = ({refcode}).to_vec(); "
+                    f"{k}.sort_unstable(); if {rev} {{ {k}.reverse(); }} "
+                    f"{k}.iter().map(|&c| vec![c]).collect::<Vec<_>>() }}"), LSTR
+        self.err(n, "sorted() needs a list or str variable")
+
+    def b_reversed(self, n):
+        # reversed() returns an iterator in Python; materialising it as a
+        # list value would change type semantics, so only list(reversed())
+        # and iteration contexts (handled elsewhere) compile.
+        self.err(n, "reversed() returns an iterator; use list(reversed(...)) "
+                    "or iterate it in a for loop")
+        node = n.args[0]
+        if isinstance(node, ast.Name) and self.vars.get(node.id) in ELEM:
+            nm, lt = node.id, self.vars[node.id]
+            self.need_defined(nm, n)
+            k = self.fresh("v")
+            return f"{{ let mut {k} = {nm}.clone(); {k}.reverse(); {k} }}", lt
+        ref = self._str_ref(node)
+        if ref is not None:
+            setup, refcode = ref
+            k = self.fresh("v")
+            return (f"{{ {setup}let mut {k}: Vec<u32> = {refcode}.to_vec(); "
+                    f"{k}.reverse(); {k} }}"), STR
+        self.err(n, "reversed() needs a list or str variable")
+
+    def b_list(self, n):
+        if len(n.args) != 1:
+            self.err(n, "list() takes one argument here")
+        node = n.args[0]
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id == "reversed" and len(node.args) == 1:
+            inner = node.args[0]
+            if isinstance(inner, ast.Name) and self.vars.get(inner.id) in ELEM:
+                self.need_defined(inner.id, n)
+                k = self.fresh("v")
+                return (f"{{ let mut {k} = {inner.id}.clone(); {k}.reverse(); {k} }}",
+                        self.vars[inner.id])
+            ref = self._str_ref(inner)
+            if ref is not None:
+                setup, refcode = ref
+                k = self.fresh("v")
+                return (f"{{ {setup}let mut {k}: Vec<u32> = ({refcode}).to_vec(); "
+                        f"{k}.reverse(); "
+                        f"{k}.iter().map(|&c| vec![c]).collect::<Vec<_>>() }}"), LSTR
+            self.err(n, "list(reversed(...)) needs a list or str variable")
+        if isinstance(node, ast.Name) and self.vars.get(node.id) in ELEM:
+            self.need_defined(node.id, n)
+            return f"{node.id}.clone()", self.vars[node.id]
+        ref = self._str_ref(node)
+        if ref is not None:
+            setup, refcode = ref
+            return (f"{{ {setup}({refcode}).iter().map(|&c| vec![c])"
+                    f".collect::<Vec<_>>() }}"), LSTR
+        nm = self._dict_name(node)
+        if nm is not None:
+            kt, _ = _dict_kv(self.vars[nm])
+            if kt == INT:
+                return f"{nm}.k.clone()", LINT
+            k = self.fresh("i")
+            return (f"(0..{nm}.ko.len() - 1).map(|{k}| "
+                    f"dict_key_str(&{nm}.kd, &{nm}.ko, {k}).to_vec())"
+                    f".collect::<Vec<_>>()"), LSTR
+        c, t = self.ex(node)
+        if t in ELEM:
+            return c, t
+        self.err(n, "list() argument is not supported")
+
+    def b_dict(self, n):
+        if n.args:
+            self.err(n, "dict() with arguments is not supported; use a literal")
+        if not n.keywords:
+            self.err(n, "empty dict() needs an annotation: d: dict[int, int] = {}")
+        # dict(a=1, b=2) -> dict[str, int|float]
+        vals = []
+        vt = None
+        for k in n.keywords:
+            c, t = self.ex(k.value)
+            if vt is None:
+                vt = t
+            elif t != vt:
+                self.err(n, "dict() values must share one type")
+            vals.append((k.arg, c))
+        if vt not in (INT, FLOAT):
+            self.err(n, "dict() values must be int or float")
+        dt = f"dict[str,{vt}]"
+        rust_t = RUST_TYPE[dt]
+        k = self.fresh("d")
+        sets = " ".join(
+            f"{k}.set(&{self._cps_code(name)}, {c});" for name, c in vals)
+        return f"{{ let mut {k} = {rust_t}::default(); {sets} {k} }}", dt
+
+    def b_repr(self, n):
+        if len(n.args) != 1:
+            self.err(n, "repr takes one argument")
+        return self._repr_code(n.args[0]), STR
+
+    def b_ascii(self, n):
+        if len(n.args) != 1:
+            self.err(n, "ascii takes one argument")
+        c, t = self.ex(n.args[0])
+        if t in (STR, CHAR):
+            self._need_unicode()
+            ref = self._str_arg(n.args[0])
+            return f"{{ {ref[0]}repr_str({ref[1]}, true) }}", STR
+        return self._repr_code(n.args[0]), STR
+
+    def b_format(self, n):
+        if len(n.args) not in (1, 2):
+            self.err(n, "format takes one or two arguments")
+        if len(n.args) == 2:
+            ref = self._str_arg(n.args[1])
+            spec_code = f"{{ {ref[0]}{ref[1]}.to_vec() }}"
+        else:
+            spec_code = "Vec::new()"
+        return self._format_value(n.args[0], -1, spec_code), STR
+
     def b_str(self, n):
         if len(n.args) == 0:
             return "Vec::new()", STR
@@ -3165,6 +4771,8 @@ class _FnGen:
             c, t = self.ex(a)
             if _is_tuple(t):
                 return f"({len(_tuple_elems(t))}i64)", INT
+            if t in (BYTES, STR, LINT, LFLT, LSTR):
+                return f"(({c}).len() as i64)", INT
         self.err(n, "len() is only supported on lists, slices, tuples, strings and dicts")
 
     def b_sum(self, n):
@@ -3449,7 +5057,7 @@ def _classify(v) -> Optional[str]:
         return _dict_type(kt, vt)
     if t is tuple:
         elems = [_classify(x) for x in v]
-        if all(e in SCALARS for e in elems):
+        if elems and all(e in SCALARS or e in (STR, BYTES) for e in elems):
             return _tuple_type(elems)
         return None
     if t is list:
@@ -3498,7 +5106,12 @@ def _arg_flat(v, t):
     if t in SCALARS:
         return [v], []
     if _is_tuple(t):
-        return list(v), []
+        flat, keep = [], []
+        for x, e in zip(v, _tuple_elems(t)):
+            f, k = _arg_flat(x, e)
+            flat += f
+            keep += k
+        return flat, keep
     if t == STR:
         p, n, k = _str_buffer(v)
         return [p, n], [k]
@@ -3599,7 +5212,11 @@ class _Spec:
             if t in SCALARS:
                 at.append(_CTYPE[t])
             elif _is_tuple(t):
-                at += [_CTYPE[e] for e in _tuple_elems(t)]
+                for e in _tuple_elems(t):
+                    if e in SCALARS:
+                        at.append(_CTYPE[e])
+                    else:
+                        at += [ctypes.c_void_p, ctypes.c_size_t]
             elif _is_dict(t):
                 kt, _ = _dict_kv(t)
                 at += [ctypes.c_void_p, ctypes.c_size_t] * (3 if kt == STR else 2)
@@ -3608,16 +5225,30 @@ class _Spec:
             else:
                 at += [ctypes.c_void_p, ctypes.c_size_t]
         if _is_tuple(ret):
-            at += [ctypes.POINTER(_CTYPE[e]) for e in _tuple_elems(ret)]
-        self._ret_bufs = _out_buffers(ret) or []
+            self._ret_bufs = []
+            for e in _tuple_elems(ret):
+                self._ret_bufs += _out_buffers(e) or []
+        else:
+            self._ret_bufs = _out_buffers(ret) or []
         self._cb_bufs = []
         for i in self.container_params:
             self._cb_bufs.append(_out_buffers(argtypes[i]))
-        nbufs = len(self._ret_bufs) + sum(len(b) for b in self._cb_bufs)
+        # Entry signature order: [yielded bufs], return outs (tuple elems
+        # interleaved scalar/buffer), copyback bufs, err.
+        buf_triple = [ctypes.POINTER(ctypes.c_void_p),
+                      ctypes.POINTER(ctypes.c_size_t),
+                      ctypes.POINTER(ctypes.c_size_t)]
         if is_generator:
-            nbufs += len(_out_buffers(ret) or [])  # yielded-values buffer(s) first
-        at += [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
-               ctypes.POINTER(ctypes.c_size_t)] * nbufs
+            at += buf_triple * len(_out_buffers(ret) or [])
+        if _is_tuple(ret):
+            for e in _tuple_elems(ret):
+                if e in SCALARS:
+                    at.append(ctypes.POINTER(_CTYPE[e]))
+                else:
+                    at += buf_triple * len(_out_buffers(e) or [])
+        else:
+            at += buf_triple * len(self._ret_bufs)
+        at += buf_triple * sum(len(b) for b in self._cb_bufs)
         at.append(ctypes.POINTER(ctypes.c_int32))
         fn.argtypes = at
         fn.restype = ctypes.c_int64 if (_is_tuple(ret) or self._ret_bufs or ret == NONE) else _CTYPE[ret]
@@ -3656,8 +5287,7 @@ class _Spec:
             keep += k
         outs = []
         if _is_tuple(self.ret):
-            outs = [_CTYPE[e]() for e in _tuple_elems(self.ret)]
-            flat += [ctypes.byref(o) for o in outs]
+            outs = [_CTYPE[e]() for e in _tuple_elems(self.ret) if e in SCALARS]
         buf_groups = []
         if self.is_generator:
             buf_groups.append(list(self._ret_bufs))  # yielded
@@ -3667,9 +5297,35 @@ class _Spec:
             g = []
             for kind in group:
                 buf = (ctypes.c_void_p(0), ctypes.c_size_t(0), ctypes.c_size_t(0))
-                flat += [ctypes.byref(b) for b in buf]
                 g.append((buf, kind))
             buf_groups[gi2] = g
+        # Flatten in entry-signature order.
+        gi_flat = 0
+        if self.is_generator:
+            for buf, _kind in buf_groups[gi_flat]:
+                flat += [ctypes.byref(b) for b in buf]
+            gi_flat += 1
+        if _is_tuple(self.ret):
+            ret_bufs = buf_groups[gi_flat]
+            bi = 0
+            oi = 0
+            for e in _tuple_elems(self.ret):
+                if e in SCALARS:
+                    flat.append(ctypes.byref(outs[oi]))
+                    oi += 1
+                else:
+                    for _ in range(len(_out_buffers(e) or [])):
+                        buf, _kind = ret_bufs[bi]
+                        flat += [ctypes.byref(b) for b in buf]
+                        bi += 1
+            gi_flat += 1
+        else:
+            for buf, _kind in buf_groups[gi_flat]:
+                flat += [ctypes.byref(b) for b in buf]
+            gi_flat += 1
+        for group in buf_groups[gi_flat:]:
+            for buf, _kind in group:
+                flat += [ctypes.byref(b) for b in buf]
         err = ctypes.c_int32(0)
         r = self.fn(*flat, ctypes.byref(err))
         # Decode every buffer exactly once (frees Rust memory).
@@ -3681,10 +5337,22 @@ class _Spec:
         if self.is_generator:
             yielded = _decode_buffers(self.ret, decoded[gi]) if self._ret_bufs else []
             gi += 1
-        if self._ret_bufs:
+        if _is_tuple(self.ret):
+            bufs = decoded[gi]
+            value_items = []
+            bi = 0
+            oi = 0
+            for e in _tuple_elems(self.ret):
+                if e in SCALARS:
+                    value_items.append(outs[oi].value)
+                    oi += 1
+                else:
+                    nb = len(_out_buffers(e) or [])
+                    value_items.append(_decode_buffers(e, bufs[bi:bi + nb]))
+                    bi += nb
+            value = tuple(value_items)
+        elif self._ret_bufs:
             value = _decode_buffers(self.ret, decoded[gi])
-        elif outs or _is_tuple(self.ret):
-            value = tuple(o.value for o in outs)
         elif self.ret == NONE:
             value = None
         else:
@@ -3769,9 +5437,20 @@ def _build_rust(jf: "JitFunction", argtypes: Tuple[str, ...]):
             call.append(f"a{i}")
         elif _is_tuple(t):
             elems = _tuple_elems(t)
+            elem_parts = []
             for j, e in enumerate(elems):
-                sig.append(f"a{i}_{j}: {RS[e]}")
-            body = ", ".join(f"a{i}_{j}" for j in range(len(elems)))
+                if e in SCALARS:
+                    sig.append(f"a{i}_{j}: {RS[e]}")
+                    elem_parts.append(f"a{i}_{j}")
+                elif e == STR:
+                    sig.append(f"p{i}_{j}: *const u32, n{i}_{j}: usize")
+                    elem_parts.append(_rust_slice(f"{i}_{j}", "u32") + ".to_vec()")
+                elif e == BYTES:
+                    sig.append(f"p{i}_{j}: *const u8, n{i}_{j}: usize")
+                    elem_parts.append(_rust_slice(f"{i}_{j}", "u8") + ".to_vec()")
+                else:
+                    raise Unsupported(f"tuple argument element {e}")
+            body = ", ".join(elem_parts)
             call.append(f"({body}{',' if len(elems) == 1 else ''})")
         elif t == STR:
             sig.append(f"p{i}: *const u32, n{i}: usize")
@@ -3819,8 +5498,12 @@ def _build_rust(jf: "JitFunction", argtypes: Tuple[str, ...]):
     if _is_tuple(root.ret):
         elems = _tuple_elems(root.ret)
         for j, e in enumerate(elems):
-            sig.append(f"o{j}: *mut {RS[e]}")
-    sig += _buf_sig("o", root.ret)
+            if e in SCALARS:
+                sig.append(f"o{j}: *mut {RS[e]}")
+            else:
+                sig += _buf_sig(f"o{j}_", e)
+    else:
+        sig += _buf_sig("o", root.ret)
     for i, t, var in containers:
         sig += _buf_sig(f"m{i}_", t)
     sig.append("err: *mut i32")
@@ -3836,7 +5519,13 @@ def _build_rust(jf: "JitFunction", argtypes: Tuple[str, ...]):
     # generator yield types are restricted in _FnGen to encodable ones.
     if _is_tuple(root.ret):
         elems = _tuple_elems(root.ret)
-        writes = " ".join(f"unsafe {{ *o{j} = v.{j}; }}" for j in range(len(elems)))
+        write_list = []
+        for j, e in enumerate(elems):
+            if e in SCALARS:
+                write_list.append(f"unsafe {{ *o{j} = v.{j}; }}")
+            else:
+                write_list += _write_bufs(f"v.{j}", e, f"o{j}_")
+        writes = " ".join(write_list)
         ok_body = " ".join(gen_writes + [writes] + cb_writes) + " 0"
         err_body = " ".join(gen_writes + cb_writes) + " unsafe { *err = e; } 0"
         ret_rs = "i64"
