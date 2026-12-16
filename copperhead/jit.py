@@ -203,7 +203,9 @@ fn pow_f(a: f64, b: f64) -> R<f64> {
     if j < 0 || j >= n as i64 { Err(4) } else { Ok(j as usize) }
 }
 #[inline(always)] fn f2i(x: f64) -> R<i64> {
-    if !x.is_finite() || x >= 9.223372036854775807e18 || x < -9.223372036854775808e18 { Err(1) } else { Ok(x as i64) }
+    if x.is_nan() { Err(2) }
+    else if !x.is_finite() || x >= 9.223372036854775807e18 || x < -9.223372036854775808e18 { Err(1) }
+    else { Ok(x as i64) }
 }
 #[inline(always)] fn mc(r: f64, any_nan: bool, all_finite: bool) -> R<f64> {
     if r.is_nan() && !any_nan { return Err(2); }
@@ -255,7 +257,7 @@ fn slice_vec<T: Clone>(v: &[T], lo: Option<i64>, hi: Option<i64>, st: Option<i64
 // ctypes, so native code must not guess).
 fn contains_i(v: &[i64], x: i64) -> R<bool> { Ok(v.iter().any(|&y| y == x)) }
 fn contains_f(v: &[f64], x: f64) -> R<bool> {
-    if x.is_nan() { return Err(1); }
+    if x.is_nan() { return Err(10); }
     Ok(v.iter().any(|&y| y == x))
 }
 fn eq_i_f(i: i64, f: f64) -> bool {
@@ -265,7 +267,7 @@ fn eq_i_f(i: i64, f: f64) -> bool {
 }
 fn contains_i_in_f(v: &[f64], x: i64) -> R<bool> { Ok(v.iter().any(|&y| eq_i_f(x, y))) }
 fn contains_f_in_i(v: &[i64], x: f64) -> R<bool> {
-    if x.is_nan() { return Err(1); }
+    if x.is_nan() { return Err(10); }
     Ok(v.iter().any(|&y| eq_i_f(y, x)))
 }
 // Strings are &[u32] code points: len/index/slice/order match CPython
@@ -525,6 +527,96 @@ fn slice_assign<T: Clone>(v: &mut Vec<T>, lo: Option<i64>, hi: Option<i64>,
     for (j, item) in idxs.iter().zip(items) { v[*j as usize] = item; }
     Ok(())
 }
+
+// Error codes: 1 OverflowError, 2 ValueError, 3 ZeroDivisionError,
+// 4 IndexError, 5 RecursionError, 6 KeyError, 7 TypeError,
+// 8 AssertionError, 9 RuntimeError, 10 internal fallback (re-run in
+// Python, never catchable), 12 StopIteration, 15 UnicodeEncodeError,
+// 16 UnicodeDecodeError.
+fn exc_msg(code: i64) -> Vec<u32> {
+    let m = match code {
+        1 => "integer overflow",
+        2 => "invalid value",
+        3 => "division by zero",
+        4 => "index out of range",
+        5 => "maximum recursion depth exceeded",
+        6 => "key not found",
+        7 => "type error",
+        8 => "assertion failed",
+        9 => "runtime error",
+        12 => "StopIteration",
+        _ => "error",
+    };
+    m.chars().map(|c| c as u32).collect()
+}
+
+fn str_of_i(x: i64) -> Vec<u32> { x.to_string().chars().map(|c| c as u32).collect() }
+fn str_of_b(x: bool) -> Vec<u32> {
+    (if x { "True" } else { "False" }).chars().map(|c| c as u32).collect()
+}
+fn str_of_f(x: f64) -> Vec<u32> {
+    // CPython repr(float): shortest round-trip, .0 for integral, inf/nan.
+    let m = if x.is_nan() { "nan".to_string() }
+        else if x.is_infinite() { if x > 0.0 { "inf".into() } else { "-inf".into() } }
+        else {
+            let mut r = format!("{:?}", x);
+            if !r.contains('.') && !r.contains('e') && !r.contains("inf") && !r.contains("NaN") {
+                r.push_str(".0");
+            }
+            r
+        };
+    m.chars().map(|c| c as u32).collect()
+}
+
+fn parse_int_str(s: &[u32], base: i64) -> R<i64> {
+    let txt: String = s.iter().filter_map(|&c| char::from_u32(c)).collect();
+    if txt.chars().count() != s.len() { return Err(2); }
+    let t = txt.trim();
+    if t.is_empty() { return Err(2); }
+    let (sign, rest) = if let Some(r) = t.strip_prefix('-') { (-1i128, r) }
+        else if let Some(r) = t.strip_prefix('+') { (1i128, r) } else { (1i128, t) };
+    let (radix, digits) = if base == 0 {
+        if let Some(r) = rest.strip_prefix("0x").or(rest.strip_prefix("0X")) { (16, r) }
+        else if let Some(r) = rest.strip_prefix("0o").or(rest.strip_prefix("0O")) { (8, r) }
+        else if let Some(r) = rest.strip_prefix("0b").or(rest.strip_prefix("0B")) { (2, r) }
+        else { (10, rest) }
+    } else if (2..=36).contains(&base) {
+        let r = if base == 16 { rest.strip_prefix("0x").or(rest.strip_prefix("0X")).unwrap_or(rest) }
+            else if base == 8 { rest.strip_prefix("0o").or(rest.strip_prefix("0O")).unwrap_or(rest) }
+            else if base == 2 { rest.strip_prefix("0b").or(rest.strip_prefix("0B")).unwrap_or(rest) }
+            else { rest };
+        (base as u32, r)
+    } else { return Err(2); };
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_')
+        || digits.contains("__") { return Err(2); }
+    let clean: String = digits.chars().filter(|&c| c != '_').collect();
+    if clean.is_empty() { return Err(2); }
+    // CPython: leading zeros not allowed with base 0 unless all zeros.
+    if base == 0 && radix == 10 && clean.len() > 1 && clean.starts_with('0')
+        && clean.chars().any(|c| c != '0') { return Err(2); }
+    if !clean.chars().all(|c| c.is_digit(radix)) { return Err(2); }
+    let v = i128::from_str_radix(&clean, radix).map_err(|_| 10)?;
+    let v = sign * v;
+    if v < i64::MIN as i128 || v > i64::MAX as i128 { return Err(10); }
+    Ok(v as i64)
+}
+fn parse_float_str(s: &[u32]) -> R<f64> {
+    let txt: String = s.iter().filter_map(|&c| char::from_u32(c)).collect();
+    if txt.chars().count() != s.len() { return Err(2); }
+    let t = txt.trim();
+    if t.is_empty() || t.starts_with('_') || t.ends_with('_') || t.contains("__") {
+        return Err(2);
+    }
+    let clean: String = t.chars().filter(|&c| c != '_').collect();
+    let low = clean.to_ascii_lowercase();
+    let v = match low.as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" => f64::INFINITY,
+        "-inf" | "-infinity" => f64::NEG_INFINITY,
+        "nan" | "+nan" | "-nan" => f64::NAN,
+        _ => clean.parse::<f64>().map_err(|_| 2)?,
+    };
+    Ok(v)
+}
 // Return-buffer protocol: entry leaks the result Vec via out-params
 // (ptr/len/cap); Python copies the data out, then calls the matching
 // cp_free_* to drop the Vec. No leak, no double-free: ownership moves
@@ -543,7 +635,7 @@ fn slice_assign<T: Clone>(v: &mut Vec<T>, lo: Option<i64>, hi: Option<i64>,
 }
 fn mk_vec<T: Clone>(x: T, n: i64) -> R<Vec<T>> {
     if n <= 0 { return Ok(Vec::new()); }
-    if n > (1i64 << 28) { return Err(1); }
+    if n > (1i64 << 28) { return Err(10); }
     Ok(vec![x; n as usize])
 }
 '''
@@ -718,6 +810,8 @@ class _FnGen:
         self.arg_set = set(self.params)
         self.mutated_lists = self._scan_mutations()
         self.loop_depth = 0
+        self.try_stack = []
+        self.exc_vars = set()
         for p, t in zip(self.params, argtypes):
             self.vars[p] = t
             self.defined.add(p)
@@ -834,21 +928,102 @@ class _FnGen:
     def s_Pass(self, s):
         return [], False
 
+    def _flow_exit(self, kind):
+        """Lines exiting the innermost try closure with flow kind
+        (1 return, 2 break, 3 continue), or None if not crossing a try."""
+        if not self.try_stack:
+            return None
+        ctx = self.try_stack[-1]
+        if kind in (2, 3) and self.loop_depth > ctx["loop_depth"]:
+            return None  # loop is inside the try: normal break/continue
+        return [f"{ctx['flow']} = {kind};", "return Ok(());"]
+
     def s_Break(self, s):
         if not self.loop_depth:
             self.err(s, "break outside loop")
-        return ["break;"], True
+        lines = self._flow_exit(2)
+        return (lines if lines else ["break;"]), True
 
     def s_Continue(self, s):
         if not self.loop_depth:
             self.err(s, "continue outside loop")
-        return ["continue;"], True
+        lines = self._flow_exit(3)
+        return (lines if lines else ["continue;"]), True
+
+    _EXC_CODES = {
+        "OverflowError": 1, "ValueError": 2, "ZeroDivisionError": 3,
+        "IndexError": 4, "RecursionError": 5, "KeyError": 6,
+        "TypeError": 7, "AssertionError": 8, "RuntimeError": 9,
+        "StopIteration": 12, "UnicodeEncodeError": 15,
+        "UnicodeDecodeError": 16, "MemoryError": 1,
+        "ArithmeticError": 3, "LookupError": 4, "Exception": 9,
+        "BaseException": 9,
+    }
+    _EXC_MATCH = {
+        "OverflowError": {1}, "ValueError": {2, 15, 16},
+        "ZeroDivisionError": {3}, "IndexError": {4},
+        "RecursionError": {5}, "KeyError": {6}, "TypeError": {7},
+        "AssertionError": {8}, "RuntimeError": {5, 9},
+        "StopIteration": {12}, "UnicodeEncodeError": {15},
+        "UnicodeDecodeError": {16}, "UnicodeError": {15, 16},
+        "MemoryError": {1}, "ArithmeticError": {1, 3},
+        "LookupError": {4, 6}, "Exception": None, "BaseException": None,
+    }
 
     def s_Raise(self, s):
-        return ["return Err(1);"], True
+        if s.exc is None:
+            if not self.try_stack or not self.try_stack[-1].get("in_handler"):
+                self.err(s, "bare raise outside an except handler")
+            return [f"return Err({self.try_stack[-1]['exc']} as i32);"], True
+        exc = s.exc
+        msg_lines = []
+        if isinstance(exc, ast.Call):
+            if not isinstance(exc.func, ast.Name) or exc.func.id not in self._EXC_CODES:
+                self.err(s, "raise of unsupported exception type")
+            code = self._EXC_CODES[exc.func.id]
+            if len(exc.args) > 1 or exc.keywords:
+                self.err(s, "raise with multiple arguments")
+            if exc.args:
+                mc, mt = self.ex(exc.args[0])
+                if mt == CHAR:
+                    mc = f"vec![{mc}]"
+                elif mt == STR:
+                    mc = f"({mc}).to_vec()"
+                elif mt in (INT, FLOAT, BOOL):
+                    mc = f"str_of_{'i' if mt == INT else 'f' if mt == FLOAT else 'b'}({mc})"
+                else:
+                    self.err(s, "exception message must be a string")
+                self._ensure_excmsg()
+                msg_lines = [f"__excmsg = {mc};"]
+        elif isinstance(exc, ast.Name) and exc.id in self._EXC_CODES:
+            code = self._EXC_CODES[exc.id]
+        else:
+            self.err(s, "raise of unsupported exception")
+        if s.cause is not None:
+            cc, ct = self.ex(s.cause)
+            msg_lines.append(f"let _ = {cc};")
+        return msg_lines + [f"return Err({code});"], True
+
+    def _ensure_excmsg(self):
+        if "__excmsg" not in self.vars:
+            self.vars["__excmsg"] = STR
+            if self.defined is not ALL:
+                self.defined.add("__excmsg")
 
     def s_Assert(self, s):
-        return [f"if !({self.truth(s.test)}) {{ return Err(1); }}"], False
+        lines = []
+        if s.msg is not None:
+            mc, mt = self.ex(s.msg)
+            if mt == CHAR:
+                mc = f"vec![{mc}]"
+            elif mt == STR:
+                mc = f"({mc}).to_vec()"
+            else:
+                self.err(s, "assert message must be a string")
+            self._ensure_excmsg()
+            lines.append(f"if !({self.truth(s.test)}) {{ __excmsg = {mc}; return Err(8); }}")
+            return lines, False
+        return [f"if !({self.truth(s.test)}) {{ return Err(8); }}"], False
 
     def s_Expr(self, s):
         v = s.value
@@ -865,7 +1040,8 @@ class _FnGen:
                 self.ret = NONE
             elif self.ret != NONE:
                 self.err(s, f"function returns both {self.ret} and none")
-            return ["return Ok(());"], True
+            lines = self._flow_exit(1)
+            return (lines if lines else ["return Ok(());"]), True
         if isinstance(s.value, ast.List) or (isinstance(s.value, ast.BinOp)
                 and isinstance(s.value.op, ast.Mult)
                 and (isinstance(s.value.left, ast.List) or isinstance(s.value.right, ast.List))):
@@ -888,6 +1064,15 @@ class _FnGen:
             self.ret = t
         elif self.ret != t:
             self.err(s, f"function returns both {self.ret} and {t}; return one consistent type")
+        if self.try_stack:
+            ctx = self.try_stack[-1]
+            if ctx.get("ret_var") is None:
+                rv = self.fresh("ret")
+                ctx["ret_var"] = rv
+                self.vars[rv] = t
+                if self.defined is not ALL:
+                    self.defined.add(rv)
+            return [f"{ctx['ret_var']} = {c};"] + self._flow_exit(1), True
         return [f"return Ok({c});"], True
 
     def need_defined(self, name, node):
@@ -1334,6 +1519,130 @@ class _FnGen:
         infinite = (isinstance(s.test, ast.Constant) and s.test.value is True
                     and not any(isinstance(n, ast.Break) for n in ast.walk(ast.Module(body=s.body, type_ignores=[]))))
         return out, infinite
+
+    def s_Try(self, s):
+        self._ensure_excmsg()
+        flow = self.fresh("flow")
+        exc = self.fresh("exc")
+        res = self.fresh("res")
+        res2 = self.fresh("res")
+        self.vars[flow] = INT
+        self.vars[exc] = INT
+        if self.defined is not ALL:
+            self.defined.add(flow)
+            self.defined.add(exc)
+        d0 = None if self.defined is ALL else set(self.defined)
+        ctx = {"flow": flow, "exc": exc, "loop_depth": self.loop_depth,
+               "ret_var": None, "in_handler": False}
+        # try body in a closure: `?` propagates Err(code) out of the
+        # closure; return/break/continue crossing the try set flow flags.
+        self.try_stack.append(ctx)
+        body, d_try, body_term = self.block(s.body)
+        self.try_stack.pop()
+        # else body (only on clean completion)
+        self.defined = d_try
+        ctx2 = dict(ctx)
+        self.try_stack.append(ctx2)
+        else_lines, d_else, _ = self.block(s.orelse) if s.orelse else ([], d_try, False)
+        # handlers
+        handler_blocks = []
+        handler_terms = []
+        for h in s.handlers:
+            if h.type is None:
+                match_codes = None
+            elif isinstance(h.type, ast.Name):
+                if h.type.id not in self._EXC_MATCH:
+                    self.err(s, f"except {h.type.id} is not supported")
+                match_codes = self._EXC_MATCH[h.type.id]
+            elif isinstance(h.type, ast.Tuple):
+                match_codes = set()
+                for e in h.type.elts:
+                    if not isinstance(e, ast.Name) or e.id not in self._EXC_MATCH:
+                        self.err(s, "unsupported exception type in except tuple")
+                    m = self._EXC_MATCH[e.id]
+                    if m is None:
+                        match_codes = None
+                        break
+                    match_codes |= m
+            else:
+                self.err(s, "unsupported except type")
+            self.defined = None if d0 is None else set(d0)
+            if h.name:
+                self.declare(s, h.name, INT)
+                self.exc_vars.add(h.name)
+            ctx2["in_handler"] = True
+            hlines, d_h, h_term = self.block(h.body)
+            handler_terms.append(h_term)
+            ctx2["in_handler"] = False
+            if h.name:
+                hlines = [f"{h.name} = {exc};"] + hlines
+            handler_blocks.append((match_codes, hlines))
+        self.try_stack.pop()
+        # share ret_var between ctx/ctx2
+        ret_var = ctx.get("ret_var") or ctx2.get("ret_var")
+        ctx["ret_var"] = ctx2["ret_var"] = ret_var
+        # finally body: outer try context applies
+        self.defined = None if d0 is None else set(d0)
+        fin_lines, d_fin, fin_term = self.block(s.finalbody) if s.finalbody else ([], d0, False)
+        self.defined = d_fin
+        out = [f"{flow} = 0;",
+               f"let {res}: R<()> = (|| -> R<()> {{"]
+        out += ["    " + l for l in body]
+        out += ["    Ok(())", "})();"]
+        # dispatch closure (else / handlers), same flow treatment
+        out.append(f"let {res2}: R<()> = (|| -> R<()> {{")
+        out.append(f"    match {res} {{")
+        out.append(f"        Ok(()) => {{ if {flow} == 0 {{")
+        out += ["            " + l for l in else_lines]
+        out.append("        } Ok(()) }")
+        out.append(f"        Err(__e) => {{ {exc} = __e as i64; "
+                   f"if __excmsg.is_empty() {{ __excmsg = exc_msg({exc}); }}")
+        first = True
+        for match_codes, hlines in handler_blocks:
+            if match_codes is None:
+                cond = "__e != 10"
+            else:
+                cond = " || ".join(f"__e == {c}" for c in sorted(match_codes)) or "false"
+            kw = "if" if first else "else if"
+            first = False
+            out.append(f"            {kw} {cond} {{")
+            out += ["                " + l for l in hlines]
+            out.append("                Ok(())")
+            out.append("            }")
+        if handler_blocks:
+            out.append("            else { Err(__e) }")
+        else:
+            out.append("            Err(__e)")
+        out.append("        }")
+        out.append("    }")
+        out.append("})();")
+        out += fin_lines
+        # propagate unhandled error, then flow actions
+        out.append(f"if let Err(__e) = {res2} {{ return Err(__e); }}")
+        if ret_var is not None:
+            # return through outer try if present
+            saved = self.try_stack
+            if saved:
+                octx = saved[-1]
+                if octx.get("ret_var") is None:
+                    rv = self.fresh("ret")
+                    octx["ret_var"] = rv
+                    self.vars[rv] = self.ret
+                    if self.defined is not ALL:
+                        self.defined.add(rv)
+                out.append(f"if {flow} == 1 {{ {octx['ret_var']} = {ret_var}; "
+                           f"{octx['flow']} = 1; return Ok(()); }}")
+            else:
+                out.append(f"if {flow} == 1 {{ return Ok({ret_var}); }}")
+        # break/continue through outer try or directly
+        for kind, kw in ((2, "break"), (3, "continue")):
+            if self.try_stack and self.loop_depth <= self.try_stack[-1]["loop_depth"]:
+                octx = self.try_stack[-1]
+                out.append(f"if {flow} == {kind} {{ {octx['flow']} = {kind}; return Ok(()); }}")
+            elif self.loop_depth:
+                out.append(f"if {flow} == {kind} {{ {kw}; }}")
+        term = body_term and all(handler_terms) and not s.orelse
+        return out, term
 
     def s_For(self, s):
         if s.orelse:
@@ -2188,11 +2497,16 @@ class _FnGen:
                 return None
             k = self.fresh("v")
             return f"let {k} = {c}; ", f"&{k}[..]"
-        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult)):
-            c, t = self.ex(node)
-            if t != STR:
+        if isinstance(node, (ast.BinOp, ast.Call, ast.IfExp, ast.JoinedStr)):
+            try:
+                c, t = self.ex(node)
+            except Unsupported:
+                return None
+            if t not in (STR, CHAR):
                 return None
             k = self.fresh("v")
+            if t == CHAR:
+                return f"let {k} = vec![{c}]; ", f"&{k}[..]"
             return f"let {k} = {c}; ", f"&{k}[..]"
         return None
 
@@ -2745,6 +3059,13 @@ class _FnGen:
         self.err(n, "round() of non-number")
 
     def b_int(self, n):
+        if len(n.args) == 2:
+            ref = self._str_ref(n.args[0])
+            bc, bt = self.ex(n.args[1])
+            if ref is None or bt != INT:
+                self.err(n, "int(x, base) needs a string and int base")
+            setup, refcode = ref
+            return f"{{ {setup}parse_int_str({refcode}, {bc})? }}", INT
         c, t = self.one(n)
         if t == INT:
             return c, INT
@@ -2752,6 +3073,12 @@ class _FnGen:
             return f"({c} as i64)", INT
         if t == FLOAT:
             return f"f2i(({c}).trunc())?", INT
+        if t in (STR, CHAR):
+            ref = self._str_ref(n.args[0])
+            if ref is not None:
+                setup, refcode = ref
+                return f"{{ {setup}parse_int_str({refcode}, 10)? }}", INT
+            return f"parse_int_str(&[{c}], 10)?", INT
         self.err(n, "int() argument")
 
     def b_float(self, n):
@@ -2760,7 +3087,37 @@ class _FnGen:
             return c, FLOAT
         if t in (INT, BOOL):
             return f"({c} as f64)", FLOAT
+        if t in (STR, CHAR):
+            ref = self._str_ref(n.args[0])
+            if ref is not None:
+                setup, refcode = ref
+                return f"{{ {setup}parse_float_str({refcode})? }}", FLOAT
+            return f"parse_float_str(&[{c}])?", FLOAT
         self.err(n, "float() argument")
+
+    def b_str(self, n):
+        if len(n.args) == 0:
+            return "Vec::new()", STR
+        if len(n.args) != 1:
+            self.err(n, "str() with encoding arguments is not supported")
+        a = n.args[0]
+        if isinstance(a, ast.Name) and a.id in self.exc_vars:
+            self._ensure_excmsg()
+            return "__excmsg.clone()", STR
+        c, t = self.ex(a)
+        if t == STR:
+            return f"({c}).to_vec()", STR
+        if t == CHAR:
+            return f"vec![{c}]", STR
+        if t == INT:
+            return f"str_of_i({c})", STR
+        if t == FLOAT:
+            return f"str_of_f({c})", STR
+        if t == BOOL:
+            return f"str_of_b({c})", STR
+        if t == NONE:
+            return 'vec![78u32, 111u32, 110u32, 101u32]', STR
+        self.err(n, f"str() of {t} is not supported")
 
     def b_bool(self, n):
         if len(n.args) != 1:

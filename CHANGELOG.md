@@ -10,6 +10,11 @@
   container passed twice, and array/numpy mutation, run in Python.
 - Returning dicts, local dicts and dict literals, dict
   pop/setdefault/update/clear/copy, list/dict comprehensions.
+- `try`/`except`/`else`/`finally` with native handlers (error codes map
+  to exception types incl. hierarchy matching), `raise` with message,
+  bare re-raise, `assert` with message, `str(e)` in handlers.
+  Uncaught errors re-run in Python for the genuine exception/message.
+- `str(x)`, `int(str[, base])`, `float(str)` with CPython parsing rules.
 
 ## 1.0.0 — 2026-12-16
 

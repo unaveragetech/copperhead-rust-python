@@ -354,7 +354,6 @@ def test_strict_raises():
 
 
 @pytest.mark.parametrize("src, args", [
-    ("def f(x):\n    try:\n        return 1 // x\n    except ZeroDivisionError:\n        return 0\n", (0,)),
     ("def f(x):\n    with open(__file__) as fh:\n        return 1\n", (0,)),
     ("def f(x):\n    return isinstance(x, str)\n", (1,)),
     ("def f(x):\n    return x and 5\n", (3,)),

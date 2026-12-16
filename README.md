@@ -99,8 +99,8 @@ Introspection: `f.explain(*args)` (why is it / isn't it compiled), `f.rust_sourc
 
 | Compiles natively | Falls back to Python (with one warning) |
 |---|---|
-| `int` / `float` / `bool` scalars | classes, `try`/`except` |
-| `list[int]`, `list[float]`, `array.array`, 1-D numpy arrays (read-only) | `try`/`except`, `print`, I/O |
+| `int` / `float` / `bool` scalars | classes |
+| `list[int]`, `list[float]`, `list[str]`, `array.array`, 1-D numpy arrays | `print`, I/O |
 | `if` / `while` / `for … in range()` / `for x in list`, `break` / `continue` | `isinstance`, generators, `with` |
 | `enumerate(xs[, start])`, `zip(xs, ys)`, list/dict comprehensions | aliasing assignment `a = b` for lists/dicts (use `.copy()`) |
 | local lists (`[0] * n`, `append`, indexing), tuple swaps | anything not reproducible exactly |
@@ -115,7 +115,7 @@ Introspection: `f.explain(*args)` (why is it / isn't it compiled), `f.rust_sourc
 | `round(x)` (half-to-even), `q, r = divmod(a, b)` | `round(x, ndigits)` |
 | `int()`, `float()`, `bool()`, `math.*` (sqrt, sin, cos, exp, log, floor, ceil, …) | |
 | calls to other functions in the same module, recursion included | |
-| `raise` / `assert` (re-run in Python for the real exception) | |
+| `try`/`except`/`else`/`finally`, `raise` (with message), bare re-raise, `assert` — handlers run natively; uncaught errors re-run in Python for the genuine exception | user-defined exception classes |
 
 Functions must not do I/O; list/dict argument mutation is supported via copy-back (identity preserved, snapshot/restore if the native call errors and Python re-runs). Dict lookup is a
 linear scan for small dicts; above 64 entries the compiled function builds
