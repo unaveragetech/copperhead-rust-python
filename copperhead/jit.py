@@ -536,6 +536,29 @@ class _FnGen:
         lines: List[str] = []
         if len(s.targets) == 1 and isinstance(s.targets[0], ast.Tuple):
             tgt = s.targets[0]
+            if (isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Name)
+                    and s.value.func.id == "divmod" and len(s.value.args) == 2
+                    and not s.value.keywords and len(tgt.elts) == 2
+                    and all(isinstance(e, ast.Name) for e in tgt.elts)):
+                ac, at = self.ex(s.value.args[0])
+                bc, bt = self.ex(s.value.args[1])
+                if at == INT and bt == INT:
+                    q, r = self.fresh("q"), self.fresh("r")
+                    lines = [f"let {q} = fdiv_i({ac}, {bc})?;",
+                             f"let {r} = mod_i({ac}, {bc})?;"]
+                    typ = INT
+                elif at in (INT, FLOAT) and bt in (INT, FLOAT):
+                    a2 = f"({ac} as f64)" if at == INT else ac
+                    b2 = f"({bc} as f64)" if bt == INT else bc
+                    q, r = self.fresh("q"), self.fresh("r")
+                    lines = [f"let ({q}, {r}) = divmod_f({a2}, {b2})?;"]
+                    typ = FLOAT
+                else:
+                    self.err(s, "divmod() needs numbers")
+                for e, k in zip(tgt.elts, (q, r)):
+                    self.declare(s, e.id, typ)
+                    lines.append(f"{e.id} = {k};")
+                return lines, False
             if not isinstance(s.value, ast.Tuple) or len(s.value.elts) != len(tgt.elts) \
                     or not all(isinstance(e, ast.Name) for e in tgt.elts):
                 self.err(s, "only `a, b = x, y` tuple assignment is supported")
@@ -616,6 +639,8 @@ class _FnGen:
     def s_For(self, s):
         if s.orelse:
             self.err(s, "for/else")
+        if isinstance(s.target, ast.Tuple):
+            return self._for_pair(s)
         if not isinstance(s.target, ast.Name):
             self.err(s, "for-loop target must be a simple name")
         it = s.iter
@@ -665,6 +690,68 @@ class _FnGen:
             out = [f"for {k} in 0..{lst}.len() {{", f"    {tgt} = {lst}[{k}];"] + ["    " + l for l in body] + ["}"]
             return out, False
         self.err(s, "for loops must iterate over range(...) or a list variable")
+
+    def _for_pair(self, s):
+        """for i, x in enumerate(xs[, start]) / for x, y in zip(xs, ys)."""
+        if len(s.target.elts) != 2 or not all(isinstance(e, ast.Name) for e in s.target.elts):
+            self.err(s, "for-loop tuple target must be two names")
+        t1, t2 = s.target.elts[0].id, s.target.elts[1].id
+        it = s.iter
+        if not (isinstance(it, ast.Call) and isinstance(it.func, ast.Name)
+                and it.func.id in ("enumerate", "zip") and not it.keywords):
+            self.err(s, "tuple for-loops must iterate over enumerate(...) or zip(...)")
+        kind = it.func.id
+        lists = []
+        start_code = "0i64"
+        if kind == "enumerate":
+            if not 1 <= len(it.args) <= 2:
+                self.err(s, "enumerate() takes a list and optional start")
+            lists = [it.args[0]]
+            if len(it.args) == 2:
+                sc, st = self.ex(it.args[1])
+                if st != INT:
+                    self.err(s, "enumerate() start must be int")
+                start_code = sc
+        else:
+            if len(it.args) != 2:
+                self.err(s, "zip() takes exactly two lists")
+            lists = list(it.args)
+        names = []
+        for a in lists:
+            if not (isinstance(a, ast.Name) and self.vars.get(a.id) in ELEM):
+                self.err(s, f"{kind}() arguments must be list variables")
+            self.need_defined(a.id, s)
+            if a.id in self.mutated_lists and a.id not in self.arg_set:
+                self.err(s, f"list '{a.id}' is mutated; iterating a list that changes is not supported")
+            names.append(a.id)
+        d0 = set(self.defined) if self.defined is not ALL else ALL
+        if kind == "enumerate":
+            self.declare(s, t1, INT)
+            self.declare(s, t2, ELEM[self.vars[names[0]]])
+        else:
+            self.declare(s, t1, ELEM[self.vars[names[0]]])
+            self.declare(s, t2, ELEM[self.vars[names[1]]])
+        self.loop_depth += 1
+        body, _, _ = self.block(s.body)
+        self.loop_depth -= 1
+        self.defined = d0
+        k, n = self.fresh("k"), self.fresh("n")
+        if kind == "enumerate":
+            head = [f"{{ let mut {k}: i64 = 0; let {n} = {names[0]}.len() as i64;",
+                    f"while {k} < {n} {{",
+                    f"    {t1} = ck(({start_code}).checked_add({k}))?;",
+                    f"    {t2} = {names[0]}[{k} as usize];",
+                    f"    {k} += 1;"]
+            tail = ["}", "}"]
+        else:
+            head = [f"{{ let mut {k}: usize = 0;",
+                    f"let {n} = std::cmp::min({names[0]}.len(), {names[1]}.len());",
+                    f"while {k} < {n} {{",
+                    f"    {t1} = {names[0]}[{k}];",
+                    f"    {t2} = {names[1]}[{k}];",
+                    f"    {k} += 1;"]
+            tail = ["}", "}"]
+        return head + ["    " + l for l in body] + tail, False
 
     # ---- expressions --------------------------------------------------------
     def truth(self, node) -> str:
@@ -924,8 +1011,19 @@ class _FnGen:
         return self.ex(n.args[0])
 
     def _minmax(self, n, name):
+        if len(n.args) == 1 and isinstance(n.args[0], ast.Name) \
+                and self.vars.get(n.args[0].id) in ELEM:
+            lst = n.args[0].id
+            self.need_defined(lst, n)
+            et = ELEM[self.vars[lst]]
+            cmp = "<" if name == "min" else ">"
+            v, x = self.fresh("v"), self.fresh("x")
+            return (f"{{ if {lst}.is_empty() {{ return Err(2); }} "
+                    f"let mut {v} = {lst}[0]; "
+                    f"for &{x} in &{lst}[1..] {{ if {x} {cmp} {v} {{ {v} = {x}; }} }} "
+                    f"{v} }}"), et
         if len(n.args) < 2:
-            self.err(n, f"{name}() with a single iterable is not supported")
+            self.err(n, f"{name}() needs two or more arguments, or one list")
         items = [self.ex(a) for a in n.args]
         t = items[0][1]
         if t not in (INT, FLOAT) or any(x[1] != t for x in items):
@@ -942,6 +1040,17 @@ class _FnGen:
 
     def b_max(self, n):
         return self._minmax(n, "max")
+
+    def b_round(self, n):
+        if len(n.args) != 1:
+            self.err(n, "round() with ndigits uses decimal rounding and is not supported")
+        c, t = self.ex(n.args[0])
+        if t == INT:
+            return c, INT
+        if t == FLOAT:
+            # Rust round_ties_even == Python round() half-to-even.
+            return f"f2i(({c}).round_ties_even())?", INT
+        self.err(n, "round() of non-number")
 
     def b_int(self, n):
         c, t = self.one(n)
