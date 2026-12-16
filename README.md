@@ -101,7 +101,7 @@ Introspection: `f.explain(*args)` (why is it / isn't it compiled), `f.rust_sourc
 |---|---|
 | `int` / `float` / `bool` scalars | classes |
 | `list[int]`, `list[float]`, `list[str]`, `array.array`, 1-D numpy arrays | `print`, I/O |
-| `if` / `while` / `for … in range()` / `for x in list`, `break` / `continue` | `isinstance`, generators (materialised on first `next()`), `with` |
+| `if` / `while` / `for … in range()` / `for x in list`, `break` / `continue`, generators (`yield`/`yield from`, materialised on first `next()`; infinite and `x = yield` fall back) | `isinstance`, `with` |
 | `enumerate(xs[, start])`, `zip(xs, ys)`, list/dict comprehensions | aliasing assignment `a = b` for lists/dicts (use `.copy()`) |
 | local lists (`[0] * n`, `append`, indexing), tuple swaps | anything not reproducible exactly |
 | tuples of scalars: return, index, unpack, arguments | nested tuples / tuples of lists |
