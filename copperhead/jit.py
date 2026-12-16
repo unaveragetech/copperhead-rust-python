@@ -269,35 +269,105 @@ fn str_contains(hay: &[u32], needle: &[u32]) -> bool {
     if needle.len() > hay.len() { return false; }
     hay.windows(needle.len()).any(|w| w == needle)
 }
-// Dicts cross as parallel key/value arrays in insertion order; lookup is
-// a linear scan (correctness first -- O(n) per lookup, documented).
-fn dict_get_i<T: Copy>(keys: &[i64], vals: &[T], k: i64) -> R<T> {
-    for i in 0..keys.len() { if keys[i] == k { return Ok(vals[i]); } }
-    Err(4)
+// Dicts cross as parallel key/value arrays in insertion order (iteration
+// uses the arrays, so order is unchanged). Lookup: linear scan for small
+// dicts; for >64 entries the function entry builds an open-addressing
+// hash index once (O(n) build, O(1) average lookup) -- wins when a call
+// does many lookups, which is the hot-loop case. Slots store index+1.
+const DICT_HASH_MIN: usize = 64;
+fn fx_mix(mut h: u64, x: u64) -> u64 {
+    h = (h.rotate_left(5) ^ x).wrapping_mul(0x517cc1b727220a95);
+    h
 }
-fn dict_get_or_i<T: Copy>(keys: &[i64], vals: &[T], k: i64, d: T) -> T {
-    for i in 0..keys.len() { if keys[i] == k { return vals[i]; } }
-    d
+fn dict_index_i(keys: &[i64]) -> Vec<u32> {
+    if keys.len() <= DICT_HASH_MIN { return Vec::new(); }
+    let cap = (keys.len() * 2).next_power_of_two();
+    let mask = cap - 1;
+    let mut t = vec![0u32; cap];
+    for (i, &k) in keys.iter().enumerate() {
+        let mut h = (fx_mix(0, k as u64) as usize) & mask;
+        while t[h] != 0 { h = (h + 1) & mask; }
+        t[h] = (i + 1) as u32;
+    }
+    t
 }
-fn dict_contains_i(keys: &[i64], k: i64) -> bool { keys.iter().any(|&x| x == k) }
-fn dict_contains_f_in_i(keys: &[i64], x: f64) -> bool {
+fn dict_find_i(idx: &[u32], keys: &[i64], k: i64) -> Option<usize> {
+    if idx.is_empty() {
+        return keys.iter().position(|&x| x == k);
+    }
+    let mask = idx.len() - 1;
+    let mut h = (fx_mix(0, k as u64) as usize) & mask;
+    loop {
+        let s = idx[h];
+        if s == 0 { return None; }
+        let i = (s - 1) as usize;
+        if keys[i] == k { return Some(i); }
+        h = (h + 1) & mask;
+    }
+}
+fn dict_get_i<T: Copy>(idx: &[u32], keys: &[i64], vals: &[T], k: i64) -> R<T> {
+    match dict_find_i(idx, keys, k) { Some(i) => Ok(vals[i]), None => Err(4) }
+}
+fn dict_get_or_i<T: Copy>(idx: &[u32], keys: &[i64], vals: &[T], k: i64, d: T) -> T {
+    match dict_find_i(idx, keys, k) { Some(i) => vals[i], None => d }
+}
+fn dict_contains_i(idx: &[u32], keys: &[i64], k: i64) -> bool {
+    dict_find_i(idx, keys, k).is_some()
+}
+fn dict_contains_f_in_i(idx: &[u32], keys: &[i64], x: f64) -> bool {
     // 1.0 in {1: ...} is True in CPython; NaN is never equal to an int key.
-    keys.iter().any(|&y| eq_i_f(y, x))
+    if x.is_finite() && x.fract() == 0.0
+        && x >= -9223372036854775808.0 && x < 9223372036854775808.0 {
+        dict_find_i(idx, keys, x as i64).is_some()
+    } else { false }
 }
 // Str keys: flattened code points + offsets (off.len() == nkeys + 1).
 fn dict_key_str<'a>(kd: &'a [u32], ko: &[i64], i: usize) -> &'a [u32] {
     &kd[ko[i] as usize..ko[i + 1] as usize]
 }
-fn dict_get_str<T: Copy>(kd: &[u32], ko: &[i64], vals: &[T], k: &[u32]) -> R<T> {
-    for i in 0..vals.len() { if dict_key_str(kd, ko, i) == k { return Ok(vals[i]); } }
-    Err(4)
+fn dict_hash_str(k: &[u32]) -> u64 {
+    let mut h = fx_mix(0, k.len() as u64);
+    for &c in k { h = fx_mix(h, c as u64); }
+    h
 }
-fn dict_get_or_str<T: Copy>(kd: &[u32], ko: &[i64], vals: &[T], k: &[u32], d: T) -> T {
-    for i in 0..vals.len() { if dict_key_str(kd, ko, i) == k { return vals[i]; } }
-    d
+fn dict_index_str(kd: &[u32], ko: &[i64], n: usize) -> Vec<u32> {
+    if n <= DICT_HASH_MIN { return Vec::new(); }
+    let cap = (n * 2).next_power_of_two();
+    let mask = cap - 1;
+    let mut t = vec![0u32; cap];
+    for i in 0..n {
+        let mut h = (dict_hash_str(dict_key_str(kd, ko, i)) as usize) & mask;
+        while t[h] != 0 { h = (h + 1) & mask; }
+        t[h] = (i + 1) as u32;
+    }
+    t
 }
-fn dict_contains_str(kd: &[u32], ko: &[i64], k: &[u32]) -> bool {
-    (0..ko.len() - 1).any(|i| dict_key_str(kd, ko, i) == k)
+fn dict_find_str(idx: &[u32], kd: &[u32], ko: &[i64], n: usize, k: &[u32]) -> Option<usize> {
+    if idx.is_empty() {
+        return (0..n).find(|&i| dict_key_str(kd, ko, i) == k);
+    }
+    let mask = idx.len() - 1;
+    let mut h = (dict_hash_str(k) as usize) & mask;
+    loop {
+        let s = idx[h];
+        if s == 0 { return None; }
+        let i = (s - 1) as usize;
+        if dict_key_str(kd, ko, i) == k { return Some(i); }
+        h = (h + 1) & mask;
+    }
+}
+fn dict_get_str<T: Copy>(idx: &[u32], kd: &[u32], ko: &[i64], vals: &[T], k: &[u32]) -> R<T> {
+    match dict_find_str(idx, kd, ko, vals.len(), k) {
+        Some(i) => Ok(vals[i]), None => Err(4)
+    }
+}
+fn dict_get_or_str<T: Copy>(idx: &[u32], kd: &[u32], ko: &[i64], vals: &[T], k: &[u32], d: T) -> T {
+    match dict_find_str(idx, kd, ko, vals.len(), k) {
+        Some(i) => vals[i], None => d
+    }
+}
+fn dict_contains_str(idx: &[u32], kd: &[u32], ko: &[i64], k: &[u32]) -> bool {
+    dict_find_str(idx, kd, ko, ko.len() - 1, k).is_some()
 }
 // Return-buffer protocol: entry leaks the result Vec via out-params
 // (ptr/len/cap); Python copies the data out, then calls the matching
@@ -549,6 +619,13 @@ class _FnGen:
             else:
                 init = {INT: "0", FLOAT: "0.0", BOOL: "false", CHAR: "0"}.get(t, "Vec::new()")
             decls.append(f"    let mut {v}: {_rs(t)} = {init};")
+        for p, t in zip(self.params, self.argtypes):
+            if _is_dict(t):
+                k, v = _dict_kv(t)
+                if k == INT:
+                    decls.append(f"    let {p}_idx: Vec<u32> = dict_index_i({p}_k);")
+                else:
+                    decls.append(f"    let {p}_idx: Vec<u32> = dict_index_str({p}_kd, {p}_ko, {p}_v.len());")
         head = f"fn {self.unit.name}({', '.join(sig)}) -> R<{_rs(self.ret)}> {{\n"
         if not self.unit.leaf:
             head += f"    if __d > {MAX_DEPTH} {{ return Err(5); }}\n"
@@ -1338,11 +1415,11 @@ class _FnGen:
                 else:
                     nc, nt = self.ex(needle_node)
                 if nt == BOOL:
-                    return f"dict_contains_i({nm}_k, {nc} as i64)"
+                    return f"dict_contains_i(&{nm}_idx, {nm}_k, {nc} as i64)"
                 if nt == INT:
-                    return f"dict_contains_i({nm}_k, {nc})"
+                    return f"dict_contains_i(&{nm}_idx, {nm}_k, {nc})"
                 if nt == FLOAT:
-                    return f"dict_contains_f_in_i({nm}_k, {nc})"
+                    return f"dict_contains_f_in_i(&{nm}_idx, {nm}_k, {nc})"
                 if nt in (STR, CHAR):
                     return f"{{ let _ = {nc}; false }}"
                 self.err(n, f"membership needle {nt} in dict")
@@ -1350,18 +1427,18 @@ class _FnGen:
             if needle is not None:
                 nc, nt = needle
                 if nt == CHAR:
-                    return f"dict_contains_str({nm}_kd, {nm}_ko, &[{nc}])"
+                    return f"dict_contains_str(&{nm}_idx, {nm}_kd, {nm}_ko, &[{nc}])"
                 if nt == STR:
-                    return f"dict_contains_str({nm}_kd, {nm}_ko, &{nc}[..])"
+                    return f"dict_contains_str(&{nm}_idx, {nm}_kd, {nm}_ko, &{nc}[..])"
                 return f"{{ let _ = {nc}; false }}"
             nref = self._str_ref(needle_node)
             if nref is not None:
                 nsetup, nrefcode = nref
-                part = f"dict_contains_str({nm}_kd, {nm}_ko, {nrefcode})"
+                part = f"dict_contains_str(&{nm}_idx, {nm}_kd, {nm}_ko, {nrefcode})"
                 return f"{{ {nsetup}{part} }}" if nsetup else part
             nc, nt = self.ex(needle_node)
             if nt == CHAR:
-                return f"dict_contains_str({nm}_kd, {nm}_ko, &[{nc}])"
+                return f"dict_contains_str(&{nm}_idx, {nm}_kd, {nm}_ko, &[{nc}])"
             return f"{{ let _ = {nc}; false }}"
         ref = self._list_ref(hay_node)
         if ref is None:
@@ -1618,18 +1695,18 @@ class _FnGen:
                     k = self.fresh("k")
                     return (f"{{ let {k} = {kc}; if {k}.fract() == 0.0 && {k} >= -9223372036854775808.0 "
                             f"&& {k} < 9223372036854775808.0 "
-                            f"{{ dict_get_i({dnm}_k, {dnm}_v, {k} as i64)? }} else {{ return Err(4); }} }}"), vt
+                            f"{{ dict_get_i(&{dnm}_idx, {dnm}_k, {dnm}_v, {k} as i64)? }} else {{ return Err(4); }} }}"), vt
                 elif kty != INT:
                     self.err(n, f"dict key must be int, not {kty}")
-                return f"dict_get_i({dnm}_k, {dnm}_v, {kc})?", vt
+                return f"dict_get_i(&{dnm}_idx, {dnm}_k, {dnm}_v, {kc})?", vt
             ref = self._str_ref(n.slice)
             if ref is not None:
                 setup, refcode = ref
-                part = f"dict_get_str({dnm}_kd, {dnm}_ko, {dnm}_v, {refcode})?"
+                part = f"dict_get_str(&{dnm}_idx, {dnm}_kd, {dnm}_ko, {dnm}_v, {refcode})?"
                 return (f"{{ {setup}{part} }}" if setup else part), vt
             kc, kty = self.ex(n.slice)
             if kty == CHAR:
-                return f"dict_get_str({dnm}_kd, {dnm}_ko, {dnm}_v, &[{kc}])?", vt
+                return f"dict_get_str(&{dnm}_idx, {dnm}_kd, {dnm}_ko, {dnm}_v, &[{kc}])?", vt
             self.err(n, f"dict key must be str, not {kty}")
         # String index / slice
         sref = self._str_ref(n.value)
@@ -1738,18 +1815,18 @@ class _FnGen:
                     k = self.fresh("k")
                     return (f"{{ let {k} = {kc}; if {k}.fract() == 0.0 && {k} >= -9223372036854775808.0 "
                             f"&& {k} < 9223372036854775808.0 "
-                            f"{{ dict_get_or_i({nm}_k, {nm}_v, {k} as i64, {dc}) }} else {{ {dc} }} }}"), vt
+                            f"{{ dict_get_or_i(&{nm}_idx, {nm}_k, {nm}_v, {k} as i64, {dc}) }} else {{ {dc} }} }}"), vt
                 elif kty != INT:
                     self.err(n, f"dict key must be int, not {kty}")
-                return f"dict_get_or_i({nm}_k, {nm}_v, {kc}, {dc})", vt
+                return f"dict_get_or_i(&{nm}_idx, {nm}_k, {nm}_v, {kc}, {dc})", vt
             ref = self._str_ref(n.args[0])
             if ref is not None:
                 setup, refcode = ref
-                part = f"dict_get_or_str({nm}_kd, {nm}_ko, {nm}_v, {refcode}, {dc})"
+                part = f"dict_get_or_str(&{nm}_idx, {nm}_kd, {nm}_ko, {nm}_v, {refcode}, {dc})"
                 return (f"{{ {setup}{part} }}" if setup else part), vt
             kc, kty = self.ex(n.args[0])
             if kty == CHAR:
-                return f"dict_get_or_str({nm}_kd, {nm}_ko, {nm}_v, &[{kc}], {dc})", vt
+                return f"dict_get_or_str(&{nm}_idx, {nm}_kd, {nm}_ko, {nm}_v, &[{kc}], {dc})", vt
             self.err(n, f"dict key must be str, not {kty}")
         # str methods
         if f.attr in ("startswith", "endswith", "find", "count", "index"):

@@ -339,3 +339,62 @@ def test_chain_and_augassign():
     check(chain_cmp, lambda s: 1 if "a" < s < "c" else 0, "b")
     check(chain_cmp, lambda s: 1 if "a" < s < "c" else 0, "z")
     check(aug_str, lambda s: len((s + "!") * 2), "ab")
+
+
+# ── Large dicts: hash-index path (>64 entries) ──────────────────────────────
+@cp.jit
+def big_total(d, ks):
+    s = 0
+    for k in ks:
+        s += d[k]
+    return s
+
+
+@cp.jit
+def big_probe(d, k):
+    return d.get(k, -1)
+
+
+@cp.jit
+def big_has(d, k):
+    return k in d
+
+
+@cp.jit
+def big_has_f(d, k):
+    return k in d
+
+
+@cp.jit
+def big_str_total(d, n):
+    s = 0
+    for i in range(n):
+        s += d.get("key9999", 0)
+        s += d.get("missing", 1)
+    return s
+
+
+def test_large_dict_hash_path():
+    d = {i * 7 % 100003: i for i in range(10000)}
+    ks = [k for k in ((i * 13) % 100003 for i in range(20000)) if k in d]
+    assert big_total(d, ks) == sum(d[k] for k in ks)
+    assert big_probe(d, 7) == d[7]
+    assert big_probe(d, 999999) == -1
+    assert big_has(d, 7) is True
+    assert big_has(d, 999999) is False
+    # float/bool needles still hit int keys exactly on the hash path
+    assert big_has_f(d, 7.0) is True
+    assert big_has_f(d, 7.5) is False
+    assert big_has_f(d, float("nan")) is False
+    # threshold boundary: 64 (linear) and 65 (hash) agree
+    for n in (64, 65, 66):
+        dd = {i: i * 2 for i in range(n)}
+        assert big_total(dd, list(range(n))) == sum(dd.values())
+        assert big_probe(dd, n + 5) == -1
+
+
+def test_large_str_dict_hash_path():
+    d = {f"key{i}": i for i in range(10000)}
+    assert big_str_total(d, 100) == 100 * (9999 + 1)
+    dd = {f"k{i}": i for i in range(65)}
+    assert big_str_total({**dd, "key9999": 5}, 3) == 3 * (5 + 1)

@@ -18,7 +18,8 @@
 - Dicts: `dict[int, int|float]` and `dict[str, int|float]` arguments —
   `d[k]` (missing key re-runs for the genuine `KeyError`), `d.get(k,
   default)`, `k in d`, `len`, and iteration over keys/`keys()`/`values()`/
-  `items()` in insertion order. Lookup is a linear scan. Mutating a dict
+  `items()` in insertion order. Lookup is a linear scan up to 64 entries,
+  then an entry-built hash index (O(1) average). Mutating a dict
   argument and empty dicts fall back.
 - Tuples of scalars as values: multi-value returns, constant and runtime
   indexing, unpacking call results and tuple variables, tuple arguments.

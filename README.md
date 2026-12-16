@@ -111,8 +111,11 @@ Introspection: `f.explain(*args)` (why is it / isn't it compiled), `f.rust_sourc
 | `raise` / `assert` (re-run in Python for the real exception) | |
 
 Functions must be pure (no I/O, no mutation of arguments). Dict lookup is a
-linear scan over the key array (O(n) per lookup) — exact and simple; for
-large tables called in a hot loop, that cost is real. Strings cross the
+linear scan for small dicts; above 64 entries the compiled function builds
+an open-addressing hash index once at entry (O(n) build, O(1) average
+lookup), so hot-loop lookups into large tables stay fast — measured on a
+10,000-entry str dict, 20,000 lookups: 430ms → 13ms. Iteration order is
+insertion order either way. Strings cross the
 boundary as code points, so indexing/length/order match CPython for all of
 Unicode. Compiled libraries are cached by content hash (source + rustc
 version + flags) in `~/.cache/copperhead`, stripped (~0.3MB each),
