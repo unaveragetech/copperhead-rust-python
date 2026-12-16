@@ -32,13 +32,14 @@ code path is byte-for-byte unchanged.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import math
 import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-OPTIMIZER_VERSION = "2"
+OPTIMIZER_VERSION = "3"
 
 MIN_I64 = -(2 ** 63)
 MAX_I64 = 2 ** 63 - 1
@@ -2569,13 +2570,221 @@ def differential_check(reference: Callable, candidate: Callable,
     return mismatches
 
 
-def probe_inputs(sample: Sequence) -> List[Tuple]:
+# Magic-constant probing: branches guarded by a literal the sample does
+# not hit (``if x == 12345:``) were unreachable by sample-derived probes.
+# The constants are right there in the AST, so extract them and aim
+# probes at them.  Bounded: at most _MAGIC_PROBE_CAP magic probes, and
+# int constants beyond _MAGIC_INT_CAP are skipped (a probe must not turn
+# verification into a billion-iteration loop; the caller's timeout is
+# the backstop, this cap keeps it from firing spuriously).
+_MAGIC_PROBE_CAP = 16
+_MAGIC_INT_CAP = 2_000_000
+
+
+def _const_value(node):
+    """Literal value of an AST node, or None if not a plain literal.
+    bool is returned as bool (checked before int)."""
+    if isinstance(node, ast.Constant):
+        if type(node.value) in (bool, int, float, str):
+            return node.value
+        return None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        v = _const_value(node.operand)
+        if type(v) in (int, float):
+            return -v if isinstance(node.op, ast.USub) else v
+    return None
+
+
+def _linear_param(node, params):
+    """(param_index, a, b) if node is a*x + b for a parameter x with
+    small integer a != 0, else None.  Covers x, -x, x +/- c, c - x,
+    c * x, x * c -- enough to solve comparison boundaries exactly."""
+    if isinstance(node, ast.Name) and node.id in params:
+        return (params.index(node.id), 1, 0)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        inner = _linear_param(node.operand, params)
+        if inner is not None:
+            i, a, b = inner
+            return (i, -a, -b)
+        return None
+    if isinstance(node, ast.BinOp):
+        left = _linear_param(node.left, params)
+        right = _linear_param(node.right, params)
+        lc, rc = _const_value(node.left), _const_value(node.right)
+        if isinstance(node.op, ast.Add):
+            if left is not None and type(rc) in (int, float):
+                return (left[0], left[1], left[2] + rc)
+            if right is not None and type(lc) in (int, float):
+                return (right[0], right[1], right[2] + lc)
+        elif isinstance(node.op, ast.Sub):
+            if left is not None and type(rc) in (int, float):
+                return (left[0], left[1], left[2] - rc)
+            if right is not None and type(lc) in (int, float):
+                return (right[0], -right[1], lc - right[2])
+        elif isinstance(node.op, ast.Mult):
+            if left is not None and type(rc) is int and rc != 0 \
+                    and abs(rc) <= 1000:
+                return (left[0], left[1] * rc, left[2] * rc)
+            if right is not None and type(lc) is int and lc != 0 \
+                    and abs(lc) <= 1000:
+                return (right[0], right[1] * lc, right[2] * lc)
+    return None
+
+
+def _solve_boundary(lin, const):
+    """Parameter values putting a*x + b exactly on const (and, for
+    inexact int division, the two bracketing ints)."""
+    _i, a, b = lin
+    if type(const) is bool:
+        return [const] if a == 1 and b == 0 else []
+    if type(const) is str:
+        return [const] if a == 1 and b == 0 else []
+    if type(const) not in (int, float):
+        return []
+    x = (const - b) / a
+    if type(const) is float or type(b) is float:
+        return [x] if math.isfinite(x) else []
+    if type(const) is int and type(b) is int and (const - b) % a == 0:
+        return [(const - b) // a]
+    if not math.isfinite(x):
+        return []
+    if float(x).is_integer() and abs(x) <= _MAGIC_INT_CAP:
+        return [x]
+    lo = math.floor(x)
+    return [lo, lo + 1] if abs(lo) <= _MAGIC_INT_CAP else [x]
+
+
+def extract_magic_constants(tree, params) -> Dict[int, list]:
+    """Comparison constants from a function AST, mapped to the
+    parameter index they guard: {index: [values...]}.
+
+    Handles ==/!=/</<=/>/>= against a parameter or a linear expression
+    in one (x + 1 == 12345 solves to x = 12344), ``in``/``not in``
+    literal collections, match-case literal patterns, and element
+    comparisons xs[k] == c for small literal k (returned under the
+    container parameter as (position, value) tuples).  Constants
+    computed at runtime (globals, calls, arithmetic on two variables)
+    are not visible here -- that remains a documented limit."""
+    params = list(params)
+    found: Dict[int, list] = {}
+
+    def record(idx, value):
+        bucket = found.setdefault(idx, [])
+        if value not in bucket:
+            bucket.append(value)
+
+    def record_pair(expr, const_node):
+        const = _const_value(const_node)
+        if const is None:
+            return
+        lin = _linear_param(expr, params)
+        if lin is not None:
+            for v in _solve_boundary(lin, const):
+                record(lin[0], v)
+            return
+        # xs[k] == c / tup[k] == c with small literal k.
+        if isinstance(expr, ast.Subscript) \
+                and isinstance(expr.value, ast.Name) \
+                and expr.value.id in params:
+            pos = _const_value(expr.slice)
+            if type(pos) is int and 0 <= pos < 64:
+                record(params.index(expr.value.id), (pos, const))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            operands = [node.left] + list(node.comparators)
+            for op, left, right in zip(node.ops, operands, operands[1:]):
+                if isinstance(op, (ast.In, ast.NotIn)):
+                    if isinstance(right, (ast.Tuple, ast.List, ast.Set)):
+                        for elt in right.elts:
+                            record_pair(left, elt)
+                    continue
+                record_pair(left, right)
+                record_pair(right, left)
+        elif isinstance(node, ast.Match):
+            lin = _linear_param(node.subject, params)
+            if lin is None:
+                continue
+            for case in node.cases:
+                patterns = [case.pattern]
+                if isinstance(case.pattern, ast.MatchOr):
+                    patterns = list(case.pattern.patterns)
+                for pat in patterns:
+                    if isinstance(pat, ast.MatchValue):
+                        const = _const_value(pat.value)
+                        if const is not None:
+                            for v in _solve_boundary(lin, const):
+                                record(lin[0], v)
+    return found
+
+
+def _magic_variants(sample_value, values):
+    """Probe replacements for one argument hitting its magic values:
+    exact value first, then neighbours (int +/-1, float nextafter)
+    so both sides of an inequality boundary are exercised.  Values
+    whose type cannot match the sample argument are skipped."""
+    out = []
+    for v in values:
+        if isinstance(v, tuple):  # (position, element value)
+            pos, elem = v
+            if type(sample_value) in (list, tuple) \
+                    and pos < len(sample_value) \
+                    and type(sample_value[pos]) is type(elem) \
+                    or (type(sample_value) in (list, tuple)
+                        and pos < len(sample_value)
+                        and type(sample_value[pos]) in (int, float)
+                        and type(elem) in (int, float)
+                        and type(sample_value[pos]) is not bool
+                        and type(elem) is not bool):
+                for e in _magic_variants(sample_value[pos], [elem]):
+                    variant = list(sample_value)
+                    variant[pos] = e
+                    out.append(type(sample_value)(variant)
+                               if type(sample_value) is tuple else variant)
+            continue
+        if type(sample_value) is bool:
+            if type(v) is bool:
+                out.append(v)
+        elif type(sample_value) is int:
+            if type(v) is bool:
+                continue
+            if type(v) is float:
+                if not v.is_integer():
+                    lo = math.floor(v)
+                    if abs(lo) <= _MAGIC_INT_CAP:
+                        out.extend([lo, lo + 1])
+                    continue
+                v = int(v)
+            if type(v) is int and abs(v) <= _MAGIC_INT_CAP:
+                out.extend([v, v - 1, v + 1])
+        elif type(sample_value) is float:
+            if type(v) in (int, float) and type(v) is not bool \
+                    and math.isfinite(v) and abs(v) <= 1e15:
+                fv = float(v)
+                out.extend([fv, math.nextafter(fv, -math.inf),
+                            math.nextafter(fv, math.inf)])
+        elif type(sample_value) is str:
+            if type(v) is str:
+                out.append(v)
+    deduped = []
+    for v in out:
+        if v not in deduped:
+            deduped.append(v)
+    return deduped
+
+
+def probe_inputs(sample: Sequence, tree=None, params=None) -> List[Tuple]:
     """Branch-aware differential probes derived from the first call's
     arguments.  Verifying only on the sample misses alternate execution
     paths (the 1.2.0 dead-store bug passed branch(True) and silently
     broke branch(False)), so synthesize variants that flip branch
     outcomes where that is cheap and safe:
 
+    * magic-constant probes first, when the function AST and parameter
+      names are supplied: every literal compared against a parameter
+      (==, !=, <, <=, >, >=, in-literals, match cases, xs[k] == c,
+      linear forms like x + 1 == 12345) is hit exactly, with +/-1 /
+      nextafter neighbours;
     * every bool flipped individually, and all bools flipped together;
     * ints shrunk toward zero (0, +/-1, +/-2, same sign as the sample
       so a countdown loop cannot be sent negative);
@@ -2584,11 +2793,13 @@ def probe_inputs(sample: Sequence) -> List[Tuple]:
     * lists truncated to 1 and to 3 elements (cheaper, exercises
       short/empty-ish loop paths); dicts reduced to one entry.
 
-    Limits, honestly: probes cannot reach branches guarded by values
-    unrelated to the sample (a magic constant, a specific list element
-    deep in a long list), and a probe that does not terminate is
-    treated by the caller as a verification failure, not a hang.
-    Capped at 16 probes."""
+    Limits, honestly: constants computed at runtime (globals, calls,
+    arithmetic on two variables) and branches on derived state deep in
+    a container are still unreachable, int magic constants beyond
+    2,000,000 are skipped so a probe cannot become a huge loop, and a
+    probe that does not terminate is treated by the caller as a
+    verification failure, not a hang.  Capped at 16 probes, or 32 when
+    magic-constant probes are included (at most 16 of those)."""
     import copy
     sample = list(sample)
     probes: List[Tuple] = []
@@ -2600,6 +2811,21 @@ def probe_inputs(sample: Sequence) -> List[Tuple]:
             seen.add(key)
             probes.append(tuple(copy.deepcopy(list(args))))
 
+    magic_count = 0
+    if tree is not None and params:
+        constants = extract_magic_constants(tree, params)
+        for i, values in sorted(constants.items()):
+            if i >= len(sample):
+                continue
+            for v in _magic_variants(sample[i], values):
+                if magic_count >= _MAGIC_PROBE_CAP:
+                    break
+                before = len(probes)
+                variant = list(sample)
+                variant[i] = v
+                add(variant)
+                if len(probes) > before:
+                    magic_count += 1
     bool_idx = [i for i, a in enumerate(sample) if type(a) is bool]
     for i in bool_idx:
         variant = list(sample)
@@ -2632,7 +2858,7 @@ def probe_inputs(sample: Sequence) -> List[Tuple]:
             variant = list(sample)
             variant[i] = v
             add(variant)
-    return probes[:16]
+    return probes[:32 if magic_count else 16]
 
 
 def _values_equal(a, b) -> bool:

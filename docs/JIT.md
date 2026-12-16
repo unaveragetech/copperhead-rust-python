@@ -30,7 +30,7 @@ No `rustc`? Code still runs, as plain Python.
 | `@cp.jit`, `@cp.compile` (also with `()`) | compile on first call |
 | `@cp.jit(strict=True)` | raise `cp.Unsupported` rather than fall back |
 | `@cp.jit(warn=False)` | no fallback warning |
-| `@cp.jit(eager=True)` | compile at decoration time if all parameters are annotated |
+| `@cp.jit(eager=True)` | compile at decoration time; samples synthesized from annotations/defaults, verification included; unannotatable parameters raise `cp.Unsupported` naming them (pass `sample_args=` instead) |
 | `@cp.no_gil` | compile + mark thread-safe (native calls already release the GIL) |
 
 ## What compiles

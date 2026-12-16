@@ -97,7 +97,11 @@ Key design points:
 - **Verification and fallback.** On the first call, the optimized build
   is differentially checked against the plain build on that call's
   arguments (deep-copied for each) **plus branch-aware probe variants**
-  derived from them: every bool flipped, ints shrunk toward zero with
+  derived from them: magic constants extracted from the AST (every
+  literal compared against a parameter -- `==`/`!=`/`<`/`<=`/`>`/`>=`,
+  `in`-literals, match cases, `xs[k] == c`, linear forms like
+  `x + 1 == 12345` solved exactly -- hit exactly with +/-1 / nextafter
+  neighbours), every bool flipped, ints shrunk toward zero with
   their sign kept, truncated containers (see `optimizer.probe_inputs`).
   Sample-only checking missed alternate paths -- 1.2.0 shipped a
   dead-store bug that passed `branch(True)` and silently broke
@@ -112,9 +116,9 @@ Key design points:
   only if the cumulative candidate still compiles and verifies. One bad
   transform therefore does not discard the rest; the dropped transforms
   are named in `explain(...)`. Only if nothing survives is the plain
-  build used. Eager compilation without sample arguments relies on the
-  proof-guarded transformations plus compile success; give it sample
-  arguments (below) to get the full differential check eagerly too.
+  build used. Eager compilation gets the same full differential check:
+  with explicit sample arguments, or with samples synthesized from
+  annotations/defaults (below).
 - **Cache key.** Optimized builds are cached under a key that includes
   the optimizer version and a fingerprint of the settings (level,
   permission flags, beam width, enabled set, objective weights), so
@@ -167,8 +171,14 @@ specialisable type; a wrong shape or arity raises `TypeError` and an
 unsupported type raises `cp.Unsupported`, at decoration time. Sample
 containers are deep-copied, so eager compilation never mutates them.
 `fn.compile()` with no arguments reuses the decorator's
-`sample_args=` if given, else falls back to parameter annotations
-(proof guards + rollback only, no probes).
+`sample_args=` if given, else synthesizes sample arguments from
+parameter annotations/defaults (`int`/`float`/`bool`/`str`/`bytes`,
+`list[int|float|str]`, `dict[int|str, int|float]`, tuples of scalars)
+and runs the same verification against them.
+`@cp.jit(eager=True)` does the same at decoration time. A parameter
+that can be neither annotated nor defaulted into a sample raises
+`cp.Unsupported` naming it and telling you to pass `sample_args=` --
+eager compilation is never silently unverified.
 
 ## Levels
 
@@ -548,11 +558,17 @@ Correctness evidence in the test suite
 
 ## Limitations
 
-- First-call differential verification checks the sample plus synthesized
-  branch probes. Probes cannot reach branches guarded by values unrelated
-  to the sample (a magic constant, one element deep in a long list), so
-  it remains a bug net over proof-guarded transformations, not a proof
-  of equivalence for all inputs.
+- Differential verification checks the sample plus synthesized branch
+  probes, including magic constants extracted from the AST. Constants
+  computed at runtime (globals, calls, arithmetic on two variables),
+  branches on derived state deep in a container, and int magic
+  constants beyond 2,000,000 (skipped so a probe cannot become a huge
+  loop) remain unreachable, so it is a bug net over proof-guarded
+  transformations, not a proof of equivalence for all inputs.
+- Eager compilation needs either `sample_args=` or parameters that can
+  be annotated/defaulted into samples; otherwise it raises
+  `cp.Unsupported` naming the parameters instead of compiling
+  unverified. Functions with no source (REPL/`-c`) run as plain Python.
 - The analysis is deliberately conservative: pattern-bound variables,
   closure parameters, match bindings, and uncaptured assignment targets
   are treated as unknown unless bounded by a guard or allocation

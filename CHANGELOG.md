@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.2.3 — 2026-12-16
+
+### Added
+- **Annotations-only eager compilation is now verified.**
+  `fn.compile()` and `@cp.jit(eager=True)` synthesize sample
+  arguments from parameter annotations/defaults (`int`/`float`/
+  `bool`/`str`/`bytes`, `list[int|float|str]`,
+  `dict[int|str, int|float]`, tuples of scalars; real generic
+  aliases like `list[int]` and `dict[str, int]` included) and run
+  the same branch-aware differential verification as `sample_args=`
+  and the first-call path, with per-transform rollback. This closes
+  the last eager-compilation gap: previously annotations-only eager
+  acceptance relied on proof guards + rollback with no probes. A
+  parameter that can be neither annotated nor defaulted into a
+  sample now raises `cp.Unsupported` naming it and telling you to
+  pass `sample_args=` — eager compilation is never silently
+  unverified.
+- **Magic-constant probing.** Differential verification now extracts
+  comparison constants from the function AST
+  (`optimizer.extract_magic_constants`) and aims probes at them:
+  `==`/`!=`/`<`/`<=`/`>`/`>=` against a parameter or a linear form
+  (`x + 1 == 12345` solves to `x = 12344`), `in`-literal collections,
+  match-case literals, and element comparisons (`xs[k] == c`), each
+  hit exactly with +/-1 / float-`nextafter` neighbours, capped at 16
+  magic probes (32 total) and skipping int constants beyond
+  2,000,000 so a probe cannot become a huge loop. First-call and
+  eager verification both benefit. Remaining honest limits:
+  constants computed at runtime, branches on derived state deep in a
+  container, and functions with no source (plain Python fallback).
+
 ## 1.2.2 — 2026-12-16
 
 ### Added

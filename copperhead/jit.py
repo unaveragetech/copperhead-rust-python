@@ -1577,9 +1577,66 @@ def _ann_to_type(ann) -> Optional[str]:
         if s.startswith("tuple[") and s.endswith("]"):
             inner = s[len("tuple["):-1]
             elems = inner.split(",") if inner else []
-            m = {"int": INT, "float": FLOAT, "bool": BOOL}
-            if all(e in m for e in elems):
+            m = {"int": INT, "float": FLOAT, "bool": BOOL,
+                 "str": STR, "bytes": BYTES}
+            if elems and all(e in m for e in elems):
                 return _tuple_type([m[e] for e in elems])
+    # Real annotation objects: list[int], dict[str, float],
+    # tuple[int, float], typing.List[int], ... (not string form).
+    import typing as _typing
+    origin = _typing.get_origin(ann)
+    args = _typing.get_args(ann)
+    if origin is list and len(args) == 1:
+        return {INT: LINT, FLOAT: LFLT, STR: LSTR}.get(_ann_to_type(args[0]))
+    if origin is dict and len(args) == 2:
+        kt, vt = _ann_to_type(args[0]), _ann_to_type(args[1])
+        if kt in (INT, STR) and vt in (INT, FLOAT):
+            return _dict_type(kt, vt)
+    if origin is tuple and args:
+        elems = [_ann_to_type(a) for a in args]
+        if all(e in (INT, FLOAT, BOOL, STR, BYTES) for e in elems):
+            return _tuple_type(elems)
+    if ann is str:
+        return STR
+    if ann is bytes:
+        return BYTES
+    if ann is list:
+        return None  # element type unknown
+    return None
+
+
+def _sample_for_type(t: Optional[str]):
+    """A representative sample value for a Copperhead type tag, or
+    None if no specialisable sample exists.  Values are small and
+    non-trivial (non-empty containers, non-zero scalars) so eager
+    verification exercises real paths; probe variants derived from
+    them flip bools, shrink ints, truncate containers, and hit
+    magic constants.  Fresh containers on every call."""
+    if t == INT:
+        return 3
+    if t == FLOAT:
+        return 1.5
+    if t == BOOL:
+        return True
+    if t == STR:
+        return "abc"
+    if t == LINT:
+        return [3, 1, 2]
+    if t == LFLT:
+        return [1.5, 2.5, 0.5]
+    if t == LSTR:
+        return ["a", "bb"]
+    if t == BYTES:
+        return b"abc"
+    if _is_dict(t):
+        kt, vt = _dict_kv(t)
+        keys = [1, 2] if kt == INT else ["a", "b"]
+        vals = [10, 20] if vt == INT else [1.5, 2.5]
+        return dict(zip(keys, vals))
+    if _is_tuple(t):
+        elems = [_sample_for_type(e) for e in _tuple_elems(t)]
+        if elems and all(e is not None for e in elems):
+            return tuple(elems)
     return None
 
 
@@ -5800,9 +5857,16 @@ class JitFunction:
                 at = self._types_of(self._sample_args)
                 self._get_spec(at, sample=self._sample_args)
         elif eager and self._tree is not None:
-            at = [_ann_to_type(func.__annotations__.get(p)) for p in self._params]
-            if all(at):
-                self._get_spec(tuple(at))
+            # Annotations/defaults synthesize sample arguments, so
+            # eager compilation runs the same branch-aware
+            # differential verification as sample_args=/first call.
+            # If a parameter can be neither annotated nor defaulted
+            # into a sample, that is loud, never a silently
+            # unverified optimized compile.
+            sample = self._synthesize_sample_args()
+            self._sample_args = sample
+            at = self._types_of(sample)
+            self._get_spec(at, sample=sample)
 
     def _validate_sample_args(self, sample_args) -> Tuple:
         """Validate eager-compile sample arguments, loudly.
@@ -5836,19 +5900,67 @@ class JitFunction:
         import copy as _copy
         return tuple(_copy.deepcopy(list(sample_args)))
 
+    def _synthesize_sample_args(self) -> Tuple:
+        """Sample arguments synthesized from annotations/defaults.
+
+        Per parameter, in order: a classifiable default value whose
+        type matches the annotation (or any classifiable default when
+        unannotated), else a representative value for the annotated
+        type.  Raises Unsupported naming every parameter that can be
+        neither defaulted nor annotated into a sample, so eager
+        compilation is never silently unverified."""
+        import copy as _copy
+        defaults = {}
+        try:
+            sig = inspect.signature(self._py)
+            defaults = {name: p.default for name, p in sig.parameters.items()
+                        if p.default is not inspect.Parameter.empty}
+        except (TypeError, ValueError):
+            defaults = {}
+        annotations = getattr(self._py, "__annotations__", {}) or {}
+        sample, missing = [], []
+        for name in self._params:
+            ann_type = _ann_to_type(annotations.get(name))
+            value = None
+            if name in defaults:
+                default = _copy.deepcopy(defaults[name])
+                default_type = _classify(default)
+                if default_type is not None and (
+                        ann_type is None or default_type == ann_type):
+                    value = default
+            if value is None and ann_type is not None:
+                value = _sample_for_type(ann_type)
+            if value is None:
+                missing.append(name)
+            sample.append(value)
+        if missing:
+            raise Unsupported(
+                "cannot synthesize sample arguments for parameter(s) "
+                + ", ".join(missing)
+                + f" of '{self.__name__}': annotate them "
+                "(x: int, xs: list[int], d: dict[str, int], ...) "
+                "or pass sample_args explicitly, e.g. "
+                "compile(sample_args=(...)) / "
+                "@cp.jit(sample_args=(...))")
+        return tuple(sample)
+
     def compile(self, sample_args=None):
         """Eagerly compile this function now; returns ``self``.
 
         ``sample_args`` is a tuple of example arguments.  With the
         forward optimizer the candidate is accepted only after
         branch-aware differential verification against the plain
-        build (the sample plus probe variants: bool flips, shrunk
-        ints, truncated containers), exactly as on first call;
-        a failing transform is rolled back and named by
-        :meth:`explain`.  Without ``sample_args``, falls back to
-        the decorator's ``sample_args=`` if given, else to parameter
-        annotations (no arguments to probe with, so optimizer
-        acceptance relies on proof guards + rollback).
+        build (the sample plus probe variants: magic constants,
+        bool flips, shrunk ints, truncated containers), exactly as
+        on first call; a failing transform is rolled back and named
+        by :meth:`explain`.  Without ``sample_args``, falls back to
+        the decorator's ``sample_args=`` if given, else synthesizes
+        sample arguments from parameter annotations/defaults and
+        verifies against those.  A parameter that can be neither
+        annotated nor defaulted into a sample raises Unsupported
+        naming it -- eager compilation is never silently unverified.
+        (A function with no source at all runs as plain Python;
+        there is nothing to compile or verify.)
         """
         if sample_args is None:
             sample_args = self._sample_args
@@ -5860,14 +5972,10 @@ class JitFunction:
                 self._get_spec(at, sample=sample_args)
             return self
         if self._tree is not None:
-            at = [_ann_to_type(self._py.__annotations__.get(p))
-                  for p in self._params]
-            if not all(at):
-                raise Unsupported(
-                    "compile() without sample_args needs every "
-                    "parameter annotated (x: int, ...) or "
-                    "compile(sample_args=(...))")
-            self._get_spec(tuple(at))
+            sample = self._synthesize_sample_args()
+            self._sample_args = sample
+            at = self._types_of(sample)
+            self._get_spec(at, sample=sample)
         return self
 
     # -- introspection --
@@ -5905,7 +6013,11 @@ class JitFunction:
         if at is None:
             return ("arguments are not int/float/bool/str/non-empty list[int|float]/"
                     "non-empty dict[int|str, int|float]/tuple-of-scalars: runs in Python")
-        spec = self._get_spec(at, sample=args if args else None)
+        sample = args if args else tuple(
+            _sample_for_type(t) for t in at)
+        if any(s is None for s in sample):
+            sample = None
+        spec = self._get_spec(at, sample=sample)
         if spec is not None:
             msg = f"compiled to Rust ({', '.join(at)})"
             report = self._optimizer_reports.get(at)
@@ -5935,7 +6047,8 @@ class JitFunction:
         opted in.  The optimized candidate is accepted only after a
         differential check against the plain build on the first call's
         arguments plus branch-aware probe variants (bool flips, shrunk
-        ints, truncated containers -- see optimizer.probe_inputs), so
+        ints, truncated containers, magic constants extracted
+        from the AST -- see optimizer.probe_inputs), so
         an alternate-path bug cannot pass on the sample alone.  If the
         full candidate fails to compile or verify, transforms are
         rolled back one at a time (greedy re-acceptance in level order)
@@ -5993,7 +6106,8 @@ class JitFunction:
             verification failure, never a hang."""
             import copy as _copy
             import threading
-            cases = [tuple(sample)] + probe_inputs(sample)
+            cases = [tuple(sample)] + probe_inputs(
+                sample, tree=self._tree, params=self._params)
             outcome = {}
 
             def run():
@@ -6254,7 +6368,9 @@ def jit(func=None, *, strict: bool = False, no_gil: bool = False, warn: bool = T
     Usage: ``@cp.jit``  or  ``@cp.jit(strict=True)``.
       strict  raise instead of silently falling back to Python
       warn    emit one CopperheadWarning explaining a fallback (default True)
-      eager   compile at decoration time when all parameters are annotated
+      eager   compile at decoration time; sample arguments are
+              synthesized from annotations/defaults so the
+              differential verification still runs
       optimize  forward optimizer: "forward" (level 4, all strict
               transforms incl. algorithm substitution) or a level 0-5.
               Default off: generated Rust is unchanged.  See

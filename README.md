@@ -92,7 +92,7 @@ flowchart LR
 |---|---|
 | `@cp.jit` / `@cp.compile` | compile on first call (both spellings, with or without `()`) |
 | `@cp.jit(strict=True)` | raise `cp.Unsupported` instead of falling back to Python |
-| `@cp.jit(eager=True)` | compile at import time when every parameter is annotated (`x: int`, `y: float`, ...) |
+| `@cp.jit(eager=True)` | compile at import time; sample arguments are synthesized from annotations/defaults (`x: int`, `xs: list[int]`, ...) so differential verification still runs; a parameter that can be neither annotated nor defaulted raises loudly |
 | `@cp.jit(sample_args=(1, 2.0))` | compile at import time from example arguments; with `optimize=`, the candidate must pass branch-aware differential verification before it is accepted |
 | `f.compile((1, 2.0))` | same eager compile, triggered explicitly after decoration |
 | `@cp.no_gil` | same, and documents that the function is meant to be run from threads |
