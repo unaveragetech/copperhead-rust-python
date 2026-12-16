@@ -1,0 +1,295 @@
+<div align="center">
+
+# 🐍 Copperhead Showcase
+
+### Write Python. Run Rust. Here's the proof.
+
+**One decorator. Native speed. Exact CPython semantics — or a loud fallback. Never silently wrong.**
+
+</div>
+
+Every number on this page was measured in one run of
+[`benchmarks/showcase.py`](benchmarks/showcase.py) on 2026-12-16:
+Python 3.12.3, Linux x86_64, 4 cores, rustc 1.100.1. Each case ran in pure
+Python and under `@cp.jit`, **results verified equal**, best of 3, compile
+time excluded from the speed-up (and reported separately below).
+Reproduce it yourself:
+
+```bash
+pip install copperhead-rust-python matplotlib
+python benchmarks/showcase.py --charts
+```
+
+## ⚡ Headline results
+
+| workload | CPython | `@cp.jit` | speed-up |
+|---|---:|---:|---:|
+| N-body gravity, 20,000 steps | 232 ms | 3.7 ms | **62.5×** |
+| Monte Carlo π, 2M samples | 1,274 ms | 21.2 ms | **60.2×** |
+| Matrix multiply 90×90×90 | 73 ms | 1.2 ms | **58.7×** |
+| Collatz up to 300,000 | 3,763 ms | 98.9 ms | **38.0×** |
+| Mandelbrot 400×400 | 1,595 ms | 48.5 ms | **32.9×** |
+| fib(30), plain recursion | 182 ms | 8.6 ms | **21.2×** |
+| Sieve of Eratosthenes, n = 5M | 904 ms | 87.8 ms | **10.3×** |
+| Raytrace grid 400×400 | 118 ms | 14.9 ms | **8.0×** |
+
+![Speed-up by workload](docs/assets/speedup.png)
+
+![CPython vs Copperhead](docs/assets/python-vs-jit.png)
+
+That's not a micro-benchmark trick. The N-body case is a real 5-body
+gravitational simulation — pairwise forces, `sqrt` per interaction, 20,000
+integration steps. The raytracer solves a quadratic per pixel and shades by
+surface normal. The Monte Carlo case runs a 2-million-iteration LCG. Same
+source code both ways; the only difference is one decorator:
+
+```python
+import copperhead as cp
+
+@cp.jit
+def monte_carlo_pi(samples):
+    state = 123456789
+    inside = 0
+    for i in range(samples):
+        state = (1103515245 * state + 12345) % 2147483648
+        x = state / 2147483648.0
+        state = (1103515245 * state + 12345) % 2147483648
+        y = state / 2147483648.0
+        if x * x + y * y <= 1.0:
+            inside += 1
+    return 4.0 * inside / samples
+
+monte_carlo_pi(2_000_000)   # 3.140472 — identical result, 60× faster
+```
+
+## 🧵 Real parallelism: the GIL is released
+
+Native calls release the GIL, so threads running compiled functions scale
+across cores. Fixed work — 4× Mandelbrot 300×300 — split across threads,
+best of 3:
+
+| threads | time | speed-up |
+|---:|---:|---:|
+| 1 | 116 ms | 1.0× |
+| 2 | 67 ms | 1.7× |
+| 4 | 69 ms | 1.7× |
+
+![Thread scaling](docs/assets/thread-scaling.png)
+
+Honest note: this machine has 4 shared vCPUs, and scaling flattened after
+2 threads in this run. The mechanism is real (pure-Python threads would not
+speed up at all); how far it scales is your hardware's business.
+
+## 🔨 Compile once, run native forever
+
+The first call specialises on your argument types, translates the AST to
+Rust, and compiles it with `rustc`. The library is cached on disk
+(`~/.cache/copperhead`, LRU-pruned), so later processes skip straight to
+native code.
+
+![Compile vs call](docs/assets/compile-vs-call.png)
+
+## 🎛️ Feature tour
+
+Everything below is runnable code from
+[`benchmarks/showcase.py`](benchmarks/showcase.py) — the feature tour prints
+each result, and every one of these ran natively in the measured run.
+
+### Scalars, divmod, round, abs
+
+```python
+@cp.jit
+def scalars(a, b):
+    q, r = divmod(a, b)
+    return q * 100 + r + round(2.5) + abs(-3)
+scalars(97, 10)        # 912 — round() is half-to-even, exactly like CPython
+```
+
+### Lists: slicing, append, concatenation, return
+
+```python
+@cp.jit
+def lists(xs):
+    ys = xs[1:][::-1]          # exact CPython slice clamping, negative step
+    ys.append(99)
+    return ys + [0, 0]         # lists come back across the boundary
+lists([1, 2, 3, 4])    # [4, 3, 2, 99, 0, 0]
+```
+
+### Tuples: return, index, unpack
+
+```python
+@cp.jit
+def tuples(xs):
+    lo, hi = min(xs), max(xs)
+    pair = (lo, hi)
+    return pair[1] - pair[0], lo + hi
+tuples([5, 2, 9, 1])   # (8, 10)
+```
+
+### Membership
+
+```python
+@cp.jit
+def membership(xs, needle):
+    return needle in xs and needle + 1 not in xs
+membership([10, 20, 30], 20)   # True
+```
+
+### Strings: Unicode-exact, slice, concat, return
+
+Strings cross the boundary as code points, so `len`, indexing, slicing and
+ordering match CPython for all of Unicode — lone surrogates included.
+
+```python
+@cp.jit
+def strings(s):
+    return s[1:4] + "-" + s[-2:]
+strings("copperhead")          # 'opp-ad'
+
+@cp.jit
+def string_ops(s):
+    return len(s) * 100 + s.find("head") + s.count("p") + (1 if s.startswith("cop") else 0)
+string_ops("copperhead")       # 1009
+```
+
+Also supported: iteration, all comparisons, substring membership,
+repetition, `endswith`/`index`, `ord`/`chr`, `min`/`max`, `enumerate`/`zip`
+over strings, passing strings to compiled callees.
+
+### Dicts: typed lookup tables, hash path for large dicts
+
+`dict[int, int|float]` and `dict[str, int|float]`, insertion order
+preserved. Above 64 entries an open-addressing hash index is built at entry;
+below that, linear scan. Missing keys re-run in Python so you get the
+genuine `KeyError`.
+
+```python
+prices = {f"item{i}": i * 3 for i in range(500)}
+
+@cp.jit
+def dicts(d, key):
+    total = d.get(key, -1)
+    for k, v in d.items():
+        if k == key:
+            total += v
+    return total + (1000 if key in d else 0) + len(d)
+dicts(prices, "item42")        # 1752
+```
+
+### enumerate, zip, math.\*, recursion
+
+```python
+@cp.jit
+def loops(xs, ys):
+    total = 0
+    for i, x in enumerate(xs):
+        total += i * x
+    for x, y in zip(xs, ys):
+        total += x - y
+    return total
+loops([1, 2, 3], [4, 5, 6])   # -1
+
+@cp.jit
+def mathy(x):
+    return math.sqrt(x) + math.sin(x) + math.exp(-x) + math.floor(x * 1.5)
+mathy(2.0)                     # 5.458846...
+
+@cp.jit
+def fact(n):
+    return 1 if n <= 1 else n * fact(n - 1)
+fact(20)                       # 2432902008176640000
+```
+
+### Fallback: never silently wrong
+
+Anything the translator cannot reproduce exactly — `print`, classes,
+try/except, returning a dict — runs as plain Python and emits **one**
+`CopperheadWarning` saying why. Measured in the showcase run:
+
+```
+fallback result: 42
+fallback warning: copperhead: 'fallback_demo' runs as plain Python:
+  expression statements (calls with side effects, print, ...) are not supported
+```
+
+Want a hard error instead? `@cp.jit(strict=True)` raises `Unsupported`.
+Runtime errors in native code (zero division, bad index, 64-bit overflow,
+missing dict key) re-run the call in Python, so you always get the real
+CPython exception — and the real big-int result when a value outgrows
+64 bits.
+
+### CLI
+
+```bash
+$ copperhead doctor
+copperhead-rust-python 1.0.0
+rustc: available
+cache: ~/.cache/copperhead (475 files, 536.1 MB)
+
+$ copperhead cache info
+$ copperhead cache clear
+```
+
+## 🔒 Semantics guarantees
+
+- **Exact CPython semantics** for everything that compiles: floor
+  division/modulo with negatives, negative indexing, `**`, chained
+  comparisons, half-to-even `round()`, correctly-rounded int/int division,
+  slice clamping, NaN membership identity, float/bool needles hitting int
+  dict keys.
+- **Overflow-checked integers.** Outgrow 64 bits and the call transparently
+  re-runs in Python and returns the big int.
+- **Differential-tested.** The test suite includes fuzz tests comparing
+  compiled vs CPython results and exceptions, asserting the native path
+  actually ran so fallback can't mask a wrong answer. 81 tests, all passing
+  at 1.0.0.
+- **No annotations needed.** Specialisation is on runtime argument types:
+  `int`, `float`, `bool`, `str`, `list[int]`, `list[float]`, tuples of
+  scalars, `dict[int|str, int|float]`, `array.array`, 1-D numpy arrays.
+
+## 🔧 How it works
+
+```mermaid
+flowchart LR
+    A["@cp.jit function"] --> B["First call:<br/>specialise on argument types"]
+    B --> C["Translate Python AST<br/>to Rust source"]
+    C --> D["rustc compiles<br/>a native library"]
+    D --> E["Cached on disk,<br/>called via ctypes"]
+    E --> F["GIL released:<br/>threads scale across cores"]
+    C -. "can't reproduce exactly" .-> G["Fall back to plain Python<br/>+ one CopperheadWarning"]
+```
+
+Only `rustc` is required — no cargo project, no crates, no PyO3. Without
+`rustc`, decorated functions simply run as plain Python.
+
+## 🚀 Install
+
+```bash
+pip install copperhead-rust-python     # imported as `copperhead`
+python -c "import copperhead as cp; print(cp.rust_available())"   # -> True
+```
+
+Requires Python 3.9+ and `rustc` from [rustup.rs](https://rustup.rs) for
+native compilation.
+
+## ⚠️ Honest limitations
+
+- **First call pays compile time** (~0.2–2 s depending on cache warmth and
+  function size). Cached afterwards, across processes.
+- **The supported subset is numeric/string/dict-shaped.** Classes,
+  try/except, generators, most string methods (`split`, `join`, `upper`),
+  returning a dict, and mutating arguments fall back to plain Python —
+  loudly, never silently.
+- **Code dominated by calls into other libraries won't speed up.** The win
+  is in loops and arithmetic you wrote yourself.
+- **Speed-ups are workload-dependent.** 8× on the raytracer, 62× on N-body,
+  measured above. Your mileage is measurable with the same script.
+- **Dict lookup** is linear below 64 entries and hash-indexed above; the
+  index is rebuilt per call, so it wins when lookups are many.
+- License is SDUC-1.1 (see [LICENSE](LICENSE)) — not an SPDX identifier.
+
+---
+
+*Measured, not marketed: every number here reproduces with
+`python benchmarks/showcase.py --charts`.*

@@ -9,7 +9,7 @@
 [![PyPI](https://img.shields.io/pypi/v/copperhead-rust-python?color=orange&logo=pypi&logoColor=white)](https://pypi.org/project/copperhead-rust-python/)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue?logo=python&logoColor=white)](https://python.org)
 [![Rust](https://img.shields.io/badge/compiled%20with-rustc-dea584?logo=rust&logoColor=white)](https://rustup.rs)
-[![Tests](https://img.shields.io/badge/tests-429%20passing-brightgreen)](https://github.com/unaveragetech/copperhead-rust-python/tree/main/copperhead/tests)
+[![Tests](https://img.shields.io/badge/tests-81%20passing-brightgreen)](https://github.com/unaveragetech/copperhead-rust-python/tree/main/copperhead/tests)
 [![License](https://img.shields.io/badge/license-SDUC%201.1-green)](https://github.com/unaveragetech/copperhead-rust-python/blob/main/LICENSE)
 
 </div>
@@ -43,6 +43,10 @@ Measured 2026-12-16, Python 3.12.3, Linux x86_64, best of 3, compile excluded, r
 | Sieve of Eratosthenes, n = 5M | 775 ms | 87.7 ms | **9×** | `█████████` |
 
 Speed-ups depend on the workload; code dominated by calls into other libraries will not speed up.
+
+**[📊 Full showcase](SHOWCASE.md)** — N-body at 62.5×, Monte Carlo π at 60×, raytracing, thread scaling, and a tour of every feature, all measured with results verified equal:
+
+![Copperhead speed-up by workload](docs/assets/speedup.png)
 
 ## 🚀 Quick start
 
