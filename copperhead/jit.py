@@ -492,7 +492,7 @@ class _FnGen:
             if vt != ELEM[t]:
                 self.err(node, f"cannot store {vt} into {t}")
             k = self.fresh("i")
-            return [f"let {k} = ix({ic}, {nm}.len())?;", f"{nm}[{k}] = {vc};"]
+            return [f"let {k} = ix({ic}, {nm}.len())?;", f"*unsafe {{ {nm}.get_unchecked_mut({k}) }} = {vc};"]
         self.err(node, "unsupported assignment target")
 
     def assign_name(self, node, nm, value) -> List[str]:
@@ -687,7 +687,7 @@ class _FnGen:
             body, _, _ = self.block(s.body)
             self.loop_depth -= 1
             self.defined = d0
-            out = [f"for {k} in 0..{lst}.len() {{", f"    {tgt} = {lst}[{k}];"] + ["    " + l for l in body] + ["}"]
+            out = [f"for {k} in 0..{lst}.len() {{", f"    {tgt} = unsafe {{ *{lst}.get_unchecked({k}) }};"] + ["    " + l for l in body] + ["}"]
             return out, False
         self.err(s, "for loops must iterate over range(...) or a list variable")
 
@@ -740,15 +740,15 @@ class _FnGen:
             head = [f"{{ let mut {k}: i64 = 0; let {n} = {names[0]}.len() as i64;",
                     f"while {k} < {n} {{",
                     f"    {t1} = ck(({start_code}).checked_add({k}))?;",
-                    f"    {t2} = {names[0]}[{k} as usize];",
+                    f"    {t2} = unsafe {{ *{names[0]}.get_unchecked({k} as usize) }};",
                     f"    {k} += 1;"]
             tail = ["}", "}"]
         else:
             head = [f"{{ let mut {k}: usize = 0;",
                     f"let {n} = std::cmp::min({names[0]}.len(), {names[1]}.len());",
                     f"while {k} < {n} {{",
-                    f"    {t1} = {names[0]}[{k}];",
-                    f"    {t2} = {names[1]}[{k}];",
+                    f"    {t1} = unsafe {{ *{names[0]}.get_unchecked({k}) }};",
+                    f"    {t2} = unsafe {{ *{names[1]}.get_unchecked({k}) }};",
                     f"    {k} += 1;"]
             tail = ["}", "}"]
         return head + ["    " + l for l in body] + tail, False
@@ -941,7 +941,7 @@ class _FnGen:
         ic, it = self.ex(n.slice)
         if it != INT:
             self.err(n, "list index must be int")
-        return f"{nm}[ix({ic}, {nm}.len())?]", ELEM[self.vars[nm]]
+        return f"unsafe {{ *{nm}.get_unchecked(ix({ic}, {nm}.len())?) }}", ELEM[self.vars[nm]]
 
     def e_Attribute(self, n):
         if isinstance(n.value, ast.Name):
@@ -1188,7 +1188,8 @@ def build_library(rust_src: str) -> str:
     rustc = _find_rustc()
     if not rustc:
         raise BuildError("rustc not found - install Rust from https://rustup.rs to enable compilation")
-    flags = ["-C", "opt-level=3", "-C", "panic=abort", "-C", "debuginfo=0", "--edition", "2021"]
+    flags = ["-C", "opt-level=3", "-C", "panic=abort", "-C", "debuginfo=0",
+             "-C", "codegen-units=1", "--edition", "2021"]
     h = hashlib.sha256((rust_src + _rustc_version(rustc) + " ".join(flags)).encode()).hexdigest()[:24]
     d = cache_dir()
     out = os.path.join(d, f"cp_{h}{_lib_ext()}")
