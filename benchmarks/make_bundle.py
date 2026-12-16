@@ -1,6 +1,6 @@
 """Build the Copperhead release bundle zip.
 
-Run:  python benchmarks/make_bundle.py [--version 1.1.0] [--output PATH]
+Run:  python benchmarks/make_bundle.py [--version 1.2.0] [--output PATH]
 
 The bundle is a single self-contained zip for people who want everything
 in one download instead of hunting across PyPI, GitHub and the docs:
@@ -139,14 +139,12 @@ if __name__ == "__main__":
           "(mandelbrot.rust_source(400) returns it all)")
 ''',
     "examples/03_optimizer_preview.py": '''\
-"""Forward optimizer preview.
+"""Forward optimizer example.
 
-The optimizer documented in docs/OPTIMIZER.md landed on the main branch
-after the 1.1.0 release, so it is NOT in the 1.1.0 wheel in dist/.
-This example runs either way: with a post-1.1.0 build it uses
-optimize="forward"; with 1.1.0 it says so and runs the plain JIT.
-Install from source for the optimizer:
-    pip install git+https://github.com/unaveragetech/copperhead-rust-python.git
+The forward optimizer ships in the package from 1.2.0 (docs in
+docs/OPTIMIZER.md). This example still runs either way: with 1.2.0+ it
+uses optimize="forward"; with an older build it says so and runs the
+plain JIT.
 
 Run:  python examples/03_optimizer_preview.py
 """
@@ -166,7 +164,7 @@ if __name__ == "__main__":
     try:
         fast_dot = cp.jit(optimize="forward")(dot)
     except TypeError:
-        print("this build has no optimizer yet (1.1.0) -- plain JIT:")
+        print("this build has no optimizer (pre-1.2.0) -- plain JIT:")
         fast_dot = cp.jit(dot)
     print("dot:", fast_dot(xs, ys), "| expected:", dot(xs, ys))
 ''',
@@ -383,8 +381,8 @@ def build(version, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--version", default="1.1.0",
-                        help="released version to bundle (default 1.1.0)")
+    parser.add_argument("--version", default="1.2.0",
+                        help="released version to bundle (default 1.2.0)")
     parser.add_argument("--output", default=None,
                         help="zip path (default: "
                              "copperhead-<version>-bundle.zip in cwd)")

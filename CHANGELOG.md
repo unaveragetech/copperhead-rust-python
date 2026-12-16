@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-16
 
 ### Added
 - Forward optimizer (`copperhead/optimizer.py`, docs in
@@ -30,6 +30,17 @@
   `equivalence-tests.rs`, `README.md`), formatted with rustfmt when
   available and verified with `cargo test` unless `--no-verify` is
   given. Without `--export-rust` it prints the optimization report JSON.
+
+- Hand-written Rust benchmark (`benchmarks/handwritten/`): idiomatic
+  hand-written Rust for the seven showcase workloads, compiled with the
+  same rustc flags and called through the same ctypes boundary. Copperhead
+  runs at a median 51% of hand-written speed (32-79% across cases); the
+  gap analysis is in `benchmarks/handwritten/RESULTS.md`.
+- Release bundle zip (`benchmarks/make_bundle.py`): one deterministic
+  zip with the exact PyPI sdist + wheel (sha256-verified against PyPI),
+  docs, the hand-written benchmark, optimizer docs, runnable examples and
+  a manifest. The Rust toolchain is not bundled (hundreds of MB,
+  platform-specific); install `rustc` via rustup.
 
 ## 1.1.0 — 2026-12-16
 
