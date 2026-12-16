@@ -20,6 +20,8 @@ pip install copperhead-rust-python matplotlib
 python benchmarks/showcase.py --charts
 ```
 
+📦 Or grab everything at once: [**copperhead-1.1.0-bundle.zip**](https://github.com/unaveragetech/copperhead-rust-python/releases/download/v1.1.0/copperhead-1.1.0-bundle.zip) (369 KiB) — exact PyPI sdist + wheel with sha256 manifest, this showcase, the hand-written Rust benchmark (source, results, chart), forward optimizer docs, and runnable examples. `rustc` itself is not bundled; install it via [rustup.rs](https://rustup.rs).
+
 ## ⚡ Headline results
 
 | workload | CPython | `@cp.jit` | speed-up |
