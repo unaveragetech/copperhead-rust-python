@@ -3,7 +3,7 @@
 **Write Python. Run Rust.** `@cp.jit` compiles a Python function to native
 Rust on first call; everything else about your program stays Python.
 
-## Current status (v0.2.0, plus unreleased work)
+## Current status (v1.0.0)
 
 The product is the JIT in `copperhead/jit.py`:
 

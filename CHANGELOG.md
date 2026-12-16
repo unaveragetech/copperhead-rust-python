@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 — 2026-12-16
 
 ### Removed (breaking)
 - Legacy v0.1.0 modules retired: `transpiler`, `parser`, `compiler`,
