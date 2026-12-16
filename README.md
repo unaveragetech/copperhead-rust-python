@@ -122,23 +122,23 @@ version + flags) in `~/.cache/copperhead`, stripped (~0.3MB each),
 pruned LRU-style under a size cap (`COPPERHEAD_CACHE_MAX_MB`, default
 512), and concurrent compiles of the same function are serialised.
 
-<details>
-<summary><b>Also in this repository: the experimental PyO3 pipeline + CLI</b></summary>
+## 🖥️ CLI
 
-A second, **experimental** pipeline (`copperhead build`) transpiles annotated functions to a PyO3 extension module via Cargo (`.pyd` on Windows, `.so` elsewhere) so they can be shipped as a package. It builds and imports real extensions (single files and directory bundles) and runs in *strict* mode: if a construct would lose its Python semantics (`try`, `with`, `isinstance`, `yield`, ...) the build fails with an explanation instead of generating placeholder code.
-
-The `copperhead` console script also carries the legacy v0.1.0 tooling: AI code generation, interactive interpreter, module registry, and debugger. Run `copperhead --help` for the command list. The JIT above is the current product; keep-vs-retire for the legacy modules is an open decision in the [roadmap](ROADMAP.md).
-
-</details>
+```bash
+copperhead --version
+copperhead doctor       # rustc availability + cache state
+copperhead cache info   # compile-cache size
+copperhead cache clear
+```
 
 ## 🧪 Testing
 
 ```bash
-python -m pytest copperhead/tests   # 455 tests
+python -m pytest copperhead/tests
 python benchmarks/jit_bench.py      # speed, with result-equality checks
 ```
 
-Includes differential tests that run each function in Python and in Rust and compare results *and* exceptions, fuzz tests against CPython (generated expressions, overflow, negative div/mod, zero division, empty lists), and end-to-end build/import tests.
+Includes differential tests that run each function in Python and in Rust and compare results *and* exceptions, fuzz tests against CPython (generated expressions, overflow, negative div/mod, zero division, empty lists), and cache behaviour tests.
 
 ## 🗺️ More
 

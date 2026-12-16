@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Removed (breaking)
+- Legacy v0.1.0 modules retired: `transpiler`, `parser`, `compiler`,
+  `registry`, `llm`, `interpreter`, `debugger`, examples, and the old
+  console-script commands built on them. The `copperhead` CLI is now
+  minimal (`--version`, `doctor`, `cache info|clear`). Legacy names in
+  `copperhead/__init__` (`Vec`, `HashMap`, `Option`, `Result`, `mut`,
+  `ref`, `math`, import hook) are gone; annotation aliases (`cp.i64`
+  etc.), `jit`, `compile` and `no_gil` remain. Everything removed is
+  preserved in git history.
+
 ### Fixed
 - int/int division is now correctly rounded, matching CPython exactly
   (previously 1 ulp off for large ints).
