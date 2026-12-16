@@ -98,6 +98,9 @@ Introspection: `f.explain(*args)` (why is it / isn't it compiled), `f.rust_sourc
 | `if` / `while` / `for … in range()` / `for x in list`, `break` / `continue` | `isinstance`, generators, `with` |
 | `enumerate(xs[, start])`, `zip(xs, ys)` | mutating arguments |
 | local lists (`[0] * n`, `append`, indexing), tuple swaps | anything not reproducible exactly |
+| tuples of scalars: return, index, unpack, arguments | nested tuples / tuples of lists |
+| list slicing `xs[a:b:c]` (negative bounds/steps, exact clamping) | slice assignment |
+| membership `x in xs` / `x not in xs` (exact int/float equality) | membership in strings/dicts |
 | `len`, `abs`, `min`, `max` (incl. `min/max(list)`), `sum()` of int lists | |
 | `round(x)` (half-to-even), `q, r = divmod(a, b)` | `round(x, ndigits)` |
 | `int()`, `float()`, `bool()`, `math.*` (sqrt, sin, cos, exp, log, floor, ceil, …) | |
@@ -118,7 +121,7 @@ The `copperhead` console script also carries the legacy v0.1.0 tooling: AI code 
 ## 🧪 Testing
 
 ```bash
-python -m pytest copperhead/tests   # 429 tests
+python -m pytest copperhead/tests   # 438 tests
 python benchmarks/jit_bench.py      # speed, with result-equality checks
 ```
 
@@ -126,7 +129,7 @@ Includes differential tests that run each function in Python and in Rust and com
 
 ## 🗺️ More
 
-- 📋 [Roadmap](ROADMAP.md) — what's next (tuple values, slicing, membership, strings)
+- 📋 [Roadmap](ROADMAP.md) — what's next (strings, dicts)
 - 📝 [Changelog](CHANGELOG.md)
 - 📦 [PyPI: copperhead-rust-python](https://pypi.org/project/copperhead-rust-python/)
 - 🐛 [Issues](https://github.com/unaveragetech/copperhead-rust-python/issues)

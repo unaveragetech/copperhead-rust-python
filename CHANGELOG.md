@@ -11,6 +11,15 @@
   changed `True` to `1`).
 
 ### Added
+- Tuples of scalars as values: multi-value returns, constant and runtime
+  indexing, unpacking call results and tuple variables, tuple arguments.
+  Unpack length mismatches re-run in Python for the genuine `ValueError`.
+- List slicing `xs[a:b:c]` with exact CPython clamping (negative bounds
+  and steps, omitted bounds); slices work in assignments, `len`/`sum`/
+  `min`/`max`, for loops, `enumerate`/`zip`, and membership.
+- Membership `x in xs` / `x not in xs` for int/float lists with exact
+  cross-type equality; a NaN needle re-runs in Python so identity-or-
+  equality semantics stay exact.
 - `enumerate(xs[, start])` and `zip(xs, ys)` in for loops.
 - `min(xs)` / `max(xs)` over a list.
 - `round(x)` with Python half-to-even semantics.
