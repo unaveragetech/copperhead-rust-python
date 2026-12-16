@@ -56,6 +56,29 @@ __all__ = [
 
 INT, FLOAT, BOOL, LINT, LFLT = "int", "float", "bool", "list[int]", "list[float]"
 RS = {INT: "i64", FLOAT: "f64", BOOL: "bool", LINT: "Vec<i64>", LFLT: "Vec<f64>"}
+
+
+def _tuple_type(elems) -> str:
+    return "tuple[" + ",".join(elems) + "]"
+
+
+def _is_tuple(t) -> bool:
+    return isinstance(t, str) and t.startswith("tuple[")
+
+
+def _tuple_elems(t) -> List[str]:
+    inner = t[len("tuple["):-1]
+    return inner.split(",") if inner else []
+
+
+def _rs(t: str) -> str:
+    """Rust type for a Copperhead type (tuples are Rust tuples of scalars)."""
+    if _is_tuple(t):
+        elems = _tuple_elems(t)
+        if len(elems) == 1:
+            return f"({RS[elems[0]]},)"
+        return "(" + ", ".join(RS[e] for e in elems) + ")"
+    return RS[t]
 ELEM = {LINT: INT, LFLT: FLOAT}
 LISTOF = {INT: LINT, FLOAT: LFLT}
 SCALARS = (INT, FLOAT, BOOL)
@@ -168,6 +191,59 @@ fn sum_i(v: &[i64]) -> R<i64> {
     for &x in v { s = s.checked_add(x).ok_or(1)?; }
     Ok(s)
 }
+// CPython slice semantics (PySlice_AdjustIndices): clamp bounds, negative
+// step walks backwards, step 0 errors (call re-runs in Python -> ValueError).
+fn slice_vec<T: Clone>(v: &[T], lo: Option<i64>, hi: Option<i64>, st: Option<i64>) -> R<Vec<T>> {
+    let step = st.unwrap_or(1);
+    if step == 0 { return Err(2); }
+    let n = v.len() as i64;
+    let (lower, upper) = if step > 0 { (0i64, n) } else { (-1i64, n - 1) };
+    let clamp = |x: i64| -> i64 {
+        let mut x = x;
+        if x < 0 {
+            x += n;
+            if x < lower { x = lower; }
+        } else if x > upper {
+            x = upper;
+        }
+        x
+    };
+    let start = match lo {
+        Some(x) => clamp(x),
+        None => if step > 0 { 0 } else { n - 1 },
+    };
+    let stop = match hi {
+        Some(x) => clamp(x),
+        None => if step > 0 { n } else { -1 },
+    };
+    let mut out = Vec::new();
+    let mut i = start;
+    if step > 0 {
+        while i < stop { out.push(v[i as usize].clone()); i += step; }
+    } else {
+        while i > stop { out.push(v[i as usize].clone()); i += step; }
+    }
+    Ok(out)
+}
+// Membership: exact CPython equality. A NaN needle errors so the call
+// re-runs in Python, where identity-or-equality decides (same NaN object
+// in the list is True; a distinct NaN is False -- identity is lost over
+// ctypes, so native code must not guess).
+fn contains_i(v: &[i64], x: i64) -> R<bool> { Ok(v.iter().any(|&y| y == x)) }
+fn contains_f(v: &[f64], x: f64) -> R<bool> {
+    if x.is_nan() { return Err(1); }
+    Ok(v.iter().any(|&y| y == x))
+}
+fn eq_i_f(i: i64, f: f64) -> bool {
+    f.is_finite() && f.fract() == 0.0
+        && f >= -9223372036854775808.0 && f < 9223372036854775808.0
+        && (f as i64) == i
+}
+fn contains_i_in_f(v: &[f64], x: i64) -> R<bool> { Ok(v.iter().any(|&y| eq_i_f(x, y))) }
+fn contains_f_in_i(v: &[i64], x: f64) -> R<bool> {
+    if x.is_nan() { return Err(1); }
+    Ok(v.iter().any(|&y| eq_i_f(y, x)))
+}
 fn mk_vec<T: Clone>(x: T, n: i64) -> R<Vec<T>> {
     if n <= 0 { return Ok(Vec::new()); }
     if n > (1i64 << 28) { return Err(1); }
@@ -218,6 +294,12 @@ def _ann_to_type(ann) -> Optional[str]:
             return FLOAT
         if s == "bool":
             return BOOL
+        if s.startswith("tuple[") and s.endswith("]"):
+            inner = s[len("tuple["):-1]
+            elems = inner.split(",") if inner else []
+            m = {"int": INT, "float": FLOAT, "bool": BOOL}
+            if all(e in m for e in elems):
+                return _tuple_type([m[e] for e in elems])
     return None
 
 
@@ -366,15 +448,19 @@ class _FnGen:
             self.err(self.tree, "function never returns a value")
         sig = []
         for p, t in zip(self.params, self.argtypes):
-            sig.append(f"mut {p}: {RS[t]}" if t in SCALARS else f"{p}: &[{RS[ELEM[t]]}]")
+            sig.append(f"mut {p}: {_rs(t)}" if t in SCALARS or _is_tuple(t) else f"{p}: &[{RS[ELEM[t]]}]")
         sig.append("__d: u32")
         decls = []
         for v, t in self.vars.items():
             if v in self.arg_set:
                 continue
-            init = {INT: "0", FLOAT: "0.0", BOOL: "false"}.get(t, "Vec::new()")
-            decls.append(f"    let mut {v}: {RS[t]} = {init};")
-        head = f"fn {self.unit.name}({', '.join(sig)}) -> R<{RS[self.ret]}> {{\n"
+            if _is_tuple(t):
+                init = "(" + ", ".join({INT: "0", FLOAT: "0.0", BOOL: "false"}[e]
+                                        for e in _tuple_elems(t)) + ("," if len(_tuple_elems(t)) == 1 else "") + ")"
+            else:
+                init = {INT: "0", FLOAT: "0.0", BOOL: "false"}.get(t, "Vec::new()")
+            decls.append(f"    let mut {v}: {_rs(t)} = {init};")
+        head = f"fn {self.unit.name}({', '.join(sig)}) -> R<{_rs(self.ret)}> {{\n"
         if not self.unit.leaf:
             head += f"    if __d > {MAX_DEPTH} {{ return Err(5); }}\n"
         body = "\n".join("    " + l for l in lines)
@@ -459,8 +545,8 @@ class _FnGen:
         if s.value is None:
             self.err(s, "bare return (returns None)")
         c, t = self.ex(s.value)
-        if t not in SCALARS:
-            self.err(s, "only int / float / bool return values are supported")
+        if t not in SCALARS and not _is_tuple(t):
+            self.err(s, "only int / float / bool / tuple-of-scalars return values are supported")
         if self.ret is None:
             self.ret = t
         elif self.ret != t:
@@ -504,7 +590,8 @@ class _FnGen:
             self.declare(node, nm, t)
             return [f"{nm} = {code};"]
         c, t = self.ex(value)
-        if t in ELEM:
+        if t in ELEM and not (isinstance(value, ast.Subscript)
+                              and isinstance(value.slice, ast.Slice)):
             self.err(node, "assigning one list variable to another (aliasing) is not supported")
         self.declare(node, nm, t)
         return [f"{nm} = {c};"]
@@ -559,20 +646,43 @@ class _FnGen:
                     self.declare(s, e.id, typ)
                     lines.append(f"{e.id} = {k};")
                 return lines, False
-            if not isinstance(s.value, ast.Tuple) or len(s.value.elts) != len(tgt.elts) \
-                    or not all(isinstance(e, ast.Name) for e in tgt.elts):
-                self.err(s, "only `a, b = x, y` tuple assignment is supported")
-            tmps = []
-            for e in s.value.elts:
-                c, t = self.ex(e)
-                if t in ELEM:
-                    self.err(s, "lists in tuple assignment")
-                k = self.fresh("u")
-                lines.append(f"let {k} = {c};")
-                tmps.append((k, t))
-            for e, (k, t) in zip(tgt.elts, tmps):
-                self.declare(s, e.id, t)
-                lines.append(f"{e.id} = {k};")
+            if not all(isinstance(e, ast.Name) for e in tgt.elts):
+                self.err(s, "tuple assignment targets must be simple names")
+            if isinstance(s.value, ast.Tuple):
+                if len(s.value.elts) != len(tgt.elts):
+                    # Statically known mismatch: re-run in Python for the
+                    # genuine ValueError (after evaluating the RHS, like
+                    # CPython does).
+                    for e in s.value.elts:
+                        c, t = self.ex(e)
+                        lines.append(f"let {self.fresh('u')} = {c};")
+                    lines.append("return Err(1);")
+                    return lines, True
+                tmps = []
+                for e in s.value.elts:
+                    c, t = self.ex(e)
+                    if t in ELEM:
+                        self.err(s, "lists in tuple assignment")
+                    k = self.fresh("u")
+                    lines.append(f"let {k} = {c};")
+                    tmps.append((k, t))
+                for e, (k, t) in zip(tgt.elts, tmps):
+                    self.declare(s, e.id, t)
+                    lines.append(f"{e.id} = {k};")
+                return lines, False
+            # Unpack a tuple value: call result, tuple variable, etc.
+            c, t = self.ex(s.value)
+            if not _is_tuple(t):
+                self.err(s, "only tuple values can be unpacked")
+            k = self.fresh("u")
+            lines.append(f"let {k} = {c};")
+            elems = _tuple_elems(t)
+            if len(elems) != len(tgt.elts):
+                lines.append("return Err(1);")
+                return lines, True
+            for i, e in enumerate(tgt.elts):
+                self.declare(s, e.id, elems[i])
+                lines.append(f"{e.id} = {k}.{i};")
             return lines, False
         if len(s.targets) > 1 and (isinstance(s.value, ast.List)
                                    or (isinstance(s.value, ast.BinOp)
@@ -675,21 +785,49 @@ class _FnGen:
                    f"        match {i}.checked_add({st}) {{ Some(v) => {i} = v, None => {dn} = true }}"]
             out += ["        " + l for l in body] + ["    }", "}"]
             return out, False
-        if isinstance(it, ast.Name) and self.vars.get(it.id) in ELEM:
-            lst = it.id
-            self.need_defined(lst, s)
-            if lst in self.mutated_lists and lst not in self.arg_set:
-                self.err(s, f"list '{lst}' is mutated; iterating a list that changes is not supported")
-            k = self.fresh("k")
+        ref = self._list_ref(it)
+        if ref is not None:
+            setup, refcode, lt = ref
+            if isinstance(it, ast.Name) and it.id in self.mutated_lists \
+                    and it.id not in self.arg_set:
+                self.err(s, f"list '{it.id}' is mutated; iterating a list that changes is not supported")
+            k, w = self.fresh("k"), self.fresh("w")
             d0 = set(self.defined) if self.defined is not ALL else ALL
-            self.declare(s, tgt, ELEM[self.vars[lst]])
+            self.declare(s, tgt, ELEM[lt])
             self.loop_depth += 1
             body, _, _ = self.block(s.body)
             self.loop_depth -= 1
             self.defined = d0
-            out = [f"for {k} in 0..{lst}.len() {{", f"    {tgt} = unsafe {{ *{lst}.get_unchecked({k}) }};"] + ["    " + l for l in body] + ["}"]
+            out = ["{ " + setup + f"let {w} = {refcode};",
+                   f"for {k} in 0..{w}.len() {{",
+                   f"    {tgt} = unsafe {{ *{w}.get_unchecked({k}) }};"] \
+                + ["    " + l for l in body] + ["}", "}"]
             return out, False
-        self.err(s, "for loops must iterate over range(...) or a list variable")
+        # for x in tuple (variable or literal, one element type)
+        try:
+            vc, vt = self.ex(it)
+        except Unsupported:
+            vc, vt = None, None
+        if vt is not None and _is_tuple(vt):
+            elems = _tuple_elems(vt)
+            if not elems:
+                d0 = set(self.defined) if self.defined is not ALL else ALL
+                return ["{ }"], False
+            if len(set(elems)) != 1 or elems[0] not in (INT, FLOAT):
+                self.err(s, "iterating a tuple needs one numeric element type")
+            k, w = self.fresh("k"), self.fresh("w")
+            d0 = set(self.defined) if self.defined is not ALL else ALL
+            self.declare(s, tgt, elems[0])
+            self.loop_depth += 1
+            body, _, _ = self.block(s.body)
+            self.loop_depth -= 1
+            self.defined = d0
+            arr = "[" + ", ".join(f"{w}.{i}" for i in range(len(elems))) + "]"
+            out = [f"{{ let {w} = {vc};",
+                   f"for {k} in {arr} {{",
+                   f"    {tgt} = {k};"] + ["    " + l for l in body] + ["}", "}"]
+            return out, False
+        self.err(s, "for loops must iterate over range(...), a list, a slice or a tuple")
 
     def _for_pair(self, s):
         """for i, x in enumerate(xs[, start]) / for x, y in zip(xs, ys)."""
@@ -717,34 +855,41 @@ class _FnGen:
                 self.err(s, "zip() takes exactly two lists")
             lists = list(it.args)
         names = []
+        setups = []
+        list_types = []
         for a in lists:
-            if not (isinstance(a, ast.Name) and self.vars.get(a.id) in ELEM):
-                self.err(s, f"{kind}() arguments must be list variables")
-            self.need_defined(a.id, s)
-            if a.id in self.mutated_lists and a.id not in self.arg_set:
+            ref = self._list_ref(a)
+            if ref is None:
+                self.err(s, f"{kind}() arguments must be lists or slices")
+            if isinstance(a, ast.Name) and a.id in self.mutated_lists \
+                    and a.id not in self.arg_set:
                 self.err(s, f"list '{a.id}' is mutated; iterating a list that changes is not supported")
-            names.append(a.id)
+            setup, refcode, lt = ref
+            w = self.fresh("w")
+            setups.append(setup + f"let {w} = {refcode}; ")
+            names.append(w)
+            list_types.append(lt)
         d0 = set(self.defined) if self.defined is not ALL else ALL
         if kind == "enumerate":
             self.declare(s, t1, INT)
-            self.declare(s, t2, ELEM[self.vars[names[0]]])
+            self.declare(s, t2, ELEM[list_types[0]])
         else:
-            self.declare(s, t1, ELEM[self.vars[names[0]]])
-            self.declare(s, t2, ELEM[self.vars[names[1]]])
+            self.declare(s, t1, ELEM[list_types[0]])
+            self.declare(s, t2, ELEM[list_types[1]])
         self.loop_depth += 1
         body, _, _ = self.block(s.body)
         self.loop_depth -= 1
         self.defined = d0
         k, n = self.fresh("k"), self.fresh("n")
         if kind == "enumerate":
-            head = [f"{{ let mut {k}: i64 = 0; let {n} = {names[0]}.len() as i64;",
+            head = ["{ " + "".join(setups) + f"let mut {k}: i64 = 0; let {n} = {names[0]}.len() as i64;",
                     f"while {k} < {n} {{",
                     f"    {t1} = ck(({start_code}).checked_add({k}))?;",
                     f"    {t2} = unsafe {{ *{names[0]}.get_unchecked({k} as usize) }};",
                     f"    {k} += 1;"]
             tail = ["}", "}"]
         else:
-            head = [f"{{ let mut {k}: usize = 0;",
+            head = ["{ " + "".join(setups) + f"let mut {k}: usize = 0;",
                     f"let {n} = std::cmp::min({names[0]}.len(), {names[1]}.len());",
                     f"while {k} < {n} {{",
                     f"    {t1} = unsafe {{ *{names[0]}.get_unchecked({k}) }};",
@@ -764,6 +909,8 @@ class _FnGen:
             return f"({c} != 0.0)"
         if t in ELEM:
             return f"({c}.len() != 0)"
+        if _is_tuple(t):
+            return "true" if _tuple_elems(t) else "false"
         self.err(node, "cannot use this value as a condition")
 
     def ex(self, node) -> Tuple[str, str]:
@@ -896,17 +1043,111 @@ class _FnGen:
             n = n.operand
         return isinstance(n, ast.Constant) and type(n.value) is int and abs(n.value) < 2 ** 53
 
+    def _contains(self, n, needle_node, hay_node):
+        """`needle in haystack` code (bool), exact CPython equality."""
+        ref = self._list_ref(hay_node)
+        if ref is None:
+            self.err(n, "membership is only supported on list variables and slices")
+        setup, refcode, lt = ref
+        nc, nt = self.ex(needle_node)
+        et = ELEM[lt]
+        if nt == BOOL:
+            nc = f"({nc} as i64)" if et == INT else f"({nc} as i64 as f64)"
+            nt = et
+        if nt not in (INT, FLOAT):
+            self.err(n, f"membership needle must be a number, not {nt}")
+        fn = {(INT, INT): "contains_i", (FLOAT, FLOAT): "contains_f",
+              (INT, FLOAT): "contains_i_in_f", (FLOAT, INT): "contains_f_in_i"}[(nt, et)]
+        if setup:
+            return f"{{ {setup}{fn}({refcode}, {nc})? }}"
+        return f"{fn}({refcode}, {nc})?"
+
     def e_Compare(self, n):
         nodes = [n.left] + n.comparators
+        # Membership (possibly chained, e.g. `1 < x in xs` is not valid
+        # chaining in the way it reads -- CPython chains it, so handle it).
+        if any(isinstance(op, (ast.In, ast.NotIn)) for op in n.ops):
+            parts = []
+            temps = []
+            codes = []
+            for i, node in enumerate(nodes):
+                # A node that is the haystack of an In/NotIn is not a value.
+                if i > 0 and isinstance(n.ops[i - 1], (ast.In, ast.NotIn)):
+                    codes.append(None)
+                else:
+                    codes.append(self.ex(node))
+            names = []
+            for i, item in enumerate(codes):
+                if item is None:
+                    names.append(None)
+                    continue
+                c, t = item
+                if t in ELEM or _is_tuple(t):
+                    self.err(n, "comparing lists/tuples in a chained comparison")
+                if len(n.ops) > 1:
+                    nm = self.fresh("c")
+                    temps.append(f"let {nm} = {c};")
+                    names.append((nm, t))
+                else:
+                    names.append(item)
+            for i, op in enumerate(n.ops):
+                if isinstance(op, (ast.In, ast.NotIn)):
+                    # Needle code already evaluated into a temp when chained;
+                    # for a single comparison evaluate it in _contains order:
+                    # CPython evaluates needle, then haystack.
+                    if len(n.ops) == 1:
+                        part = self._contains(n, nodes[i], nodes[i + 1])
+                    else:
+                        ref = self._list_ref(nodes[i + 1])
+                        if ref is None:
+                            self.err(n, "membership is only supported on list variables and slices")
+                        setup, refcode, lt = ref
+                        nc, nt = names[i]
+                        et = ELEM[lt]
+                        if nt == BOOL:
+                            nc = f"({nc} as i64)" if et == INT else f"({nc} as i64 as f64)"
+                            nt = et
+                        if nt not in (INT, FLOAT):
+                            self.err(n, "membership needle must be a number")
+                        fn = {(INT, INT): "contains_i", (FLOAT, FLOAT): "contains_f",
+                              (INT, FLOAT): "contains_i_in_f",
+                              (FLOAT, INT): "contains_f_in_i"}[(nt, et)]
+                        part = f"{{ {setup}{fn}({refcode}, {nc})? }}" if setup \
+                            else f"{fn}({refcode}, {nc})?"
+                    parts.append(f"(!{part})" if isinstance(op, ast.NotIn) else part)
+                elif type(op) in _CMP:
+                    if names[i] is None or names[i + 1] is None:
+                        self.err(n, "comparing a list in a chained comparison")
+                    (lc, lt), (rc, rt) = names[i], names[i + 1]
+                    if lt != rt:
+                        if {lt, rt} == {INT, FLOAT} and self._small_lit(
+                                nodes[i] if lt == INT else nodes[i + 1]):
+                            lc = f"({lc} as f64)" if lt == INT else lc
+                            rc = f"({rc} as f64)" if rt == INT else rc
+                        else:
+                            self.err(n, f"comparing {lt} with {rt} is not supported exactly")
+                    parts.append(f"({lc} {_CMP[type(op)]} {rc})")
+                else:
+                    self.err(n, "`is` comparisons are not supported")
+            if temps:
+                return "{ " + " ".join(temps) + " " + " && ".join(parts) + " }", BOOL
+            return parts[0], BOOL
         items = [self.ex(x) for x in nodes]
-        parts = []
-        temps = []
         for i, (c, t) in enumerate(items):
             if t in ELEM:
                 self.err(n, "comparing lists")
+            if _is_tuple(t):
+                # Tuple ==/!= only when elementwise Rust == matches CPython:
+                # int/bool elements (float NaN identity shortcut would differ).
+                if len(n.ops) != 1 or not isinstance(n.ops[0], (ast.Eq, ast.NotEq)):
+                    self.err(n, "only == and != are supported for tuples")
+                other = items[1 - i][1] if len(items) == 2 else None
+                if other != t or any(e == FLOAT for e in _tuple_elems(t)):
+                    self.err(n, "tuple comparison needs matching int/bool element types")
+        parts = []
         for i, op in enumerate(n.ops):
             if type(op) not in _CMP:
-                self.err(n, "`is`, `in` and similar comparisons are not supported")
+                self.err(n, "`is` comparisons are not supported")
             (lc, lt), (rc, rt) = items[i], items[i + 1]
             if lt != rt:
                 if {lt, rt} == {INT, FLOAT} and self._small_lit(nodes[i] if lt == INT else nodes[i + 1]):
@@ -927,21 +1168,118 @@ class _FnGen:
         cond = self.truth(n.test)
         a, at = self.ex(n.body)
         b, bt = self.ex(n.orelse)
-        if at != bt or at not in SCALARS:
+        if at != bt or (at not in SCALARS and not _is_tuple(at)):
             self.err(n, "both branches of a conditional expression must have the same type")
         return f"(if {cond} {{ {a} }} else {{ {b} }})", at
 
+    def e_Tuple(self, n):
+        codes = []
+        for e in n.elts:
+            c, t = self.ex(e)
+            if t not in SCALARS:
+                self.err(n, "tuples may only contain int / float / bool values")
+            codes.append((c, t))
+        body = ", ".join(c for c, _ in codes) + ("," if len(codes) == 1 else "")
+        return f"({body})", _tuple_type([t for _, t in codes])
+
+    def _slice_code(self, n, base_code, base_type):
+        """xs[a:b:c] -> (Vec code, list type). base_code is a &[elem] expr."""
+        sl = n.slice
+        def bound(node):
+            if node is None:
+                return "None"
+            if isinstance(node, ast.Constant) and node.value is None:
+                return "None"
+            c, t = self.ex(node)
+            if t == BOOL:
+                c = f"({c} as i64)"
+            elif t != INT:
+                self.err(n, "slice bounds must be int or None")
+            return f"Some({c})"
+        return (f"slice_vec({base_code}, {bound(sl.lower)}, {bound(sl.upper)}, "
+                f"{bound(sl.step)})?"), base_type
+
+    def _list_ref(self, node):
+        """(setup lets, &[elem] code, list type) for a list variable or a
+        slice expression; None if node is neither. Setup lets must be
+        emitted in the same block before the ref code is used."""
+        if isinstance(node, ast.Name) and self.vars.get(node.id) in ELEM:
+            self.need_defined(node.id, node)
+            return "", f"&{node.id}[..]", self.vars[node.id]
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+            c, t = self.ex(node)
+            k = self.fresh("v")
+            return f"let {k} = {c}; ", f"&{k}[..]", t
+        return None
+
     def e_Subscript(self, n):
-        if not isinstance(n.value, ast.Name) or self.vars.get(n.value.id) not in ELEM:
-            self.err(n, "subscripting is only supported on list variables")
-        nm = n.value.id
-        self.need_defined(nm, n)
+        # Tuple indexing: constant index picks an element statically;
+        # a runtime index needs all elements to share one type.
+        if not isinstance(n.slice, ast.Slice):
+            # Peek at the value type without emitting list errors first.
+            vt = None
+            if isinstance(n.value, ast.Name):
+                vt = self.vars.get(n.value.id)
+            if vt is not None and _is_tuple(vt) or isinstance(n.value, ast.Tuple):
+                vc, vt = self.ex(n.value)
+                elems = _tuple_elems(vt)
+                idx = None
+                sn = n.slice
+                if isinstance(sn, ast.Constant) and type(sn.value) is int:
+                    idx = sn.value
+                elif isinstance(sn, ast.UnaryOp) and isinstance(sn.op, ast.USub) \
+                        and isinstance(sn.operand, ast.Constant) \
+                        and type(sn.operand.value) is int:
+                    idx = -sn.operand.value
+                if idx is not None:
+                    j = idx + len(elems) if idx < 0 else idx
+                    if not 0 <= j < len(elems):
+                        return "{ return Err(4); }", INT
+                    k = self.fresh("u")
+                    return f"{{ let {k} = {vc}; {k}.{j} }}", elems[j]
+                ic, it = self.ex(sn)
+                if it == BOOL:
+                    ic = f"({ic} as i64)"
+                elif it != INT:
+                    self.err(n, "tuple index must be int")
+                if not elems or len(set(elems)) != 1:
+                    self.err(n, "runtime tuple index needs all elements to share one type "
+                                "(use a constant index for mixed tuples)")
+                k, i = self.fresh("u"), self.fresh("i")
+                arms = " ".join(f"{j} => {k}.{j}," for j in range(len(elems)))
+                return (f"{{ let {k} = {vc}; let {i} = ix({ic}, {len(elems)})?; "
+                        f"match {i} {{ {arms} _ => return Err(4) }} }}"), elems[0]
+        if isinstance(n.value, ast.Name) and self.vars.get(n.value.id) in ELEM:
+            nm = n.value.id
+            self.need_defined(nm, n)
+            if isinstance(n.slice, ast.Slice):
+                return self._slice_code(n, f"&{nm}[..]", self.vars[nm])
+            ic, it = self.ex(n.slice)
+            if it == BOOL:
+                ic = f"({ic} as i64)"
+            elif it != INT:
+                self.err(n, "list index must be int")
+            return f"unsafe {{ *{nm}.get_unchecked(ix({ic}, {nm}.len())?) }}", ELEM[self.vars[nm]]
+        if isinstance(n.value, ast.Subscript) and isinstance(n.value.slice, ast.Slice) \
+                and not isinstance(n.slice, ast.Slice):
+            vc, vt = self.ex(n.value)
+            ic, it = self.ex(n.slice)
+            if it == BOOL:
+                ic = f"({ic} as i64)"
+            elif it != INT:
+                self.err(n, "list index must be int")
+            k = self.fresh("v")
+            return (f"{{ let {k} = {vc}; "
+                    f"unsafe {{ *{k}.get_unchecked(ix({ic}, {k}.len())?) }} }}"), ELEM[vt]
+        if isinstance(n.value, ast.Subscript) and isinstance(n.value.slice, ast.Slice) \
+                and isinstance(n.slice, ast.Slice):
+            vc, vt = self.ex(n.value)
+            k = self.fresh("v")
+            inner, _ = self._slice_code(n, f"&{k}[..]", vt)
+            return f"{{ let {k} = {vc}; {inner} }}", vt
         if isinstance(n.slice, ast.Slice):
-            self.err(n, "slicing")
-        ic, it = self.ex(n.slice)
-        if it != INT:
-            self.err(n, "list index must be int")
-        return f"unsafe {{ *{nm}.get_unchecked(ix({ic}, {nm}.len())?) }}", ELEM[self.vars[nm]]
+            self.err(n, "slicing is only supported on list variables")
+        self.err(n, "subscripting is only supported on list and tuple variables")
 
     def e_Attribute(self, n):
         if isinstance(n.value, ast.Name):
@@ -1011,17 +1349,18 @@ class _FnGen:
         return self.ex(n.args[0])
 
     def _minmax(self, n, name):
-        if len(n.args) == 1 and isinstance(n.args[0], ast.Name) \
-                and self.vars.get(n.args[0].id) in ELEM:
-            lst = n.args[0].id
-            self.need_defined(lst, n)
-            et = ELEM[self.vars[lst]]
-            cmp = "<" if name == "min" else ">"
-            v, x = self.fresh("v"), self.fresh("x")
-            return (f"{{ if {lst}.is_empty() {{ return Err(2); }} "
-                    f"let mut {v} = {lst}[0]; "
-                    f"for &{x} in &{lst}[1..] {{ if {x} {cmp} {v} {{ {v} = {x}; }} }} "
-                    f"{v} }}"), et
+        if len(n.args) == 1:
+            ref = self._list_ref(n.args[0])
+            if ref is not None:
+                setup, refcode, lt = ref
+                et = ELEM[lt]
+                cmp = "<" if name == "min" else ">"
+                v, x, w = self.fresh("v"), self.fresh("x"), self.fresh("w")
+                return (f"{{ {setup}let {w} = {refcode}; "
+                        f"if {w}.is_empty() {{ return Err(2); }} "
+                        f"let mut {v} = {w}[0]; "
+                        f"for &{x} in &{w}[1..] {{ if {x} {cmp} {v} {{ {v} = {x}; }} }} "
+                        f"{v} }}"), et
         if len(n.args) < 2:
             self.err(n, f"{name}() needs two or more arguments, or one list")
         items = [self.ex(a) for a in n.args]
@@ -1077,16 +1416,27 @@ class _FnGen:
 
     def b_len(self, n):
         a = n.args[0] if len(n.args) == 1 else None
-        if isinstance(a, ast.Name) and self.vars.get(a.id) in ELEM:
-            self.need_defined(a.id, a)
-            return f"({a.id}.len() as i64)", INT
-        self.err(n, "len() is only supported on list variables")
+        if a is not None:
+            ref = self._list_ref(a)
+            if ref is not None:
+                setup, refcode, _ = ref
+                if setup:
+                    return f"{{ {setup}(({refcode}).len() as i64) }}", INT
+                return f"(({refcode}).len() as i64)", INT
+            c, t = self.ex(a)
+            if _is_tuple(t):
+                return f"({len(_tuple_elems(t))}i64)", INT
+        self.err(n, "len() is only supported on lists, slices and tuples")
 
     def b_sum(self, n):
         a = n.args[0] if len(n.args) == 1 else None
-        if isinstance(a, ast.Name) and self.vars.get(a.id) == LINT:
-            self.need_defined(a.id, a)
-            return f"sum_i(&{a.id}[..])?", INT
+        if a is not None:
+            ref = self._list_ref(a)
+            if ref is not None and ref[2] == LINT:
+                setup, refcode, _ = ref
+                if setup:
+                    return f"{{ {setup}sum_i({refcode})? }}", INT
+                return f"sum_i({refcode})?", INT
         self.err(n, "sum() is only supported on int lists (float sums use compensated "
                     "summation in CPython and would not match)")
 
@@ -1227,6 +1577,11 @@ def _classify(v) -> Optional[str]:
         return INT if MIN_I64 <= v <= MAX_I64 else None
     if t is float:
         return FLOAT
+    if t is tuple:
+        elems = [_classify(x) for x in v]
+        if all(e in SCALARS for e in elems):
+            return _tuple_type(elems)
+        return None
     if t is list:
         if not v:
             return None
@@ -1274,11 +1629,15 @@ class _Spec:
         for t in argtypes:
             if t in SCALARS:
                 at.append(_CTYPE[t])
+            elif _is_tuple(t):
+                at += [_CTYPE[e] for e in _tuple_elems(t)]
             else:
                 at += [ctypes.c_void_p, ctypes.c_size_t]
+        if _is_tuple(ret):
+            at += [ctypes.POINTER(_CTYPE[e]) for e in _tuple_elems(ret)]
         at.append(ctypes.POINTER(ctypes.c_int32))
         fn.argtypes = at
-        fn.restype = _CTYPE[ret]
+        fn.restype = ctypes.c_int64 if _is_tuple(ret) else _CTYPE[ret]
         self.fn = fn
 
     def call(self, args):
@@ -1291,14 +1650,22 @@ class _Spec:
         for a, t in zip(args, self.argtypes):
             if t in SCALARS:
                 flat.append(a)
+            elif _is_tuple(t):
+                flat += list(a)
             else:
                 p, n, k = _to_buffer(a, t)
                 flat += [p, n]
                 keep.append(k)
+        outs = []
+        if _is_tuple(self.ret):
+            outs = [_CTYPE[e]() for e in _tuple_elems(self.ret)]
+            flat += [ctypes.byref(o) for o in outs]
         err = ctypes.c_int32(0)
         r = self.fn(*flat, ctypes.byref(err))
         if err.value:
             return _FALLBACK
+        if outs or _is_tuple(self.ret):
+            return tuple(o.value for o in outs)
         return r
 
 
@@ -1317,18 +1684,37 @@ def _build_rust(jf: "JitFunction", argtypes: Tuple[str, ...]):
         if t in SCALARS:
             sig.append(f"a{i}: {RS[t]}")
             call.append(f"a{i}")
+        elif _is_tuple(t):
+            elems = _tuple_elems(t)
+            for j, e in enumerate(elems):
+                sig.append(f"a{i}_{j}: {RS[e]}")
+            body = ", ".join(f"a{i}_{j}" for j in range(len(elems)))
+            call.append(f"({body}{',' if len(elems) == 1 else ''})")
         else:
             e = RS[ELEM[t]]
             sig.append(f"p{i}: *const {e}, n{i}: usize")
             call.append(f"unsafe {{ std::slice::from_raw_parts(if n{i} == 0 {{ std::ptr::NonNull::<{e}>::dangling().as_ptr() }} else {{ p{i} }}, n{i}) }}")
-    sig.append("err: *mut i32")
-    ret = RS[root.ret]
-    parts.append(
-        f'#[no_mangle]\npub extern "C" fn cp_entry({", ".join(sig)}) -> {ret} {{\n'
-        f'    match {root.name}({", ".join(call + ["0"])}) {{\n'
-        f'        Ok(v) => v,\n'
-        f'        Err(e) => {{ unsafe {{ *err = e; }} Default::default() }}\n'
-        f'    }}\n}}\n')
+    if _is_tuple(root.ret):
+        elems = _tuple_elems(root.ret)
+        for j, e in enumerate(elems):
+            sig.append(f"o{j}: *mut {RS[e]}")
+        sig.append("err: *mut i32")
+        writes = " ".join(f"unsafe {{ *o{j} = v.{j}; }}" for j in range(len(elems)))
+        parts.append(
+            f'#[no_mangle]\npub extern "C" fn cp_entry({", ".join(sig)}) -> i64 {{\n'
+            f'    match {root.name}({", ".join(call + ["0"])}) {{\n'
+            f'        Ok(v) => {{ {writes} 0 }},\n'
+            f'        Err(e) => {{ unsafe {{ *err = e; }} 0 }}\n'
+            f'    }}\n}}\n')
+    else:
+        sig.append("err: *mut i32")
+        ret = RS[root.ret]
+        parts.append(
+            f'#[no_mangle]\npub extern "C" fn cp_entry({", ".join(sig)}) -> {ret} {{\n'
+            f'    match {root.name}({", ".join(call + ["0"])}) {{\n'
+            f'        Ok(v) => v,\n'
+            f'        Err(e) => {{ unsafe {{ *err = e; }} Default::default() }}\n'
+            f'    }}\n}}\n')
     return "\n".join(parts), root, crate
 
 
