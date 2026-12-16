@@ -101,6 +101,29 @@ type R<T> = Result<T, i32>;
     if r != 0 && ((r < 0) != (b < 0)) { Ok(r + b) } else { Ok(r) }
 }
 #[inline(always)] fn div_f(a: f64, b: f64) -> R<f64> { if b == 0.0 { Err(3) } else { Ok(a / b) } }
+// Correctly-rounded i64/i64 -> f64, matching CPython long_true_divide.
+// (a as f64)/(b as f64) double-rounds and is 1 ulp off for large ints.
+fn div_i(a: i64, b: i64) -> R<f64> {
+    if b == 0 { return Err(3); }
+    if a == 0 { return Ok(0.0f64.copysign((a < 0) as i32 as f64 - (b < 0) as i32 as f64)); }
+    let neg = (a < 0) != (b < 0);
+    let x = (a as i128).unsigned_abs();
+    let y = (b as i128).unsigned_abs();
+    let e = (128 - x.leading_zeros()) as i32 - (128 - y.leading_zeros()) as i32;
+    let s = 60 - e;
+    let (num, den) = if s >= 0 { (x << s, y) } else { (x, y << (-s)) };
+    let q = num / den;
+    let sticky = num % den != 0;
+    let d = (128 - q.leading_zeros()) as i32 - 53;
+    let mut mant = q >> d;
+    let dropped = q & ((1u128 << d) - 1);
+    let half = 1u128 << (d - 1);
+    if dropped > half || (dropped == half && (sticky || mant % 2 == 1)) { mant += 1; }
+    let mut exp = d - s;
+    if mant == (1u128 << 53) { mant >>= 1; exp += 1; }
+    let v = (mant as f64) * 2.0f64.powi(exp);
+    Ok(if neg { -v } else { v })
+}
 fn divmod_f(a: f64, b: f64) -> R<(f64, f64)> {
     if b == 0.0 { return Err(3); }
     let mut m = a % b;
@@ -528,6 +551,11 @@ class _FnGen:
                 self.declare(s, e.id, t)
                 lines.append(f"{e.id} = {k};")
             return lines, False
+        if len(s.targets) > 1 and (isinstance(s.value, ast.List)
+                                   or (isinstance(s.value, ast.BinOp)
+                                       and isinstance(s.value.op, ast.Mult))):
+            self.err(s, "chained assignment of a list (a = b = [...]) aliases in Python "
+                        "and is not supported")
         for t in s.targets:
             lines += self.assign_value(s, t, s.value)
         return lines, False
@@ -756,6 +784,8 @@ class _FnGen:
                 return f"ck({a}.{meth}({b}))?", INT
             return f"({a} {s} {b})", FLOAT
         if isinstance(op, ast.Div):
+            if lt == INT and rt == INT:
+                return f"div_i({lc}, {rc})?", FLOAT
             return f"div_f(({a}) as f64, ({b}) as f64)?", FLOAT
         if isinstance(op, ast.FloorDiv):
             return (f"fdiv_i({a}, {b})?", INT) if t == INT else (f"fdiv_f({a}, {b})?", FLOAT)
@@ -1091,7 +1121,7 @@ def _classify(v) -> Optional[str]:
         if not v:
             return None
         kinds = set(map(type, v))
-        if kinds <= {int, bool}:
+        if kinds == {int}:
             return LINT
         if kinds == {float}:
             return LFLT
