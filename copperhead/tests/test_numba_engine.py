@@ -79,7 +79,7 @@ def test_unified_ir_and_selector():
     ir = from_ast(tree, "dot")
     assert ir.params == ["a", "b"] and len(ir.loops) == 1
     assert eligible_backends("auto", 4, numba_ok=True) == \
-        ["forward", "numba", "hybrid"]
+        ["forward", "numba", "hybrid", "python"]
     assert eligible_backends("rust") == ["rust"]
 
 
@@ -93,3 +93,21 @@ def test_reports_and_bridge():
     assert rep["ir"]["numba"]["return_type"] == "float64"
     assert f.backend_comparison()["timings_s"]
     assert "fn " in f.export_rust([1.0], [2.0])
+
+
+@needs_numba
+def test_auto_tournament_includes_cpython():
+    # Conversion/guard overhead makes native slower than CPython
+    # for a tiny dot product; CPython must be able to win, and the
+    # choice is cached per size bucket.
+    f = cp.jit(dot, engine="auto", warn=False)
+    assert f([1.0, 2.0], [3.0, 4.0]) == 11.0
+    table = f.backend_comparison()["timings_s"]
+    assert "python" in table
+    assert f.python_calls >= 1
+    # A much larger input gets its own tournament/choice entry.
+    n = 200000
+    a = [0.5] * n
+    b = [1.5] * n
+    assert f(a, b) == 0.75 * n
+    assert len(f._engine_choice) >= 2

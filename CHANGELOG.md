@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.3.6 — 2026-12-16
+
+### Fixed
+- **NEP 50 weak-operand validation** (independent-review
+  reproducers). A weak Python integer is converted to the promoted
+  dtype before arithmetic, so `int8(-127) + 128` raises
+  `OverflowError` even though the result fits -- proving the
+  *result* in range was not enough, and Numba returned `1` (the
+  in-place form committed the mutation). `NumericType` now tracks
+  the operand conversion policy separately from the result type
+  (`weak_range_checked` / `strong_dtype` / `checked_native`), and
+  the dtype guard requires every weak integer operand's interval to
+  fit the promoted dtype before binary/augassign arithmetic and
+  copy-back. Comparisons keep their different rule
+  (`int8(127) < 128` is `True`, no range check); explicit casts
+  decline when a weak operand may be out of the cast dtype's range
+  (`np.int8(128)` raises on NumPy >= 2, wrapped before -- declining
+  preserves the installed NumPy's semantics either way).
+- **NumPy warning/errstate semantics.** Element augassign that may
+  wrap declines (CPython warns, or raises `FloatingPointError`
+  under `errstate(over="raise")`; Numba silently committed), and
+  any NumPy-involved call declines while an errstate category is
+  `"raise"`. Tournament timing and differential verification
+  suppress warnings on their copies so a warning the real call
+  emits once is never duplicated.
+- **Return-type identity false positive.** A scalar result identical
+  to a converted scalar argument by small-int caching (`-1 is -1`)
+  bypassed NumPy return-type reconstruction; identity mapping is
+  now container-only.
+
+### Changed
+- **CPython is an auto-tournament candidate**, cached per
+  specialisation *and size bucket*: conversion/guard overhead made
+  native dot product slower than CPython, so plain Python must be
+  able to win the measured tournament (with a fast path that skips
+  the element scan once CPython has won a size bucket).
+- **List conversion/guard overhead cut.** Exact homogeneity checks
+  run at C speed (`set(map(type, ...))`), the dtype guard exits
+  early for pure-Python kernels, Numba list conversion goes through
+  `array.array` + `np.frombuffer`, proven read-only container
+  parameters skip copyback snapshot/decode/apply, and copyback
+  buffers bulk-copy through `array.array`. Benchmark harness dot
+  (200k): plain Rust 74.5 -> 16.8 ms, forward 27.7 -> 16.5 ms,
+  Numba 27.9 -> 16.8 ms (CPython 10.6 ms -- auto now picks CPython
+  there, honestly, instead of losing to it). Baseline regenerated.
+
 ## 1.3.5 — 2026-12-16
 
 ### Added

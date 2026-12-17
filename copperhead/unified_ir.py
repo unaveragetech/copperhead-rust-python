@@ -37,6 +37,15 @@ from dataclasses import dataclass, field
 
 _ORIGINS = ("python", "rust", "numpy")
 _OVERFLOW = ("arbitrary", "checked_fallback", "numpy_wrap", "ieee")
+# Operand conversion policy, tracked separately from the result type:
+# a weak Python integer adopts a NumPy operand's dtype under NEP 50,
+# but only after a range check -- ``int8(-127) + 128`` raises
+# OverflowError even though the mathematical result (1) fits int8,
+# because 128 itself is not representable in int8.  Comparisons and
+# explicit casts follow different rules (``int8(127) < 128`` is True;
+# ``np.int8(128)`` raises on NumPy >= 2), so the policy is a property
+# of the operand, not of the promoted result.
+_CONVERSION = ("weak_range_checked", "strong_dtype", "checked_native")
 
 
 @dataclass(frozen=True)
@@ -46,6 +55,7 @@ class NumericType:
     bits: object = None      # int width, or None = arbitrary precision
     signed: object = None    # bool for integers, else None
     overflow: str = "arbitrary"
+    conversion: str = "strong_dtype"
 
     def __post_init__(self):
         if self.origin not in _ORIGINS:
@@ -54,35 +64,46 @@ class NumericType:
             raise ValueError(f"unknown numeric kind {self.kind!r}")
         if self.overflow not in _OVERFLOW:
             raise ValueError(f"unknown overflow policy {self.overflow!r}")
+        if self.conversion not in _CONVERSION:
+            raise ValueError(
+                f"unknown conversion policy {self.conversion!r}")
 
     # -- constructors ---------------------------------------------------
     @classmethod
     def python_int(cls):
-        return cls("python", "integer", None, True, "arbitrary")
+        return cls("python", "integer", None, True, "arbitrary",
+                   "weak_range_checked")
 
     @classmethod
     def python_float(cls):
-        return cls("python", "float", 64, None, "ieee")
+        return cls("python", "float", 64, None, "ieee",
+                   "weak_range_checked")
 
     @classmethod
     def python_bool(cls):
-        return cls("python", "bool", None, None, "arbitrary")
+        return cls("python", "bool", None, None, "arbitrary",
+                   "weak_range_checked")
 
     @classmethod
     def rust_int(cls, bits=64, signed=True):
-        return cls("rust", "integer", bits, signed, "checked_fallback")
+        return cls("rust", "integer", bits, signed, "checked_fallback",
+                   "checked_native")
 
     @classmethod
     def rust_float(cls, bits=64):
-        return cls("rust", "float", bits, None, "ieee")
+        return cls("rust", "float", bits, None, "ieee",
+                   "checked_native")
 
     @classmethod
     def numpy(cls, kind, bits, signed=None):
         if kind == "integer":
-            return cls("numpy", kind, bits, bool(signed), "numpy_wrap")
+            return cls("numpy", kind, bits, bool(signed), "numpy_wrap",
+                       "strong_dtype")
         if kind == "float":
-            return cls("numpy", kind, bits, None, "ieee")
-        return cls("numpy", "bool", 8, None, "numpy_wrap")
+            return cls("numpy", kind, bits, None, "ieee",
+                       "strong_dtype")
+        return cls("numpy", "bool", 8, None, "numpy_wrap",
+                   "strong_dtype")
 
     @classmethod
     def from_numpy_dtype(cls, dtype):
@@ -145,6 +166,22 @@ class NumericType:
         if self.kind == "float":
             return f"float{self.bits}"
         return f"{'int' if self.signed else 'uint'}{self.bits}"
+
+    def weak_range_check_against(self, result):
+        """Range a weak operand must fit before arithmetic, or None.
+
+        A weak Python integer combined with a NumPy integer is
+        converted to the promoted dtype first, and NumPy raises
+        OverflowError when the operand itself is out of that dtype's
+        range -- regardless of whether the result would fit.  Weak
+        floats (promote to float64 / adopt float dtype) and strong
+        NumPy operands (already in dtype) need no such check.
+        """
+        if self.conversion != "weak_range_checked" \
+                or self.kind != "integer" or result is None \
+                or not result.is_numpy or result.kind != "integer":
+            return None
+        return result.int_range()
 
     def int_range(self):
         """(lo, hi) representable range for fixed-width ints, else None."""

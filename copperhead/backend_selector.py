@@ -17,7 +17,10 @@ def eligible_backends(engine="auto", optimize_level=0, numba_ok=False,
     """Ordered candidate list, safe default first."""
     if engine in ("rust", "forward", "numba", "hybrid", "python"):
         return [engine]
-    # auto: tournament among everything available + verified upstream
+    # auto: tournament among everything available + verified
+    # upstream, plus CPython itself -- conversion/guard overhead
+    # can make native slower than plain Python, so Python must be
+    # able to win the measured tournament.
     out = []
     if rust_ok:
         out.append("forward" if optimize_level else "rust")
@@ -25,4 +28,5 @@ def eligible_backends(engine="auto", optimize_level=0, numba_ok=False,
         out.append("numba")
     if rust_ok and numba_ok and optimize_level:
         out.append("hybrid")
-    return out or ["python"]
+    out.append("python")
+    return out

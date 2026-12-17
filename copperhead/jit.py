@@ -5212,19 +5212,36 @@ def _classify(v) -> Optional[str]:
     if t is dict:
         if not v:
             return None  # key/value types unknowable; runs in Python
-        # Identity checks only: hashing type objects would invoke a
-        # custom metaclass __hash__ during classification.
-        if all(type(k) is int for k in v) \
-                and all(MIN_I64 <= k <= MAX_I64 for k in v):
+        # Exact-type homogeneity via set(map(type, ...)): C-speed,
+        # unlike a per-element Python predicate -- classification
+        # runs on every call, so a 200k-element container must not
+        # cost milliseconds of guard overhead (it made dot product
+        # slower than CPython).  The first key/value must already
+        # be an exact builtin scalar type before the set scan, so
+        # the common case never hashes a custom type object.
+        k0 = type(next(iter(v)))
+        if k0 is int:
+            if set(map(type, v)) != {int} or \
+                    not (MIN_I64 <= min(v) and max(v) <= MAX_I64):
+                return None
             kt = INT
-        elif all(type(k) is str for k in v):
+        elif k0 is str:
+            if set(map(type, v)) != {str}:
+                return None
             kt = STR
         else:
             return None
-        if all(type(x) is int for x in v.values()) \
-                and all(MIN_I64 <= x <= MAX_I64 for x in v.values()):
+        vals = v.values()
+        v0 = type(next(iter(vals)))
+        if v0 is int:
+            if set(map(type, vals)) != {int} or \
+                    not (MIN_I64 <= min(vals)
+                         and max(vals) <= MAX_I64):
+                return None
             vt = INT
-        elif all(type(x) is float for x in v.values()):
+        elif v0 is float:
+            if set(map(type, vals)) != {float}:
+                return None
             vt = FLOAT
         else:
             return None
@@ -5237,12 +5254,14 @@ def _classify(v) -> Optional[str]:
     if t is list:
         if not v:
             return None
-        if all(type(x) is int for x in v):
-            return LINT
-        if all(type(x) is float for x in v):
-            return LFLT
-        if all(type(x) is str for x in v):
-            return LSTR
+        # See dict branch: exact homogeneity at C speed.
+        t0 = type(v[0])
+        if t0 is int:
+            return LINT if set(map(type, v)) == {int} else None
+        if t0 is float:
+            return LFLT if set(map(type, v)) == {float} else None
+        if t0 is str:
+            return LSTR if set(map(type, v)) == {str} else None
         return None
     if t is array.array:
         return LINT if v.typecode == "q" else LFLT if v.typecode == "d" else None
@@ -5366,6 +5385,83 @@ def _decode_buffers(t, bufs):
     raise AssertionError(t)
 
 
+_READONLY_CALLS = {"len", "min", "max", "sum", "abs", "enumerate",
+                   "zip", "range", "sorted", "reversed", "bool",
+                   "int", "float", "ord"}
+_MUTATING_METHODS = {"append", "extend", "insert", "remove", "pop",
+                     "clear", "sort", "reverse", "update", "add",
+                     "discard", "setdefault", "popitem"}
+
+
+def _readonly_params(tree, params):
+    """Parameter indices proven never mutated by the function body.
+
+    Conservative: subscript store/augassign/delete, name augassign,
+    mutating method calls, passing the parameter (or an alias) to
+    any non-read-only call, storing it into a container, or a
+    nested function/global statement all count as mutation.  Used
+    to skip copyback snapshot/decode/apply for read-only container
+    parameters -- that decode dominated large-list call overhead.
+    """
+    if tree is None:
+        return ()
+    aliases = {name: i for i, name in enumerate(params)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            t, v = node.targets[0], node.value
+            pairs = list(zip(t.elts, v.elts)) if \
+                isinstance(t, (ast.Tuple, ast.List)) and \
+                isinstance(v, (ast.Tuple, ast.List)) and \
+                len(t.elts) == len(v.elts) else [(t, v)]
+            for t, v in pairs:
+                if isinstance(t, ast.Name) and t.id not in params and \
+                        isinstance(v, ast.Name) and v.id in aliases:
+                    aliases[t.id] = aliases[v.id]
+    mutated = set()
+
+    def base_index(node):
+        while isinstance(node, ast.Subscript):
+            node = node.value
+        if isinstance(node, ast.Name):
+            return aliases.get(node.id)
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Global, ast.Nonlocal,
+                             ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.Lambda)) and node is not tree:
+            return ()
+        if isinstance(node, ast.Subscript) and \
+                isinstance(node.ctx, (ast.Store, ast.Del)):
+            idx = base_index(node)
+            if idx is not None:
+                mutated.add(idx)
+        elif isinstance(node, ast.AugAssign):
+            idx = base_index(node.target)
+            if idx is not None:
+                mutated.add(idx)
+        elif isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Attribute) and \
+                    f.attr in _MUTATING_METHODS:
+                idx = base_index(f.value)
+                if idx is not None:
+                    mutated.add(idx)
+            pure = isinstance(f, ast.Name) and f.id in _READONLY_CALLS
+            if not pure:
+                for a in list(node.args) + [k.value for k in
+                                            node.keywords]:
+                    if isinstance(a, ast.Name) and a.id in aliases:
+                        mutated.add(aliases[a.id])
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Dict, ast.Set)):
+            elts = node.elts if hasattr(node, "elts") else \
+                list(node.keys) + list(node.values)
+            for elt in elts:
+                if isinstance(elt, ast.Name) and elt.id in aliases:
+                    mutated.add(aliases[elt.id])
+    return tuple(i for i in range(len(params)) if i not in mutated)
+
+
 class _Spec:
     """A compiled specialisation ready to call."""
 
@@ -5446,14 +5542,25 @@ class _Spec:
                 free.restype = None
             self._frees[kind] = free
 
+    def _free_buf(self, buf, kind):
+        ptr, n, cap = buf[0].value, buf[1].value, buf[2].value
+        if cap and self._frees.get(kind) is not None:
+            self._frees[kind](ptr, n, cap)
+
     def _read_buf(self, buf, kind):
         ptr, n, cap = buf[0].value, buf[1].value, buf[2].value
         try:
             if n == 0:
                 return []
-            tc = {"u32": ctypes.c_uint32, "i64": ctypes.c_int64,
-                  "f64": ctypes.c_double, "u8": ctypes.c_ubyte}[kind]
-            return list((tc * n).from_address(ptr))
+            # Bulk-copy through array.array (C memcpy) instead of
+            # iterating a ctypes array element by element in
+            # Python -- copyback decode dominated dot-product
+            # overhead at large n.
+            code, size = {"u32": ("I", 4), "i64": ("q", 8),
+                          "f64": ("d", 8), "u8": ("B", 1)}[kind]
+            arr = array.array(code)
+            arr.frombytes(ctypes.string_at(ptr, n * size))
+            return list(arr)
         finally:
             if cap and self._frees.get(kind) is not None:
                 self._frees[kind](ptr, n, cap)
@@ -5516,8 +5623,20 @@ class _Spec:
         r = self.fn(*flat, ctypes.byref(err))
         # Decode every buffer exactly once (frees Rust memory).
         decoded = []
-        for group in buf_groups:
-            decoded.append([self._read_buf(buf, kind) for buf, kind in group])
+        cb_start = len(buf_groups) - len(self._cb_bufs)
+        for gi2, group in enumerate(buf_groups):
+            if gi2 >= cb_start and \
+                    self.container_params[gi2 - cb_start] in \
+                    self.readonly_containers:
+                # Proven read-only parameter: copyback is never
+                # applied, so free the buffer without decoding it
+                # (decoding two 200k lists dominated dot overhead).
+                for buf, kind in group:
+                    self._free_buf(buf, kind)
+                decoded.append([[] for _ in group])
+            else:
+                decoded.append([self._read_buf(buf, kind)
+                                for buf, kind in group])
         gi = 0
         yielded = None
         if self.is_generator:
@@ -5836,14 +5955,16 @@ class JitFunction:
             self._numba_options.get("parallel"))
         self._numba_engine = None
         self._numba_unavailable = False
-        self._engine_choice = {}   # arg-type tuple -> 'rust'|'numba'
-        self._engine_notes = {}    # arg-type tuple -> explanation
+        self._engine_choice = {}   # (types, size bucket) -> engine
+        self._engine_notes = {}    # (types, size bucket) -> note
+        self._auto_fast = {}       # cheap descriptor -> choice
         self.numba_calls = 0
         self._tournament_table = {}
         self._specs: Dict[Tuple[str, ...], Any] = {}
         self._reasons: Dict[Tuple[str, ...], str] = {}
         self._warned = False
         self._tree = None
+        self._readonly_params = ()
         self._source_unavailable = False
         self._bytecode_constants = []
         self._bytecode_param_constants = {}
@@ -5888,6 +6009,7 @@ class JitFunction:
             self._tree = fd
             self._line_offset = func.__code__.co_firstlineno - 1
             self._params = [a.arg for a in fd.args.posonlyargs + fd.args.args]
+            self._readonly_params = _readonly_params(fd, self._params)
             # Identity: every return returns the same parameter and the
             # body ends in a return -> native result maps back to the
             # caller's original object (copy-back already applied).
@@ -6160,7 +6282,7 @@ class JitFunction:
             msg = f"compiled to Rust ({', '.join(at)})"
             if self._engine != "rust":
                 msg += "; engine=" + self._engine_notes.get(
-                    at, self._engine)
+                    self._auto_key(args, at), self._engine)
             report = self._optimizer_reports.get(at)
             if report is not None:
                 msg += f"; {report.summary()}"
@@ -6201,7 +6323,9 @@ class JitFunction:
             lib = build_library(src)
             return _Spec(lib, at, root.ret, list(crate.guards), src,
                          is_generator=getattr(self, "_is_generator", False),
-                         yield_type=getattr(root, "yield_type", None))
+                         yield_type=getattr(root, "yield_type", None),
+                         readonly_containers=getattr(
+                             self, "_readonly_params", ()))
 
         if not self._optimize_level:
             return plain_spec()
@@ -6237,8 +6361,10 @@ class JitFunction:
                          result.source,
                          is_generator=getattr(self, "_is_generator", False),
                          yield_type=getattr(root, "yield_type", None),
-                         readonly_containers=readonly_containers(
-                             result.source))
+                         readonly_containers=tuple(sorted(set(
+                             readonly_containers(result.source))
+                             | set(getattr(self, "_readonly_params",
+                                           ())))))
             return result, spec
 
         def verify(plain, opt_spec, readonly):
@@ -6276,6 +6402,11 @@ class JitFunction:
                                   and e_err == g_err)
                         if ok:
                             for idx, data in e_cb.items():
+                                if idx in plain.readonly_containers:
+                                    # Proven read-only in Python:
+                                    # plain copyback is a placeholder,
+                                    # never applied.
+                                    continue
                                 if idx in readonly:
                                     if not _values_equal(data, args[idx]):
                                         ok = False
@@ -6390,6 +6521,8 @@ class JitFunction:
         def gen():
             snapshot = {}
             for i in spec.container_params:
+                if i in spec.readonly_containers:
+                    continue
                 a = args[i]
                 snapshot[i] = list(a) if type(a) is list else dict(a)
             try:
@@ -6448,7 +6581,10 @@ class JitFunction:
         return {
             "function": self.__name__, "engine": self._engine,
             "optimize_level": self._optimize_level,
-            "choice": self._engine_notes.get(at or (), None),
+            "choice": self._engine_notes.get(
+                self._auto_key(args, at), None) if args else
+            (next(reversed(self._engine_notes.values()), None)
+             if self._engine_notes else None),
             "optimizer": report.summary() if report else None,
             "ir": ir.summary(),
             "calls": {"native": self.native_calls,
@@ -6511,17 +6647,73 @@ class JitFunction:
             self.native_calls += 1
         return ok, value
 
-    def _auto_choice(self, args):
-        """Pick rust vs numba per specialisation by measuring both.
+    @staticmethod
+    def _size_bucket(args):
+        size = 0
+        for a in args:
+            if type(a) in (list, dict, str, tuple):
+                size = max(size, len(a))
+            elif type(a) is int:
+                size = max(size, abs(a))
+            elif getattr(a, "shape", None) is not None:
+                try:
+                    size = max(size, int(a.size))
+                except Exception:
+                    pass
+        return size.bit_length()
 
-        Both engines must first produce the CPython-verified result
-        (Numba via try_call verification, Rust via its own build);
-        timing uses deep-copied arguments so container mutation
-        cannot leak between repetitions.  Any failure defaults to
-        Rust, the historical behaviour.
+    @classmethod
+    def _auto_key(cls, args, at):
+        """Specialisation + size bucket for the auto tournament.
+
+        The fastest engine depends on input size (CPython wins a
+        3-element dot product, native wins at 200k), so the choice
+        is cached per size bucket -- largest container length /
+        integer magnitude, by bit length -- not per type alone.
         """
-        at = self._types_of(args)
-        key = at or ()
+        return (at or (), cls._size_bucket(args))
+
+    @classmethod
+    def _auto_fast_key(cls, args):
+        """Cheap descriptor for the auto-python fast path.
+
+        Full classification scans every container element; when a
+        previous tournament at this size bucket chose CPython,
+        running CPython is exact regardless of element homogeneity,
+        so the scan can be skipped entirely.
+        """
+        parts = []
+        for a in args:
+            t = type(a)
+            if t in (list, tuple):
+                parts.append((t.__name__,
+                              type(a[0]).__name__ if a else None))
+            elif t is dict:
+                parts.append(("dict",
+                              type(next(iter(a))).__name__ if a
+                              else None))
+            elif getattr(a, "dtype", None) is not None:
+                parts.append(("ndarray", str(a.dtype)))
+            else:
+                parts.append((t.__name__,))
+        return (tuple(parts), cls._size_bucket(args))
+
+    def _auto_choice(self, args, at=None):
+        """Pick rust vs numba vs CPython per specialisation+size.
+
+        Native engines must first produce the CPython-verified
+        result (Numba via try_call verification, Rust via its own
+        build); CPython itself is a tournament candidate, because
+        conversion/guard overhead can make native slower than
+        plain Python (dot product: native was 2-8x slower).
+        Timing uses deep-copied arguments so container mutation
+        cannot leak between repetitions, and native candidate
+        timings include their full per-call conversion/guard cost.
+        Any selection failure defaults to Rust.
+        """
+        if at is None:
+            at = self._types_of(args)
+        key = self._auto_key(args, at)
         if key in self._engine_choice:
             return self._engine_choice[key]
         # Verification/tournament run on copies: a mutating function
@@ -6530,46 +6722,65 @@ class JitFunction:
         args = tuple(_copy.deepcopy(list(args)))
         choice, note = "rust", "auto: rust (default)"
         try:
+            from .autotuner import tournament
+
+            def run_tournament(candidates):
+                winner, table = tournament(candidates, args, reps=5)
+                self._tournament_table = table
+                parts = " vs ".join(
+                    f"{name} {table[name]*1e3:.3f}ms"
+                    if table.get(name) is not None else f"{name} n/a"
+                    for name in candidates)
+                return winner, f"auto: {winner} ({parts}, best of 5)"
+
+            def python_candidate(a):
+                return self._py(*a)
+
             eng = self._get_numba_engine()
-            if eng is None:
-                note = "auto: rust (numba not installed)"
-            else:
+            numba_ok = False
+            if eng is not None:
                 probes = (self._probe_variants(args)
                           if eng.needs_verification(args) else ())
-                ok, _ = eng.try_call(args, self._py, probe_variants=probes)
-                if getattr(self, "_returns_param", None) is not None:
-                    # Rust returns an independent copy; only Numba
-                    # (identity-mapped) or CPython preserve identity.
-                    if ok:
-                        choice, note = "numba", "auto: numba (identity return)"
-                    else:
-                        choice, note = "python", "auto: python (identity return)"
-                elif not ok:
-                    note = "auto: rust (numba declined)"
+                numba_ok, _ = eng.try_call(
+                    args, self._py, probe_variants=probes)
+            if getattr(self, "_returns_param", None) is not None:
+                # Rust returns an independent copy; only Numba
+                # (identity-mapped) or CPython preserve identity.
+                if numba_ok:
+                    choice, note = "numba", \
+                        "auto: numba (identity return)"
                 else:
-                    spec = self._get_spec(at, sample=args) if at else None
-                    if spec is None:
-                        choice, note = "numba", "auto: numba (rust declined)"
-                    else:
-                        from .autotuner import tournament
-                        def _numba_candidate(a):
-                            ok, val = eng.try_call(a, self._py)
-                            if not ok:
-                                raise RuntimeError(val)
-                            return val
-                        winner, table = tournament(
-                            {"rust": lambda a: spec.call(a),
-                             "numba": _numba_candidate},
-                            args, reps=5)
-                        choice = winner
-                        self._tournament_table = table
-                        note = (f"auto: {choice} (rust "
-                                f"{table['rust']*1e3:.3f}ms vs numba "
-                                f"{table['numba']*1e3:.3f}ms, best of 5)")
+                    choice, note = "python", \
+                        "auto: python (identity return)"
+            else:
+                spec = self._get_spec(at, sample=args) if at else None
+                candidates = {}
+                if spec is not None:
+                    def rust_candidate(a, spec=spec):
+                        r = spec.call(a)
+                        if r is _FALLBACK or r[2]:
+                            raise RuntimeError("rust candidate failed")
+                        return r[0]
+                    candidates["rust"] = rust_candidate
+                if numba_ok:
+                    def numba_candidate(a):
+                        ok, val = eng.try_call(a, self._py)
+                        if not ok:
+                            raise RuntimeError(val)
+                        return val
+                    candidates["numba"] = numba_candidate
+                candidates["python"] = python_candidate
+                if len(candidates) == 1:
+                    choice = "python"
+                    note = "auto: python (native engines declined)"
+                else:
+                    choice, note = run_tournament(candidates)
         except Exception as e:
-            note = f"auto: rust (selection failed: {type(e).__name__})"
+            choice, note = "rust", \
+                f"auto: rust (selection failed: {type(e).__name__})"
         self._engine_choice[key] = choice
         self._engine_notes[key] = note
+        self._auto_fast[self._auto_fast_key(args)] = choice
         return choice
 
     def __call__(self, *args, **kwargs):
@@ -6585,8 +6796,14 @@ class JitFunction:
             self._warn_once(value)
             self.python_calls += 1
             return self._py(*args)
+        at = None
         if self._engine == "auto":
-            choice = self._auto_choice(args)
+            if self._auto_fast.get(self._auto_fast_key(args)) == \
+                    "python":
+                self.python_calls += 1
+                return self._py(*args)
+            at = self._types_of(args)
+            choice = self._auto_choice(args, at)
             if choice == "python":
                 self.python_calls += 1
                 return self._py(*args)
@@ -6599,8 +6816,9 @@ class JitFunction:
                 if getattr(self, "_returns_param", None) is not None:
                     self.python_calls += 1
                     return self._py(*args)
-                self._engine_choice[self._types_of(args) or ()] = "rust"
-        at = self._types_of(args)
+                self._engine_choice[self._auto_key(args, at)] = "rust"
+        if at is None:
+            at = self._types_of(args)
         spec = self._get_spec(at, sample=args) if at is not None else None
         if spec is not None:
             # Mutation safety: the same container passed twice, or a
@@ -6615,6 +6833,8 @@ class JitFunction:
         if spec is not None:
             snapshot = {}
             for i in spec.container_params:
+                if i in spec.readonly_containers:
+                    continue
                 a = args[i]
                 snapshot[i] = list(a) if type(a) is list else dict(a)
             try:

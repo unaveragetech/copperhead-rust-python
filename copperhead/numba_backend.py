@@ -222,21 +222,36 @@ def _to_numba_arg(a):
     if t is list:
         if not a:
             return None, False
-        kind = _homogeneous_kind(a)
-        if kind is None:
-            return None, False
-        if kind == "str":
+        # Exact homogeneity at C speed, then bulk conversion via
+        # array.array + np.frombuffer: np.array(list) and a
+        # min/max range scan each cost milliseconds at 200k
+        # elements and made Numba dot slower than CPython.
+        # array('q', ...) itself range-checks int64.
+        t0 = type(a[0])
+        if t0 is str:
+            if set(map(type, a)) != {str}:
+                return None, False
             from numba import typed
             out = typed.List.empty_list(_numba_type("str"))
             for x in a:
                 out.append(x)
             return out, True
+        if t0 is int:
+            code, kind = "q", "int"
+        elif t0 is float:
+            code, kind = "d", "float"
+        else:
+            return None, False
+        if set(map(type, a)) != {t0}:
+            return None, False
+        import array as _array
         import numpy as np
         try:
-            arr = np.array(a, dtype=np.int64 if kind == "int"
-                           else np.float64)
+            buf = _array.array(code, a)
         except (TypeError, ValueError, OverflowError):
             return None, False
+        arr = np.frombuffer(buf, dtype=np.int64 if kind == "int"
+                            else np.float64)
         if kind == "float" and not np.isfinite(arr).all():
             return None, False
         return arr, True
@@ -1128,6 +1143,22 @@ _NP_CASTS = {f"{p}{b}" for p in ("int", "uint", "float")
 def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
                  has_np_ref=None):
     """(decline reason, return spec) for NumPy dtype semantics."""
+    # Fast path: no NumPy argument and no np.* reference means no
+    # dtype semantics to preserve (NumPy scalars hiding inside a
+    # Python container decline at conversion, which requires exact
+    # homogeneous Python kinds).  Skipping the container scans here
+    # keeps pure-Python kernels (dot over lists) from paying guard
+    # overhead proportional to input size on every call.
+    if has_np_ref is None:
+        has_np_ref = any(
+            isinstance(n, ast.Attribute)
+            and isinstance(n.value, ast.Name)
+            and n.value.id in ("np", "numpy")
+            for n in ast.walk(tree))
+    if not has_np_ref and not any(
+            _is_ndarray(a) or _numpy_scalar_type(a) is not None
+            for a in args):
+        return None, None
     aliases = _alias_map(tree, params)
     env = {}          # name -> NumericType or None (unknown/non-numeric)
     containers = {}   # name -> (container kind, elem NumericType, ndim)
@@ -1185,15 +1216,6 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
             env[name] = NumericType.from_python_value(a)
     for name, val in globals_snapshot.items():
         env[name] = NumericType.from_python_value(val)
-    if not has_numpy:
-        if has_np_ref is None:
-            has_np_ref = any(
-                isinstance(n, ast.Attribute)
-                and isinstance(n.value, ast.Name)
-                and n.value.id in ("np", "numpy")
-                for n in ast.walk(tree))
-        if not has_np_ref:
-            return None, None
 
     # Loop-carried names per node: narrow arithmetic on a loop-carried
     # value cannot be range-proven from one abstract iteration (the
@@ -1242,7 +1264,34 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
             return types[0]
         return None
 
-    def check_arith(node, op, lt, rt, result):
+    def weak_operand_reason(lt, rt, result, left_node, right_node):
+        """NEP 50 weak-operand range check, or a decline reason.
+
+        A weak Python integer is converted to the promoted dtype
+        before arithmetic; NumPy raises OverflowError when the
+        operand itself is out of range, even if the result would
+        fit (int8(-127) + 128).  Proving the *result* in range is
+        therefore not enough -- each weak operand's interval must
+        fit the promoted dtype.  Division is exempt (it promotes
+        to float64: int8(-127) / 128 is fine) and comparisons are
+        handled separately (int8(127) < 128 is True, no check).
+        """
+        for t, operand in ((lt, left_node), (rt, right_node)):
+            if t is None:
+                continue
+            rng = t.weak_range_check_against(result)
+            if rng is None:
+                continue
+            iv = interval_of(operand) if operand is not None else None
+            if iv is None or not (rng[0] <= iv[0] and iv[1] <= rng[1]):
+                return ("numba engine declined: weak Python integer "
+                        f"operand may be out of bounds for {result} "
+                        "(CPython raises OverflowError before "
+                        "arithmetic; Numba promotion would not)")
+        return None
+
+    def check_arith(node, op, lt, rt, result, left_node=None,
+                    right_node=None):
         """Decline reason for a binary/augassign operation, or None."""
         if result is None:
             return ("numba engine declined: NumPy dtype promotion "
@@ -1250,6 +1299,11 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
         if result.kind == "bool":
             return ("numba engine declined: bool dtype arithmetic "
                     "semantics cannot be preserved")
+        if not isinstance(op, ast.Div):
+            r = weak_operand_reason(lt, rt, result, left_node,
+                                    right_node)
+            if r:
+                return r
         if isinstance(op, ast.Div):
             if result.kind == "float" and result.bits < 64:
                 return ("numba engine declined: float32 division "
@@ -1334,7 +1388,8 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
                 return None
             result = lt.promote(rt)
             if lt.is_numpy or rt.is_numpy:
-                r = check_arith(node, node.op, lt, rt, result)
+                r = check_arith(node, node.op, lt, rt, result,
+                                node.left, node.right)
                 if r:
                     reason(r)
             return result
@@ -1449,11 +1504,24 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
                     "floor", "ceil", "trunc", "gcd") else \
                     NumericType.python_float()
             if base in ("np", "numpy"):
-                for a in node.args:
-                    expr_type(a)
+                arg_types = [expr_type(a) for a in node.args]
                 if f.attr in _NP_CASTS:
-                    return NumericType.from_numpy_dtype(
+                    cast = NumericType.from_numpy_dtype(
                         "bool" if f.attr.startswith("bool") else f.attr)
+                    # Explicit casts follow their own conversion
+                    # rule: np.int8(128) raises OverflowError on
+                    # NumPy >= 2 (it wrapped before), so a weak
+                    # operand that may be out of the cast dtype's
+                    # range declines rather than guessing the
+                    # installed NumPy's behaviour.
+                    if cast is not None and arg_types and \
+                            arg_types[0] is not None:
+                        r = weak_operand_reason(
+                            arg_types[0], None, cast,
+                            node.args[0], None)
+                        if r:
+                            reason(r)
+                    return cast
                 reason(f"numba engine declined: numpy.{f.attr}() "
                        "dtype semantics cannot be established")
                 return None
@@ -1661,7 +1729,8 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
                     if cur is not None and rt is not None and \
                             (cur.is_numpy or rt.is_numpy):
                         result = cur.promote(rt)
-                        r = check_arith(node, node.op, cur, rt, result)
+                        r = check_arith(node, node.op, cur, rt, result,
+                                        node.target, node.value)
                         if r:
                             reason(r)
             elif isinstance(node.target, ast.Subscript):
@@ -1670,9 +1739,13 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
                 if cont is not None and cont[0] == "ndarray" and \
                         not sliced and depth >= cont[2]:
                     elem = cont[1]
-                    # In-place element augassign casts back to the
-                    # dtype in both engines (wrap included), for
-                    # +,-,* with a same-kind operand.
+                    # In-place element augassign: the weak-operand
+                    # range check applies before any copy-back
+                    # (a[0] += 128 on int8 raises OverflowError and
+                    # leaves the array untouched), and a result that
+                    # may wrap declines -- CPython warns (or raises
+                    # FloatingPointError under errstate over='raise')
+                    # on the wrap, Numba would silently commit it.
                     if not isinstance(node.op, (ast.Add, ast.Sub,
                                                 ast.Mult)):
                         reason("numba engine declined: ndarray "
@@ -1684,6 +1757,21 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
                         reason("numba engine declined: ndarray "
                                "element augassign kind change cannot "
                                "be preserved")
+                    elif vt is not None:
+                        r = weak_operand_reason(elem, vt, elem,
+                                                node.target,
+                                                node.value)
+                        if r:
+                            reason(r)
+                        elif elem.kind == "integer" and \
+                                elem.bits is not None and \
+                                elem.bits < 64 and \
+                                not in_range(node, elem):
+                            reason("numba engine declined: ndarray "
+                                   f"element augassign on {elem} may "
+                                   "wrap (CPython warns / errstate "
+                                   "raises; Numba would silently "
+                                   "commit)")
                 elif cont is not None and cont[0] in ("list", "dict"):
                     if vt is not None and vt.is_numpy:
                         reason("numba engine declined: NumPy-typed "
@@ -2280,6 +2368,17 @@ class _Interval:
                 self._note_literal_length([node.target], node.value)
                 self._assign_target(node.target, iv, repeat)
         elif isinstance(node, ast.AugAssign):
+            # Record the target's pre-operation interval: the dtype
+            # guard's weak-operand check needs it when the target is
+            # the weak Python operand (s = 128; s += int8_value).
+            if isinstance(node.target, ast.Name):
+                prev = self.node_intervals.get(id(node.target))
+                cur_iv = self.env.get(node.target.id)
+                if prev is None:
+                    self.node_intervals[id(node.target)] = cur_iv
+                elif prev is not _UNKNOWN_INT:
+                    self.node_intervals[id(node.target)] = _join(
+                        prev, cur_iv)
             rhs = self.expr(node.value)
             self._assign_target(node.target, rhs, repeat,
                                 aug_op=node.op, rhs_iv=rhs)
@@ -2779,6 +2878,25 @@ class NumbaEngine:
             return self._analysis.reason, (), None
         if snap is None:
             return "numba engine declined: guarded global changed type", (), None
+        # NumPy errstate: under over/divide/invalid/under='raise',
+        # CPython raises FloatingPointError where Numba would
+        # silently produce the wrapped/inf/NaN result.  Decline so
+        # the fallback reproduces the exact exception (and leaves
+        # containers untouched).  Only checked when NumPy is
+        # involved, so pure-Python kernels pay nothing.
+        if self._has_np_ref or any(
+                _is_ndarray(a) or _is_numpy_scalar(a) for a in args):
+            try:
+                import numpy as np
+                err = np.geterr()
+            except Exception:
+                err = {}
+            raised = [k for k in ("over", "divide", "invalid",
+                                  "under") if err.get(k) == "raise"]
+            if raised:
+                return ("numba engine declined: numpy errstate "
+                        f"{raised[0]}='raise' semantics cannot be "
+                        "preserved"), (), None
         containers = [a for a in args
                       if type(a) in (list, dict) or _is_ndarray(a)]
         if len({id(c) for c in containers}) != len(containers):
@@ -2875,7 +2993,13 @@ class NumbaEngine:
         if self._analysis.returns_param is not None:
             return args[self._analysis.returns_param]
         for i, c in enumerate(converted):
-            if result is c:
+            # Identity mapping only for containers: a scalar result
+            # can be identical to a converted scalar argument by
+            # coincidence (small-int caching: result -1 `is` the
+            # argument -1), which must not bypass return-type
+            # reconstruction.
+            if result is c and (_is_ndarray(c) or _is_typed_list(c)
+                                or _is_typed_dict(c)):
                 return args[i]
         return _apply_return_spec(result, return_spec)
 
@@ -3032,8 +3156,14 @@ class NumbaEngine:
             outcome = {}
 
             def run_py(py_args=py_args, outcome=outcome):
+                # Suppress warnings: verification runs on copies and
+                # must not duplicate a warning the real call emits
+                # once (or, on native success, correctly never).
+                import warnings as _warnings
                 try:
-                    outcome["value"] = py_func(*py_args)
+                    with _warnings.catch_warnings():
+                        _warnings.simplefilter("ignore")
+                        outcome["value"] = py_func(*py_args)
                 except Exception as e:
                     outcome["error"] = e
 

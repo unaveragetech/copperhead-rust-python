@@ -1,567 +1,555 @@
 {
-  "meta": {
-    "python": "3.12.3",
-    "platform": "Linux-7.0.0-57-generic-x86_64-with-glibc2.39",
-    "copperhead": "1.3.2",
-    "date": "2026-12-17",
-    "reps": 5
+ "meta": {
+  "python": "3.12.3",
+  "platform": "Linux-7.0.0-57-generic-x86_64-with-glibc2.39",
+  "copperhead": "1.3.5",
+  "date": "2026-12-17",
+  "reps": 5
+ },
+ "workloads": {
+  "showcase/n_body": {
+   "plain": {
+    "median_ms": 3.2425,
+    "min_ms": 3.1909,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 49.28
+   },
+   "forward": {
+    "median_ms": 3.2042,
+    "min_ms": 3.1513,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 49.87
+   },
+   "numba": {
+    "median_ms": 3.9534,
+    "min_ms": 3.6358,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 40.42
+   },
+   "cpython": {
+    "median_ms": 159.7808,
+    "min_ms": 156.166,
+    "reps": 3,
+    "correct": true
+   }
   },
-  "workloads": {
-    "showcase/n_body": {
-      "plain": {
-        "median_ms": 3.2896,
-        "min_ms": 3.1396,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 48.46
-      },
-      "forward": {
-        "median_ms": 3.2234,
-        "min_ms": 3.1433,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 49.46
-      },
-      "numba": {
-        "median_ms": 2.9728,
-        "min_ms": 2.9441,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 53.63
-      },
-      "cpython": {
-        "median_ms": 159.4247,
-        "min_ms": 157.5252,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "showcase/raytrace": {
-      "plain": {
-        "median_ms": 14.4969,
-        "min_ms": 14.1717,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 5.71
-      },
-      "forward": {
-        "median_ms": 14.3746,
-        "min_ms": 14.1761,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 5.76
-      },
-      "numba": {
-        "median_ms": 2.21,
-        "min_ms": 2.1682,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 37.47
-      },
-      "cpython": {
-        "median_ms": 82.8132,
-        "min_ms": 82.7487,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "showcase/matrix": {
-      "plain": {
-        "median_ms": 0.8896,
-        "min_ms": 0.8258,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 56.1
-      },
-      "forward": {
-        "median_ms": 0.8345,
-        "min_ms": 0.8208,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 59.81
-      },
-      "numba": {
-        "median_ms": 1.0129,
-        "min_ms": 0.9304,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 49.27
-      },
-      "cpython": {
-        "median_ms": 49.9093,
-        "min_ms": 49.6964,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "showcase/monte": {
-      "plain": {
-        "median_ms": 19.0955,
-        "min_ms": 19.0129,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 59.23
-      },
-      "forward": {
-        "median_ms": 6.0621,
-        "min_ms": 6.0063,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 186.58
-      },
-      "numba": {
-        "median_ms": 9.7808,
-        "min_ms": 9.7208,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 115.64
-      },
-      "cpython": {
-        "median_ms": 1131.047,
-        "min_ms": 1076.9145,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "showcase/mandelbrot": {
-      "plain": {
-        "median_ms": 62.1363,
-        "min_ms": 50.0368,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 18.97
-      },
-      "forward": {
-        "median_ms": 61.9853,
-        "min_ms": 61.1393,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 19.02
-      },
-      "numba": {
-        "median_ms": 37.9647,
-        "min_ms": 37.668,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 31.05
-      },
-      "cpython": {
-        "median_ms": 1178.7842,
-        "min_ms": 1165.8757,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "showcase/collatz": {
-      "plain": {
-        "median_ms": 102.6775,
-        "min_ms": 101.017,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 30.17
-      },
-      "forward": {
-        "median_ms": 103.7288,
-        "min_ms": 100.0333,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 29.87
-      },
-      "numba": {
-        "correct": false
-      },
-      "cpython": {
-        "median_ms": 3097.9422,
-        "min_ms": 3037.3855,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "showcase/sieve": {
-      "plain": {
-        "median_ms": 56.1594,
-        "min_ms": 55.7165,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 12.49
-      },
-      "forward": {
-        "median_ms": 55.293,
-        "min_ms": 54.9744,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 12.69
-      },
-      "numba": {
-        "median_ms": 73.1303,
-        "min_ms": 72.6857,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 9.59
-      },
-      "cpython": {
-        "median_ms": 701.4625,
-        "min_ms": 685.4257,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "showcase/fib(30)": {
-      "plain": {
-        "median_ms": 7.2958,
-        "min_ms": 7.274,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 19.98
-      },
-      "forward": {
-        "median_ms": 7.2156,
-        "min_ms": 7.1813,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 20.2
-      },
-      "cpython": {
-        "median_ms": 145.7671,
-        "min_ms": 145.5861,
-        "reps": 3,
-        "correct": true
-      },
-      "numba": {
-        "correct": false
-      }
-    },
-    "extended/branch_classifier": {
-      "plain": {
-        "median_ms": 33.7322,
-        "min_ms": 33.1183,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 23.19
-      },
-      "forward": {
-        "median_ms": 33.2126,
-        "min_ms": 33.0572,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 23.55
-      },
-      "numba": {
-        "median_ms": 33.6547,
-        "min_ms": 33.2053,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 23.24
-      },
-      "cpython": {
-        "median_ms": 782.0886,
-        "min_ms": 773.6547,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "extended/string_checksum": {
-      "plain": {
-        "median_ms": 66.2372,
-        "min_ms": 65.6971,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 7.04
-      },
-      "forward": {
-        "median_ms": 4.469,
-        "min_ms": 4.2669,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 104.28
-      },
-      "cpython": {
-        "median_ms": 466.0087,
-        "min_ms": 463.7806,
-        "reps": 3,
-        "correct": true
-      },
-      "numba": {
-        "correct": false
-      }
-    },
-    "extended/dict_counter": {
-      "plain": {
-        "median_ms": 4.1435,
-        "min_ms": 3.9925,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 21.79
-      },
-      "forward": {
-        "median_ms": 3.8276,
-        "min_ms": 3.8089,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 23.59
-      },
-      "cpython": {
-        "median_ms": 90.2978,
-        "min_ms": 89.9107,
-        "reps": 3,
-        "correct": true
-      },
-      "numba": {
-        "correct": false
-      }
-    },
-    "extended/nested_stencil": {
-      "plain": {
-        "median_ms": 0.3921,
-        "min_ms": 0.3588,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 45.2
-      },
-      "forward": {
-        "median_ms": 0.3694,
-        "min_ms": 0.3501,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 47.97
-      },
-      "numba": {
-        "median_ms": 0.5516,
-        "min_ms": 0.4783,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 32.13
-      },
-      "cpython": {
-        "median_ms": 17.7214,
-        "min_ms": 17.4096,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "extended/tree_recursion": {
-      "plain": {
-        "median_ms": 78.2619,
-        "min_ms": 57.3535,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 17.95
-      },
-      "forward": {
-        "median_ms": 57.5211,
-        "min_ms": 57.3136,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 24.43
-      },
-      "cpython": {
-        "median_ms": 1405.1738,
-        "min_ms": 1275.1909,
-        "reps": 3,
-        "correct": true
-      },
-      "numba": {
-        "correct": false
-      }
-    },
-    "extended/insertion_sort_search": {
-      "plain": {
-        "median_ms": 2.3598,
-        "min_ms": 2.3192,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 145.4
-      },
-      "forward": {
-        "median_ms": 3.672,
-        "min_ms": 3.0542,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 93.44
-      },
-      "numba": {
-        "median_ms": 4.2323,
-        "min_ms": 4.2127,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 81.07
-      },
-      "cpython": {
-        "median_ms": 343.1238,
-        "min_ms": 342.8086,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "extended/matrix_stats": {
-      "plain": {
-        "median_ms": 0.3513,
-        "min_ms": 0.3334,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 52.36
-      },
-      "forward": {
-        "median_ms": 0.2829,
-        "min_ms": 0.2696,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 65.01
-      },
-      "numba": {
-        "median_ms": 0.435,
-        "min_ms": 0.402,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 42.28
-      },
-      "cpython": {
-        "median_ms": 18.3924,
-        "min_ms": 18.1577,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "extended/parse_ints": {
-      "plain": {
-        "median_ms": 63.8152,
-        "min_ms": 63.2035,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 5.92
-      },
-      "forward": {
-        "median_ms": 3.2213,
-        "min_ms": 3.1203,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 117.22
-      },
-      "cpython": {
-        "median_ms": 377.6059,
-        "min_ms": 376.8651,
-        "reps": 3,
-        "correct": true
-      },
-      "numba": {
-        "correct": false
-      }
-    },
-    "extended/dot_generated": {
-      "plain": {
-        "median_ms": 2.6283,
-        "min_ms": 2.4865,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 18.72
-      },
-      "forward": {
-        "median_ms": 2.4912,
-        "min_ms": 2.402,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 19.75
-      },
-      "numba": {
-        "median_ms": 3.7045,
-        "min_ms": 3.6712,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 13.28
-      },
-      "cpython": {
-        "median_ms": 49.2093,
-        "min_ms": 47.7869,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "extended/series_sum": {
-      "plain": {
-        "median_ms": 5.4383,
-        "min_ms": 5.4285,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 86.04
-      },
-      "forward": {
-        "median_ms": 0.0272,
-        "min_ms": 0.0153,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 17201.74
-      },
-      "numba": {
-        "median_ms": 0.1179,
-        "min_ms": 0.0699,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 3968.51
-      },
-      "cpython": {
-        "median_ms": 467.8874,
-        "min_ms": 465.7419,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "optimizer/dot": {
-      "plain": {
-        "median_ms": 74.5075,
-        "min_ms": 73.6354,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 0.15
-      },
-      "forward": {
-        "median_ms": 27.7421,
-        "min_ms": 25.9792,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 0.39
-      },
-      "numba": {
-        "median_ms": 27.8648,
-        "min_ms": 26.3383,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 0.39
-      },
-      "cpython": {
-        "median_ms": 10.88,
-        "min_ms": 10.6565,
-        "reps": 3,
-        "correct": true
-      }
-    },
-    "numba/twin_singularities": {
-      "plain": {
-        "median_ms": 43.4902,
-        "min_ms": 41.1521,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 14.94
-      },
-      "forward": {
-        "median_ms": 44.3978,
-        "min_ms": 41.5561,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 14.63
-      },
-      "numba": {
-        "median_ms": 40.7683,
-        "min_ms": 40.5369,
-        "reps": 5,
-        "correct": true,
-        "speedup_vs_cpython": 15.94
-      },
-      "cpython": {
-        "median_ms": 649.687,
-        "min_ms": 646.6087,
-        "reps": 3,
-        "correct": true
-      }
-    }
+  "showcase/raytrace": {
+   "plain": {
+    "median_ms": 14.3015,
+    "min_ms": 14.217,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 5.89
+   },
+   "forward": {
+    "median_ms": 14.2648,
+    "min_ms": 13.9739,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 5.91
+   },
+   "numba": {
+    "median_ms": 3.2399,
+    "min_ms": 2.974,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 26.02
+   },
+   "cpython": {
+    "median_ms": 84.301,
+    "min_ms": 83.6965,
+    "reps": 3,
+    "correct": true
+   }
+  },
+  "showcase/matrix": {
+   "plain": {
+    "median_ms": 0.8852,
+    "min_ms": 0.8241,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 56.22
+   },
+   "forward": {
+    "median_ms": 0.8257,
+    "min_ms": 0.8202,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 60.28
+   },
+   "cpython": {
+    "median_ms": 49.7691,
+    "min_ms": 49.1828,
+    "reps": 3,
+    "correct": true
+   },
+   "numba": {
+    "correct": false
+   }
+  },
+  "showcase/monte": {
+   "plain": {
+    "median_ms": 19.2809,
+    "min_ms": 19.1992,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 57.92
+   },
+   "forward": {
+    "median_ms": 6.0886,
+    "min_ms": 6.0703,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 183.42
+   },
+   "numba": {
+    "median_ms": 10.3839,
+    "min_ms": 10.196,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 107.55
+   },
+   "cpython": {
+    "median_ms": 1116.797,
+    "min_ms": 1110.7774,
+    "reps": 3,
+    "correct": true
+   }
+  },
+  "showcase/mandelbrot": {
+   "plain": {
+    "median_ms": 58.7694,
+    "min_ms": 48.4945,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 19.96
+   },
+   "forward": {
+    "median_ms": 57.8613,
+    "min_ms": 48.7903,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 20.27
+   },
+   "numba": {
+    "median_ms": 38.4064,
+    "min_ms": 38.1608,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 30.54
+   },
+   "cpython": {
+    "median_ms": 1172.8916,
+    "min_ms": 1160.0104,
+    "reps": 3,
+    "correct": true
+   }
+  },
+  "showcase/collatz": {
+   "plain": {
+    "median_ms": 104.2569,
+    "min_ms": 102.3511,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 29.07
+   },
+   "forward": {
+    "median_ms": 103.5479,
+    "min_ms": 101.4854,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 29.27
+   },
+   "numba": {
+    "median_ms": 63.5349,
+    "min_ms": 63.2952,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 47.7
+   },
+   "cpython": {
+    "median_ms": 3030.8005,
+    "min_ms": 3024.1567,
+    "reps": 3,
+    "correct": true
+   }
+  },
+  "showcase/sieve": {
+   "plain": {
+    "median_ms": 60.6832,
+    "min_ms": 56.4439,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 11.98
+   },
+   "forward": {
+    "median_ms": 57.0913,
+    "min_ms": 56.0501,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 12.73
+   },
+   "cpython": {
+    "median_ms": 726.8232,
+    "min_ms": 692.1685,
+    "reps": 3,
+    "correct": true
+   },
+   "numba": {
+    "correct": false
+   }
+  },
+  "showcase/fib(30)": {
+   "plain": {
+    "median_ms": 7.285,
+    "min_ms": 7.2215,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 19.99
+   },
+   "forward": {
+    "median_ms": 7.3497,
+    "min_ms": 7.2292,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 19.81
+   },
+   "cpython": {
+    "median_ms": 145.6086,
+    "min_ms": 143.4901,
+    "reps": 3,
+    "correct": true
+   },
+   "numba": {
+    "correct": false
+   }
+  },
+  "extended/branch_classifier": {
+   "plain": {
+    "median_ms": 33.5085,
+    "min_ms": 32.7281,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 22.03
+   },
+   "forward": {
+    "median_ms": 32.9701,
+    "min_ms": 32.5983,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 22.39
+   },
+   "numba": {
+    "median_ms": 33.8733,
+    "min_ms": 33.69,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 21.79
+   },
+   "cpython": {
+    "median_ms": 738.1405,
+    "min_ms": 713.6184,
+    "reps": 3,
+    "correct": true
+   }
+  },
+  "extended/string_checksum": {
+   "plain": {
+    "median_ms": 68.3377,
+    "min_ms": 66.3716,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 7.68
+   },
+   "forward": {
+    "median_ms": 4.5712,
+    "min_ms": 4.3637,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 114.78
+   },
+   "numba": {
+    "median_ms": 58.2363,
+    "min_ms": 54.1875,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 9.01
+   },
+   "cpython": {
+    "median_ms": 524.6846,
+    "min_ms": 485.1504,
+    "reps": 3,
+    "correct": true
+   }
+  },
+  "extended/dict_counter": {
+   "plain": {
+    "median_ms": 4.3988,
+    "min_ms": 4.0555,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 20.59
+   },
+   "forward": {
+    "median_ms": 4.1122,
+    "min_ms": 3.816,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 22.03
+   },
+   "numba": {
+    "median_ms": 30.1708,
+    "min_ms": 29.1548,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 3.0
+   },
+   "cpython": {
+    "median_ms": 90.5902,
+    "min_ms": 89.2371,
+    "reps": 3,
+    "correct": true
+   }
+  },
+  "extended/nested_stencil": {
+   "plain": {
+    "median_ms": 0.3922,
+    "min_ms": 0.3649,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 44.26
+   },
+   "forward": {
+    "median_ms": 0.366,
+    "min_ms": 0.3497,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 47.43
+   },
+   "cpython": {
+    "median_ms": 17.3593,
+    "min_ms": 17.1831,
+    "reps": 3,
+    "correct": true
+   },
+   "numba": {
+    "correct": false
+   }
+  },
+  "extended/tree_recursion": {
+   "plain": {
+    "median_ms": 57.5173,
+    "min_ms": 57.2217,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 22.37
+   },
+   "forward": {
+    "median_ms": 58.2018,
+    "min_ms": 57.0958,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 22.11
+   },
+   "cpython": {
+    "median_ms": 1286.7718,
+    "min_ms": 1263.391,
+    "reps": 3,
+    "correct": true
+   },
+   "numba": {
+    "correct": false
+   }
+  },
+  "extended/insertion_sort_search": {
+   "plain": {
+    "median_ms": 2.3299,
+    "min_ms": 2.2778,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 148.01
+   },
+   "forward": {
+    "median_ms": 3.6524,
+    "min_ms": 3.6317,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 94.42
+   },
+   "cpython": {
+    "median_ms": 344.8479,
+    "min_ms": 339.9537,
+    "reps": 3,
+    "correct": true
+   },
+   "numba": {
+    "correct": false
+   }
+  },
+  "extended/matrix_stats": {
+   "plain": {
+    "median_ms": 0.3775,
+    "min_ms": 0.345,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 49.78
+   },
+   "forward": {
+    "median_ms": 0.2876,
+    "min_ms": 0.265,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 65.35
+   },
+   "cpython": {
+    "median_ms": 18.7935,
+    "min_ms": 18.3089,
+    "reps": 3,
+    "correct": true
+   },
+   "numba": {
+    "correct": false
+   }
+  },
+  "extended/parse_ints": {
+   "plain": {
+    "median_ms": 64.1412,
+    "min_ms": 63.5851,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 5.88
+   },
+   "forward": {
+    "median_ms": 3.2105,
+    "min_ms": 3.1431,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 117.56
+   },
+   "cpython": {
+    "median_ms": 377.4128,
+    "min_ms": 370.2656,
+    "reps": 3,
+    "correct": true
+   },
+   "numba": {
+    "correct": false
+   }
+  },
+  "extended/dot_generated": {
+   "plain": {
+    "median_ms": 2.6091,
+    "min_ms": 2.4321,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 18.2
+   },
+   "forward": {
+    "median_ms": 2.4245,
+    "min_ms": 2.3905,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 19.58
+   },
+   "cpython": {
+    "median_ms": 47.4814,
+    "min_ms": 45.4645,
+    "reps": 3,
+    "correct": true
+   },
+   "numba": {
+    "correct": false
+   }
+  },
+  "extended/series_sum": {
+   "plain": {
+    "median_ms": 5.4581,
+    "min_ms": 5.3445,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 97.27
+   },
+   "forward": {
+    "median_ms": 0.029,
+    "min_ms": 0.0094,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 18307.39
+   },
+   "numba": {
+    "median_ms": 0.3036,
+    "min_ms": 0.171,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 1748.73
+   },
+   "cpython": {
+    "median_ms": 530.9143,
+    "min_ms": 510.5654,
+    "reps": 3,
+    "correct": true
+   }
+  },
+  "optimizer/dot": {
+   "plain": {
+    "median_ms": 16.8057,
+    "min_ms": 16.6771,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 0.63
+   },
+   "forward": {
+    "median_ms": 16.471,
+    "min_ms": 16.362,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 0.64
+   },
+   "numba": {
+    "median_ms": 16.8046,
+    "min_ms": 16.7557,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 0.63
+   },
+   "cpython": {
+    "median_ms": 10.5451,
+    "min_ms": 10.3977,
+    "reps": 3,
+    "correct": true
+   }
+  },
+  "numba/twin_singularities": {
+   "plain": {
+    "median_ms": 43.3563,
+    "min_ms": 41.2014,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 15.24
+   },
+   "forward": {
+    "median_ms": 41.2355,
+    "min_ms": 41.0908,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 16.02
+   },
+   "numba": {
+    "median_ms": 41.3797,
+    "min_ms": 41.3342,
+    "reps": 5,
+    "correct": true,
+    "speedup_vs_cpython": 15.97
+   },
+   "cpython": {
+    "median_ms": 660.7236,
+    "min_ms": 653.2296,
+    "reps": 3,
+    "correct": true
+   }
   }
+ }
 }

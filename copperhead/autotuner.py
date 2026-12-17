@@ -8,16 +8,24 @@ auditable via backend_comparison().
 """
 import copy
 import time
+import warnings
 
 
 def benchmark(fn, args, reps=5):
-    """Best-of-reps seconds for fn(*deepcopy(args)); None on failure."""
+    """Best-of-reps seconds for fn(*deepcopy(args)); None on failure.
+
+    Warnings are suppressed while timing: candidates run repeatedly
+    on copies, and a warning the real call should emit once (e.g.
+    NumPy overflow) must not be duplicated by the tournament.
+    """
     best = None
     for _ in range(reps):
         a = copy.deepcopy(list(args))
         t0 = time.perf_counter()
         try:
-            result = fn(a)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                result = fn(a)
         except Exception:
             return None
         # A candidate reporting failure (ok, reason) is not timed as a

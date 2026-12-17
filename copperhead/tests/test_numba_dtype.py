@@ -237,3 +237,146 @@ def test_rust_engine_dtype_audit():
     r = g(np.int8(20))
     assert r == -112 and type(r) is np.int8
     assert g.python_calls >= 1 and g.native_calls == 0
+
+
+# -- NEP 50 weak-operand validation (1.3.6) ----------------------------------
+# A weak Python integer is converted to the promoted dtype before
+# arithmetic: int8(-127) + 128 raises OverflowError even though the
+# result (1) fits, because 128 is not representable in int8.  Proving
+# the result in range is not enough.  Comparisons differ
+# (int8(127) < 128 is True) and casts differ (np.int8(128) raises on
+# NumPy >= 2); declining to CPython preserves whichever semantics
+# the installed NumPy implements, so these tests compare against
+# CPython rather than hard-coding promotion outcomes.
+
+def add_weak(a, b):
+    return a[0] + b
+
+
+def inc_weak(a, b):
+    a[0] += b
+    return a[0]
+
+
+def aug_local_weak(a, b):
+    s = b
+    s += a[0]
+    return s
+
+
+def cmp_weak(a, b):
+    return a[0] < b
+
+
+@needs_numba
+@pytest.mark.parametrize("engine", ENGINES)
+def test_weak_operand_out_of_bounds_raises(engine):
+    np = pytest.importorskip("numpy")
+    f = cp.jit(add_weak, engine=engine, warn=False)
+    r = f(np.array([-127], dtype=np.int8), 1)
+    assert r == -126 and type(r) is np.int8
+    if engine == "numba":
+        assert f.numba_calls == 1      # safe case still native
+    # auto may legitimately pick CPython for this tiny call.
+    with pytest.raises(OverflowError):
+        f(np.array([-127], dtype=np.int8), 128)
+    with pytest.raises(OverflowError):
+        f(np.array([127], dtype=np.int8), -129)
+    with pytest.raises(OverflowError):
+        f(np.array([0], dtype=np.uint8), 256)
+    with pytest.raises(OverflowError):
+        f(np.array([255], dtype=np.uint8), -1)
+    with pytest.raises(OverflowError):
+        f(np.array([-2**63], dtype=np.int64), 2**63)
+
+
+@needs_numba
+@pytest.mark.parametrize("engine", ENGINES)
+def test_weak_operand_augassign_untouched(engine):
+    np = pytest.importorskip("numpy")
+    f = cp.jit(inc_weak, engine=engine, warn=False)
+    a = np.array([1], dtype=np.int8)
+    assert f(a, 1) == 2 and a.tolist() == [2]
+    a = np.array([-127], dtype=np.int8)
+    with pytest.raises(OverflowError):
+        f(a, 128)
+    assert a.tolist() == [-127]        # mutation not committed
+    g = cp.jit(aug_local_weak, engine=engine, warn=False)
+    assert g(np.array([1], dtype=np.int8), 1) == 2
+    with pytest.raises(OverflowError):
+        g(np.array([-127], dtype=np.int8), 128)
+
+
+@needs_numba
+@pytest.mark.parametrize("engine", ENGINES)
+def test_weak_comparison_no_range_check(engine):
+    np = pytest.importorskip("numpy")
+    f = cp.jit(cmp_weak, engine=engine, warn=False)
+    assert f(np.array([127], dtype=np.int8), 128) == True  # noqa: E712
+    assert f(np.array([-128], dtype=np.int8), -129) == False  # noqa: E712
+
+
+@needs_numba
+@pytest.mark.parametrize("engine", ENGINES)
+def test_errstate_and_warning_semantics(engine):
+    import warnings
+    np = pytest.importorskip("numpy")
+    f = cp.jit(inc_weak, engine=engine, warn=False)
+    a = np.array([100], dtype=np.int8)
+    assert f(a, 1) == 101
+    # Wrap: CPython warns; the native candidate must not silently
+    # commit without the warning.
+    a = np.array([100], dtype=np.int8)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        r = f(a, np.int8(100))
+    assert r == -56 and a.tolist() == [-56]
+    assert any(issubclass(x.category, RuntimeWarning) for x in w)
+    # errstate over='raise': FloatingPointError, array untouched.
+    a = np.array([100], dtype=np.int8)
+    with np.errstate(over="raise"):
+        with pytest.raises(FloatingPointError):
+            f(a, np.int8(100))
+    assert a.tolist() == [100]
+
+
+@needs_numba
+@pytest.mark.parametrize("engine", ENGINES)
+def test_dtype_boundary_differential_fuzz(engine):
+    """min-1/min/max/max+1 weak operands per dtype vs CPython.
+
+    Compares result, exact type, exception type, mutation and
+    warning categories.  Promotion rules changed across NumPy
+    versions (NEP 50 in NumPy 2.0); comparing against the installed
+    CPython/NumPy keeps this valid on either side of that change.
+    """
+    import copy
+    import warnings
+    np = pytest.importorskip("numpy")
+
+    def run(fn, args):
+        a = copy.deepcopy(args)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            try:
+                r = fn(*a)
+                out = ("ok", repr(r), type(r).__name__)
+            except Exception as e:
+                out = ("exc", type(e).__name__)
+        return out, [repr(x) for x in a], \
+            sorted(x.category.__name__ for x in w)
+
+    dtypes = [np.int8, np.int16, np.int32, np.int64,
+              np.uint8, np.uint16, np.uint32, np.uint64]
+    for raw in (add_weak, inc_weak):
+        f = cp.jit(raw, engine=engine, warn=False)
+        # Establish a safe native specialisation first.
+        f(np.array([1], dtype=np.int8), 1)
+        for dt in dtypes:
+            info = np.iinfo(dt)
+            for val in (info.min, 0, info.max):
+                for b in (info.min - 1, info.min, -1, 0, 1,
+                          info.max, info.max + 1):
+                    args = (np.array([val], dtype=dt), int(b))
+                    assert run(f, args) == run(raw, args), \
+                        (raw.__name__, dt, val, b)
