@@ -377,13 +377,22 @@ def alias_analysis(tree, params):
     anything else, or assigned two different parameters, is
     ambiguous and drops out of ``aliases``.
 
-    ``ever_aliases``: local name -> set of param indices it is
-    ever assigned from, transitively.  Mutation through a
+    ``ever_aliases``: name -> set of param indices it is ever
+    assigned from, transitively.  Mutation through a
     sometimes-alias may or may not reach the parameter, so
     copy-back / read-only / abstract-memory handling must assume
     it can.  This is the conservative superset every guard uses;
     a direct-only version of this map is what lost ``d[0] = b``
     mutations after ``c = a; d = c``.
+
+    Parameter names are included: rebinding a parameter
+    (``a = b; a[0] = 7``) makes the binding ``a`` a may-alias of
+    root ``b`` as well as root ``a`` (the pre-rebind value on
+    other paths).  Skipping parameter targets -- treating the
+    name as permanently its own root -- lost exactly that
+    mutation: copy-back covered ``a`` only, so the caller's
+    ``b`` kept its old value.  Consumers must union a
+    parameter's own index with its ever-set.
     """
     params = list(params)
     pairs = _assignment_pairs(tree)
@@ -393,13 +402,12 @@ def alias_analysis(tree, params):
     while changed:
         changed = False
         for name, value in pairs:
-            if name in params or not isinstance(value, _ast.Name):
+            if not isinstance(value, _ast.Name):
                 continue
             src = value.id
+            idxs = set(ever.get(src, ()))
             if src in params:
-                idxs = {params.index(src)}
-            else:
-                idxs = set(ever.get(src, ()))
+                idxs.add(params.index(src))
             if idxs and not idxs <= ever.get(name, set()):
                 ever.setdefault(name, set()).update(idxs)
                 changed = True
@@ -420,8 +428,10 @@ def alias_analysis(tree, params):
     # assigned from exactly one parameter; remove any name with
     # an assignment whose source is not that parameter or a
     # surviving alias of it.  Order-independent by construction.
+    # Parameter names are roots, never unambiguous aliases: a
+    # rebound parameter may hold its own argument or another's.
     aliases = {name: next(iter(idxs)) for name, idxs in ever.items()
-               if len(idxs) == 1}
+               if len(idxs) == 1 and name not in params}
     changed = True
     while changed:
         changed = False

@@ -5408,22 +5408,30 @@ _MUTATING_METHODS = {"append", "extend", "insert", "remove", "pop",
 def _work_profile(tree, params):
     """Static complexity profile for compilation admission.
 
-    Returns (base_ops, loops, bulk, loop_bound_params):
-    ``loops`` is [(body_ops, kind, ref)] with kind 'param_int'
-    (``range(n)`` -- the int's magnitude is a trip count),
-    'param_len' (iterating / ``range(len(xs))``), 'const', or
-    'unknown'; ``bulk`` is [(param_index, weight)] for whole-
-    container builtin calls (sum/min/max/sorted/...).
+    Returns (base_ops, loops, bulk, loop_bound_params) where
+    ``loops`` is a tree: each entry is (trips_spec, body_profile)
+    and body_profile has the same shape, so nested loops multiply
+    recursively -- ``for i in range(n): for j in range(n): ...``
+    is n*n body work, not n + n.  ``trips_spec`` is
+    ``("range", start, stop, step)`` with each bound a
+    ``("const", v)`` / ``("param", i)`` / ``("len", i)`` /
+    ``("unknown",)`` spec, ``("len", i)`` for iterating a
+    parameter, ``("min", [specs])`` for zip, or ``("unknown",)``.
+    ``bulk`` is [(param_index, weight)] for whole-container
+    builtin calls (sum/min/max/sorted/...).
 
-    An int argument's magnitude is work ONLY when it bounds a
-    loop.  ``tiny(10**18)`` for ``def tiny(n): return n + 1``
-    is one addition, not 10**18 operations -- the old size
-    bucket treated magnitude as size and admitted it to a
-    two-engine compile + tournament on the first call.
+    Range bounds are start/stop/step, not "the last argument":
+    ``range(-100000)`` is zero trips, ``range(0, n, 1000)`` is
+    n/1000, ``range(n, 0, -1)`` is n.  An int argument's
+    magnitude is work ONLY when it bounds a loop.  ``tiny(10**18)``
+    for ``def tiny(n): return n + 1`` is one addition, not 10**18
+    operations -- the old size bucket treated magnitude as size
+    and admitted it to a two-engine compile + tournament.
     """
     if tree is None:
         return (0, [], [], set())
     param_index = {name: i for i, name in enumerate(params)}
+    loop_bound = set()
 
     def ops(node):
         total = 0
@@ -5444,64 +5452,95 @@ def _work_profile(tree, params):
                     else 4
         return total
 
-    def bound_of(it):
-        """(kind, ref) trip-count source for a for-iterable."""
-        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
-                and it.func.id in ("range", "prange") and it.args:
-            last = it.args[-1] if len(it.args) > 1 else it.args[0]
-            if isinstance(last, ast.Name) and \
-                    last.id in param_index:
-                return ("param_int", param_index[last.id])
-            if isinstance(last, ast.Call) and \
-                    isinstance(last.func, ast.Name) and \
-                    last.func.id == "len" and last.args and \
-                    isinstance(last.args[0], ast.Name) and \
-                    last.args[0].id in param_index:
-                return ("param_len", param_index[last.args[0].id])
-            if isinstance(last, ast.Constant) and \
-                    type(last.value) is int:
-                return ("const", max(0, last.value))
-            return ("unknown", None)
-        if isinstance(it, ast.Name) and it.id in param_index:
-            return ("param_len", param_index[it.id])
-        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
-                and it.func.id in ("enumerate", "zip", "reversed",
-                                   "sorted") and it.args:
-            return bound_of(it.args[0]) \
-                if isinstance(it.args[0], ast.Name) else \
-                ("unknown", None)
-        return ("unknown", None)
+    def bound_spec(node):
+        """Value spec for one range bound expression."""
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return ("const", node.value)
+        if isinstance(node, ast.UnaryOp) and \
+                isinstance(node.op, (ast.USub, ast.UAdd)) and \
+                isinstance(node.operand, ast.Constant) and \
+                type(node.operand.value) is int:
+            v = node.operand.value
+            return ("const", -v if isinstance(node.op, ast.USub)
+                    else v)
+        if isinstance(node, ast.Name) and node.id in param_index:
+            loop_bound.add(param_index[node.id])
+            return ("param", param_index[node.id])
+        if isinstance(node, ast.Call) and \
+                isinstance(node.func, ast.Name) and \
+                node.func.id == "len" and node.args and \
+                isinstance(node.args[0], ast.Name) and \
+                node.args[0].id in param_index:
+            return ("len", param_index[node.args[0].id])
+        return ("unknown",)
 
-    loops = []
-    bulk = []
-    loop_bound = set()
-    loop_nodes = set()
-    for node in ast.walk(tree):
+    def trips_of(it):
+        """Trips spec for a for-iterable."""
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
+                and it.func.id in ("range", "prange") and it.args \
+                and not it.keywords:
+            specs = [bound_spec(a) for a in it.args]
+            if len(specs) == 1:
+                return ("range", ("const", 0), specs[0],
+                        ("const", 1))
+            if len(specs) == 2:
+                return ("range", specs[0], specs[1], ("const", 1))
+            if len(specs) == 3:
+                return ("range", specs[0], specs[1], specs[2])
+            return ("unknown",)
+        if isinstance(it, ast.Name) and it.id in param_index:
+            return ("len", param_index[it.id])
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
+                and it.func.id in ("enumerate", "reversed",
+                                   "sorted") and it.args:
+            return trips_of(it.args[0])
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
+                and it.func.id == "zip" and it.args:
+            return ("min", [trips_of(a) for a in it.args])
+        return ("unknown",)
+
+    def profile_stmts(stmts):
+        """(base, loops, bulk) for a statement list, recursively."""
+        base = 0
+        loops = []
+        bulk = []
+        for stmt in stmts:
+            b, l, k = profile_node(stmt)
+            base += b
+            loops.extend(l)
+            bulk.extend(k)
+        return (base, loops, bulk)
+
+    def profile_node(node):
         if isinstance(node, ast.For):
-            kind, ref = bound_of(node.iter)
-            if kind == "param_int":
-                loop_bound.add(ref)
-            body_ops = sum(ops(stmt) for stmt in node.body) + 1
-            loops.append((body_ops, kind, ref))
-            loop_nodes.update(id(n) for n in ast.walk(node))
-        elif isinstance(node, ast.While):
-            body_ops = sum(ops(stmt) for stmt in node.body) + 1
-            loops.append((body_ops, "unknown", None))
-            loop_nodes.update(id(n) for n in ast.walk(node))
-        elif isinstance(node, (ast.ListComp, ast.SetComp,
-                               ast.DictComp, ast.GeneratorExp)):
-            for gen in node.generators:
-                kind, ref = bound_of(gen.iter)
-                if kind == "param_int":
-                    loop_bound.add(ref)
-                elt = node.key if isinstance(node, ast.DictComp) \
-                    else node.elt
-                val = node.value if isinstance(node, ast.DictComp) \
-                    else None
-                loops.append((ops(elt) + (ops(val) if val else 0)
-                              + 1, kind, ref))
-            loop_nodes.update(id(n) for n in ast.walk(node))
-        elif isinstance(node, ast.Call) and \
+            body = profile_stmts(node.body)
+            # Loop overhead per trip plus the iterable expression.
+            body = (body[0] + 1, body[1], body[2])
+            base, loops, bulk = profile_stmts(node.orelse)
+            return (base + ops(node.iter), [(trips_of(node.iter),
+                                             body)] + loops, bulk)
+        if isinstance(node, ast.While):
+            body = profile_stmts(node.body)
+            body = (body[0] + 1 + ops(node.test), body[1], body[2])
+            base, loops, bulk = profile_stmts(node.orelse)
+            return (base, [(("unknown",), body)] + loops, bulk)
+        if isinstance(node, (ast.ListComp, ast.SetComp,
+                             ast.DictComp, ast.GeneratorExp)):
+            elt = node.key if isinstance(node, ast.DictComp) \
+                else node.elt
+            inner = (ops(elt) + (ops(node.value)
+                                 if isinstance(node, ast.DictComp)
+                                 else 0) + 1, [], [])
+            for gen in reversed(node.generators):
+                inner = (0, [(trips_of(gen.iter), inner)], [])
+            return inner
+        # Generic node: base ops are this node's own ops excluding
+        # nested loops/comprehensions (profiled recursively) and
+        # excluding nested function definitions.
+        base = 0
+        loops = []
+        bulk = []
+        if isinstance(node, ast.Call) and \
                 isinstance(node.func, ast.Name) and \
                 node.func.id in ("sum", "min", "max", "sorted",
                                  "reversed", "list", "tuple", "set") \
@@ -5509,15 +5548,55 @@ def _work_profile(tree, params):
                 isinstance(node.args[0], ast.Name) and \
                 node.args[0].id in param_index:
             bulk.append((param_index[node.args[0].id], 2))
-    base = 0
-    for node in ast.walk(tree):
-        if id(node) in loop_nodes:
-            continue
-        if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Compare,
-                             ast.Subscript, ast.BoolOp)):
-            base += 1
-        elif isinstance(node, ast.Call):
-            base += 4
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef,
+                                  ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if isinstance(child, (ast.For, ast.While, ast.ListComp,
+                                  ast.SetComp, ast.DictComp,
+                                  ast.GeneratorExp)):
+                b, l, k = profile_node(child)
+                base += b
+                loops.extend(l)
+                bulk.extend(k)
+            elif isinstance(child, ast.stmt):
+                b, l, k = profile_node(child)
+                base += b
+                loops.extend(l)
+                bulk.extend(k)
+            else:
+                # Expression subtree: count ops, but comprehensions
+                # inside it are loops of their own.
+                stack = [child]
+                while stack:
+                    n = stack.pop()
+                    if isinstance(n, (ast.ListComp, ast.SetComp,
+                                      ast.DictComp,
+                                      ast.GeneratorExp)):
+                        b, l, k = profile_node(n)
+                        base += b
+                        loops.extend(l)
+                        bulk.extend(k)
+                        continue
+                    if isinstance(n, (ast.BinOp, ast.UnaryOp,
+                                      ast.Compare, ast.Subscript,
+                                      ast.BoolOp)):
+                        base += 1
+                    elif isinstance(n, ast.Call):
+                        base += 4
+                        if isinstance(n.func, ast.Name) and \
+                                n.func.id in (
+                                    "sum", "min", "max", "sorted",
+                                    "reversed", "list", "tuple",
+                                    "set") and n.args and \
+                                isinstance(n.args[0], ast.Name) \
+                                and n.args[0].id in param_index:
+                            bulk.append(
+                                (param_index[n.args[0].id], 2))
+                    stack.extend(ast.iter_child_nodes(n))
+        return (base, loops, bulk)
+
+    base, loops, bulk = profile_stmts(tree.body)
     return (base, loops, bulk, loop_bound)
 
 
@@ -5540,7 +5619,9 @@ def _readonly_params(tree, params):
     _aliases, ever = _alias_analysis(tree, params)
     alias_of = {name: {i} for i, name in enumerate(params)}
     for name, idxs in ever.items():
-        alias_of[name] = set(idxs)
+        # Union, never replace: a rebound parameter (``a = b``)
+        # may alias its own root and ``b``'s root.
+        alias_of.setdefault(name, set()).update(idxs)
     mutated = set()
 
     def base_indices(node):
@@ -6084,6 +6165,13 @@ class JitFunction:
         # compile) happens when the work is large, repeated, or has
         # already cost enough Python time to justify it.
         self._admission = {}       # descriptor -> [count, seconds]
+        # Backend demotion: a native engine that keeps declining
+        # (guard rejects, tournament disqualification, post-choice
+        # decline) is removed from future tournaments after 3
+        # declines instead of paying its guard/compile cost on
+        # every new specialisation.
+        self._backend_declines = {}
+        self._demoted_backends = set()
         self._admitted = set()     # descriptors past admission
         self._descriptor_cache = {}  # validated descriptor -> types
         self.numba_calls = 0
@@ -6912,32 +7000,78 @@ class JitFunction:
         return size.bit_length()
 
     def _work_estimate(self, args):
-        """Estimated operations for this call (admission/payback)."""
-        base, loops, bulk, _bound = self._work
-        work = float(base)
+        """Estimated operations for this call (admission/payback).
 
-        def arg_size(i):
+        Recursive over the loop tree: nested loops multiply.
+        Range trips are exact start/stop/step arithmetic, so a
+        negative bound is zero work and a stepped range divides.
+        """
+        cap = 1e12
+
+        def arg_len(i):
             if i is None or i >= len(args):
                 return 0
             a = args[i]
-            if type(a) is int:
-                return min(abs(a), 10 ** 7)
             if is_exact(type(a), (list, dict, str, tuple)):
                 return len(a)
             if _trust_is_ndarray(a):
                 return int(a.size)
             return 0
 
-        for body_ops, kind, ref in loops:
-            trips = ref if kind == "const" else \
-                arg_size(ref) if kind in ("param_int", "param_len") \
-                else 128
-            work += body_ops * max(trips, 0)
-            if work > 1e12:
-                break
-        for idx, weight in bulk:
-            work += weight * arg_size(idx)
-        return work
+        def spec_value(spec):
+            kind = spec[0]
+            if kind == "const":
+                return spec[1]
+            if kind == "param":
+                i = spec[1]
+                if i < len(args) and type(args[i]) is int:
+                    return args[i]
+                return None
+            if kind == "len":
+                return arg_len(spec[1])
+            return None
+
+        def trips(spec):
+            kind = spec[0]
+            if kind == "range":
+                start = spec_value(spec[1])
+                stop = spec_value(spec[2])
+                step = spec_value(spec[3])
+                if start is None or stop is None or step is None:
+                    return 128
+                if step == 0:
+                    return 0
+                if step > 0:
+                    span = stop - start
+                    if span <= 0:
+                        return 0
+                    return min((span + step - 1) // step, 10 ** 9)
+                span = start - stop
+                if span <= 0:
+                    return 0
+                step = -step
+                return min((span + step - 1) // step, 10 ** 9)
+            if kind == "len":
+                return arg_len(spec[1])
+            if kind == "min":
+                return min((trips(s) for s in spec[1]), default=128)
+            return 128
+
+        def estimate(profile):
+            base, loops, bulk = profile
+            work = float(base)
+            for idx, weight in bulk:
+                work += weight * arg_len(idx)
+            for spec, body in loops:
+                t = trips(spec)
+                if t:
+                    work += t * estimate(body)
+                if work > cap:
+                    return cap
+            return min(work, cap)
+
+        base, loops, bulk, _bound = self._work
+        return estimate((base, loops, bulk))
 
     def _auto_key(self, args, at):
         """Specialisation + size bucket for the auto tournament.
@@ -6973,6 +7107,18 @@ class JitFunction:
             else:
                 parts.append((desc[0],))
         return (tuple(parts), self._size_bucket(args))
+
+    def _record_backend_decline(self, name):
+        count = self._backend_declines.get(name, 0) + 1
+        self._backend_declines[name] = count
+        if count >= 3 and name not in self._demoted_backends:
+            self._demoted_backends.add(name)
+            self._engine_choice = {
+                k: v for k, v in self._engine_choice.items()
+                if v != name}
+            self._auto_fast = {
+                k: v for k, v in self._auto_fast.items()
+                if v != name}
 
     def _auto_choice(self, args, at=None):
         """Pick rust vs numba vs CPython per specialisation+size.
@@ -7039,11 +7185,15 @@ class JitFunction:
 
             eng = self._get_numba_engine()
             numba_ok = False
+            if eng is not None and "numba" in self._demoted_backends:
+                eng = None
             if eng is not None:
                 probes = (self._probe_variants(args)
                           if eng.needs_verification(args) else ())
                 numba_ok, _ = eng.try_call(
                     args, self._py, probe_variants=probes)
+                if not numba_ok:
+                    self._record_backend_decline("numba")
             if getattr(self, "_returns_param", None) is not None:
                 # Rust returns an independent copy; only Numba
                 # (identity-mapped) or CPython preserve identity.
@@ -7055,6 +7205,8 @@ class JitFunction:
                         "auto: python (identity return)"
             else:
                 spec = self._get_spec(at, sample=args) if at else None
+                if "rust" in self._demoted_backends:
+                    spec = None
                 candidates = {}
                 if spec is not None:
                     def rust_candidate(a, spec=spec):
@@ -7101,6 +7253,14 @@ class JitFunction:
                     note = "auto: python (native engines declined)"
                 else:
                     choice, note = run_tournament(candidates)
+                    for _name in candidates:
+                        if _name != "python" and \
+                                self._tournament_table.get(_name) \
+                                is None:
+                            self._record_backend_decline(_name)
+                    if choice in self._demoted_backends:
+                        choice = "python"
+                        note += " (winner demoted after repeated declines)"
         except Exception as e:
             choice, note = "rust", \
                 f"auto: rust (selection failed: {type(e).__name__})"
@@ -7183,6 +7343,7 @@ class JitFunction:
                 ok, value = self._numba_call(args)
                 if ok:
                     return value
+                self._record_backend_decline("numba")
                 # Numba declined after being chosen: fall through to
                 # Rust, unless identity must be preserved.
                 if getattr(self, "_returns_param", None) is not None:

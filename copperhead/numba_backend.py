@@ -418,6 +418,17 @@ class _Analysis:
         self.returns_param = None     # param index returned directly
         self.mutates_params = set()   # param indices subscript-stored
         self.augassign_params = set()  # param indices `x op= ...`
+        # Param index -> assigned value nodes (None = for-target /
+        # delete, source unknown).  A rebound parameter binding is
+        # not its argument root: ``a = b; a[0] = 7`` mutates the
+        # caller's ``b``, and every root-keyed guard (copy-back,
+        # kind/dtype, interval, float memory) would otherwise
+        # reason about ``a``'s argument.  May-alias analysis now
+        # covers copy-back, but the type guards still key on the
+        # root, so a rebound *mutable* parameter declines per
+        # call (scalar rebinding stays eligible).
+        self.rebound_params = {}
+        self.has_container_mutation = False
 
 
 def _alias_map(tree, params):
@@ -468,11 +479,52 @@ def _analyze(func, tree, params):
         return aliases.get(name)
 
     def mark_mutated(name):
+        an.has_container_mutation = True
         idx = param_index(name)
         if idx is not None:
             an.mutates_params.add(idx)
         for idx in ever_aliases.get(name, ()):
             an.mutates_params.add(idx)
+
+    # Parameter rebinding sites (augassign excluded: ``arr += x``
+    # mutates the root in place, it does not rebind it).
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, (ast.Tuple, ast.List)) and \
+                        isinstance(node.value, (ast.Tuple, ast.List)) \
+                        and len(t.elts) == len(node.value.elts) and \
+                        len(node.targets) == 1:
+                    for te, ve in zip(t.elts, node.value.elts):
+                        if isinstance(te, ast.Name) and \
+                                te.id in params:
+                            an.rebound_params.setdefault(
+                                params.index(te.id), []).append(ve)
+                elif isinstance(t, ast.Name) and t.id in params:
+                    an.rebound_params.setdefault(
+                        params.index(t.id), []).append(node.value)
+                elif isinstance(t, (ast.Tuple, ast.List)):
+                    for te in ast.walk(t):
+                        if isinstance(te, ast.Name) and \
+                                te.id in params:
+                            an.rebound_params.setdefault(
+                                params.index(te.id), []).append(None)
+        elif isinstance(node, ast.AnnAssign) and \
+                node.value is not None and \
+                isinstance(node.target, ast.Name) and \
+                node.target.id in params:
+            an.rebound_params.setdefault(
+                params.index(node.target.id), []).append(node.value)
+        elif isinstance(node, (ast.For, ast.comprehension)):
+            for n in ast.walk(node.target):
+                if isinstance(n, ast.Name) and n.id in params:
+                    an.rebound_params.setdefault(
+                        params.index(n.id), []).append(None)
+        elif isinstance(node, ast.Delete):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id in params:
+                    an.rebound_params.setdefault(
+                        params.index(t.id), []).append(None)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             assigned.add(node.id)
@@ -515,6 +567,7 @@ def _analyze(func, tree, params):
                 an.reason = ("numba engine declined: Delete semantics "
                              "cannot be preserved")
                 return an
+            an.has_container_mutation = True
             for t in node.targets:
                 base = t
                 while isinstance(base, ast.Subscript):
@@ -581,6 +634,7 @@ def _analyze(func, tree, params):
             return an
         if isinstance(node, (ast.Subscript,)) and \
                 isinstance(node.ctx, ast.Store):
+            an.has_container_mutation = True
             base = node
             while isinstance(base, ast.Subscript):
                 base = base.value
@@ -3575,6 +3629,69 @@ class NumbaEngine:
         """
         if self._analysis.reason:
             return self._analysis.reason, (), None
+        # Rebound mutable parameter: the binding no longer denotes
+        # its argument root, so root-keyed guards cannot be
+        # trusted for it.  Decline this call; Rust/CPython apply
+        # the mutation to the right caller container exactly once.
+        # Scalar rebinding (``n = n + 1`` beside a container
+        # mutation) stays eligible: neither the argument nor any
+        # assigned source can be a mutable container.
+        if self._analysis.rebound_params and \
+                self._analysis.has_container_mutation:
+            if descriptors is None:
+                descriptors = tuple(_trust_classify(a) for a in args)
+
+            def arg_mutable(i):
+                return i < len(descriptors) and descriptors[i][0] in \
+                    ("list", "dict", "ndarray")
+
+            _ever = _ever_alias_map(self._tree, self._params)
+
+            def may_mutable(node, depth=0):
+                if node is None or depth > 8:
+                    return True
+                if isinstance(node, ast.Name):
+                    if node.id in self._params:
+                        return arg_mutable(
+                            self._params.index(node.id))
+                    # Local: mutable only if it may alias a mutable
+                    # parameter (ever-alias superset).
+                    return any(arg_mutable(i)
+                               for i in _ever.get(node.id, ()))
+                if isinstance(node, ast.Constant):
+                    return False
+                if isinstance(node, (ast.List, ast.Dict, ast.Set,
+                                     ast.Subscript)):
+                    return True
+                if isinstance(node, ast.Call):
+                    f = node.func
+                    if isinstance(f, ast.Name) and f.id in (
+                            "len", "abs", "int", "float", "bool",
+                            "ord", "round"):
+                        return False
+                    return True
+                if isinstance(node, ast.BinOp):
+                    return may_mutable(node.left, depth + 1) or \
+                        may_mutable(node.right, depth + 1)
+                if isinstance(node, ast.IfExp):
+                    return may_mutable(node.body, depth + 1) or \
+                        may_mutable(node.orelse, depth + 1)
+                if isinstance(node, ast.BoolOp):
+                    return any(may_mutable(v, depth + 1)
+                               for v in node.values)
+                if isinstance(node, (ast.Compare, ast.UnaryOp)):
+                    return False
+                return True
+
+            for idx, sources in \
+                    self._analysis.rebound_params.items():
+                if arg_mutable(idx) or any(
+                        may_mutable(s) for s in sources):
+                    return ("numba engine declined: parameter "
+                            f"{self._params[idx]} is rebound and the "
+                            "function mutates a container; binding "
+                            "no longer denotes its argument root"), \
+                        (), None
         if snap is None:
             return "numba engine declined: guarded global changed type", (), None
         # Trusted classification first: exact type identity before
@@ -3958,6 +4075,23 @@ class NumbaEngine:
             if not self._mutated_match(py_args, case_converted):
                 return ("numba engine declined: container mutation "
                         "differs from CPython")
+            # Post-execution state as the *caller* would see it:
+            # simulate copy-back onto fresh copies of the original
+            # arguments and compare against CPython's post-state.
+            # Comparing converted copies alone missed the rebound
+            # parameter bug -- the converted ``b`` held the
+            # mutation, but copy-back never wrote it to the
+            # caller's ``b``.
+            simulated = copy.deepcopy(list(case_args))
+            decline = self._copy_back(simulated, case_converted)
+            if decline:
+                return decline
+            for exp, sim in zip(py_args, simulated):
+                if (type(exp) is list or type(exp) is dict or
+                        _is_ndarray(exp)) and \
+                        not _values_match(exp, sim):
+                    return ("numba engine declined: post-copy-back "
+                            "container state differs from CPython")
         return None
 
 

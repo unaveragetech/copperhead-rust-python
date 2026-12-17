@@ -257,11 +257,14 @@ def test_tournament_interleaved_median():
         {"rust": make("rust"), "python": make("python")},
         (1,), reps=4)
     assert winner in table and table[winner] is not None
-    # Interleaved: candidates alternate rather than running in blocks.
-    assert order[:4] in (["rust", "python", "rust", "python"],
-                         ["python", "rust", "python", "rust"],
-                         ["rust", "python", "python", "rust"],
-                         ["python", "rust", "rust", "python"])
+    # First run is the reference capture (post-execution state
+    # verification, 1.3.10); timing reps then interleave rather
+    # than running in blocks.
+    assert order[0] == "python"
+    assert order[1:5] in (["rust", "python", "rust", "python"],
+                          ["python", "rust", "python", "rust"],
+                          ["rust", "python", "python", "rust"],
+                          ["python", "rust", "rust", "python"])
 
 
 @needs_numba

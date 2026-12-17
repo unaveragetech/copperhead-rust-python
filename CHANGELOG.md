@@ -1,5 +1,46 @@
 # Changelog
 
+## 1.3.10 — 2026-12-17
+
+### Fixed
+- **Parameter rebinding (critical).** ``a = b; a[0] = 7`` lost
+  the mutation in both ``engine="numba"`` and ``engine="auto"``:
+  the binding ``a`` was treated as permanently denoting argument
+  root ``a``, so copy-back never wrote the caller's ``b`` while
+  the function returned the new value (and won the auto
+  tournament on that return value). Alias analysis is now
+  may-alias over argument roots -- a rebound parameter denotes
+  its own root and its source's root, transitively, for
+  copy-back, read-only, kind/dtype and abstract-memory guards --
+  and a rebound *mutable* parameter declines the Numba
+  candidate per call (scalar rebinding stays eligible), so
+  Rust/CPython apply the mutation to the right container
+  exactly once. Differential verification now simulates
+  copy-back onto the original arguments and compares the
+  post-execution state the caller would see, and the auto
+  tournament disqualifies any candidate whose result or
+  post-execution container state (types, dict order, identity
+  shape) differs from the CPython reference, however fast.
+- **Work estimator range bounds.** Admission estimated
+  ``range(n)`` by ``abs(n)`` and multi-argument ranges by their
+  last argument: ``range(-100000)`` (zero trips) admitted
+  immediately, ``range(0, n, 1000)`` was estimated by the step.
+  Trips are now exact start/stop/step arithmetic (negative
+  bound = zero work, stepped range divides, downward range
+  counts), and nested loops multiply recursively -- an
+  ``n``-by-``n`` nest is quadratic work, not linear.
+
+### Changed
+- **Backend demotion.** A native engine that declines three
+  times (guard reject, tournament disqualification, or
+  post-choice decline) is removed from future auto tournaments
+  for that function instead of paying its guard/compile cost on
+  every new specialisation.
+- Alias-graph differential fuzzing in the test suite: generated
+  alias/rebind/branch/tuple programs (plus overlapping views)
+  compared against CPython on result, post-state, identity,
+  exception type and warnings, for numba and auto.
+
 ## 1.3.9 — 2026-12-16
 
 ### Fixed
