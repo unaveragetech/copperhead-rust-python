@@ -49,6 +49,20 @@ Copperhead can preserve the function's semantics:
   raises and falls back to CPython for the genuine exception.
 * **Complete specialisation keys**: argument kind, dtype, ndim,
   memory layout, shape class, and the globals snapshot.
+* **NumPy dtype semantics.**  Numba promotes narrow NumPy integers
+  to int64 (``int8(127) + int8(1)`` would give 128, not the wrapped
+  ``int8(-128)``) and returns plain Python scalars where CPython
+  returns NumPy scalars.  A dtype guard built on the unified
+  ``NumericType`` system (origin/kind/bits/signedness/overflow
+  policy, NEP 50 promotion) tracks NumPy-typed values through
+  expressions: narrow-integer and float32 arithmetic runs only
+  when interval analysis proves the result stays in dtype range
+  (wrap-equivalent), int64/float64 arithmetic is exact, and every
+  other NumPy-typed operation declines.  Results CPython would
+  type as NumPy scalars are reconstructed to the exact dtype, and
+  differential verification compares NumPy scalar types exactly.
+  The Rust engine never sees ndarrays or NumPy scalars (its
+  classifier declines them to CPython), so this class is Numba-only.
 
 ``fastmath`` stays off unless the caller explicitly granted float
 reassociation / approximate math.  Numba remains optional: absence
@@ -59,6 +73,8 @@ import ast
 import copy
 import inspect
 import textwrap
+
+from .unified_ir import NumericType
 
 _NUMBA = None
 _NUMBA_TRIED = False
@@ -104,6 +120,19 @@ def _load_numba():
 
 def _is_ndarray(a):
     return type(a).__module__ == "numpy" and type(a).__name__ == "ndarray"
+
+
+def _is_numpy_scalar(a):
+    """NumPy scalar (np.int8, np.float32, np.bool_, ...), not ndarray."""
+    return type(a).__module__ == "numpy" and not _is_ndarray(a) \
+        and hasattr(a, "dtype") and hasattr(a, "item")
+
+
+def _numpy_scalar_type(a):
+    """NumericType of a NumPy scalar argument, else None."""
+    if _is_numpy_scalar(a):
+        return NumericType.from_numpy_dtype(a.dtype)
+    return None
 
 
 def _is_typed_dict(a):
@@ -223,6 +252,12 @@ def _to_numba_arg(a):
         return out, True
     if _is_ndarray(a):
         return a.copy(), True
+    if _is_numpy_scalar(a):
+        # Passed as its exact Python value; the dtype guard tracks
+        # the NumPy origin and reconstructs the return type.
+        if _numpy_scalar_type(a) is None:
+            return None, False
+        return a.item(), True
     return None, False
 
 
@@ -232,21 +267,20 @@ def _values_match(expected, got):
     ``2 == 2.0 == True`` in Python, but a Numba candidate that turns
     a float store into an int (or a bool into an int) has changed
     observable semantics, so leaf types must match exactly.  NumPy
-    scalars are normalised through ``.item()`` first -- that is the
-    conversion ``_plain_result`` already applies to results, and it
-    preserves the int/float/bool distinction.
+    scalars must match dtype-exactly too: ``numpy.int8(3)`` never
+    passes for ``3`` or ``numpy.int64(3)`` -- normalising through
+    ``.item()`` hid exactly the return-type divergence the dtype
+    guard now reconstructs (or declines).
     """
-    for side in ("expected", "got"):
-        v = expected if side == "expected" else got
-        if type(v).__module__ == "numpy" and not _is_ndarray(v):
-            try:
-                v = v.item()
-            except Exception:
-                return False
-            if side == "expected":
-                expected = v
-            else:
-                got = v
+    if _is_numpy_scalar(expected) or _is_numpy_scalar(got):
+        if not (_is_numpy_scalar(expected) and _is_numpy_scalar(got)):
+            return False
+        if type(expected) is not type(got) or \
+                expected.dtype != got.dtype:
+            return False
+        if expected != expected and got != got:  # both NaN
+            return True
+        return bool(expected == got)
     if _is_ndarray(expected) or _is_ndarray(got):
         try:
             return (_is_ndarray(expected) and _is_ndarray(got)
@@ -304,6 +338,38 @@ def _plain_result(r):
     if type(r) is tuple:
         return tuple(_plain_result(x) for x in r)
     return r
+
+
+def _apply_return_spec(result, spec):
+    """Reconstruct exact NumPy scalar types in a Numba result.
+
+    ``spec`` comes from the dtype guard: ``('numpy', dtype_name)`` for
+    a scalar CPython would type as a NumPy scalar, nested
+    ``('tuple'|'list', [specs])``, ``('list_elem', dtype_name)`` /
+    ``('dict_value', dtype_name)`` for containers of NumPy scalars,
+    or None for a plain Python result.
+    """
+    if spec is None:
+        return _plain_result(result)
+    kind = spec[0]
+    if kind == "numpy":
+        import numpy as np
+        return np.dtype(spec[1]).type(_plain_result(result))
+    if kind in ("tuple", "list"):
+        items = list(result)
+        out = [_apply_return_spec(v, s)
+               for v, s in zip(items, spec[1])]
+        return tuple(out) if kind == "tuple" else out
+    if kind == "list_elem":
+        import numpy as np
+        scalar = np.dtype(spec[1]).type
+        return [scalar(_plain_result(v)) for v in result]
+    if kind == "dict_value":
+        import numpy as np
+        scalar = np.dtype(spec[1]).type
+        return {k: scalar(_plain_result(v))
+                for k, v in dict(result).items()}
+    return _plain_result(result)
 
 
 # ---------------------------------------------------------------------------
@@ -619,7 +685,7 @@ def _arg_container(a):
     if _is_ndarray(a):
         kind = {"i": "int", "u": "int", "f": "float", "b": "bool",
                 "U": "str", "S": "str"}.get(a.dtype.kind, _KIND_UNKNOWN)
-        return ("ndarray", kind)
+        return ("ndarray", kind, a.dtype.name)
     return None
 
 
@@ -643,8 +709,11 @@ def _kind_guard(tree, params, args, globals_snapshot):
             containers[name] = cont
             add_kind(name, "container")
         else:
+            nt = _numpy_scalar_type(a)
             add_kind(name, _scalar_kind(a) or
-                     ("bool" if type(a) is bool else _KIND_UNKNOWN))
+                     ("bool" if type(a) is bool else
+                      nt.kind.replace("integer", "int") if nt else
+                      _KIND_UNKNOWN))
     for name, val in globals_snapshot.items():
         add_kind(name, "bool" if type(val) is bool else
                  "int" if type(val) is int else "float")
@@ -1023,6 +1092,719 @@ def _kind_guard(tree, params, args, globals_snapshot):
 
 
 # ---------------------------------------------------------------------------
+# NumPy dtype guard (unified NumericType tracking)
+# ---------------------------------------------------------------------------
+# Numba promotes narrow NumPy integers to int64 and computes float32
+# in float64, so dtype-specific wrap/precision semantics diverge from
+# CPython: int8(127)+int8(1) is int8(-128) in CPython, 128 in Numba;
+# uint8(0)-1 is uint8(255), not -1; float32 arithmetic rounds at
+# 24-bit mantissa, not 53.  This guard tracks a NumericType (origin /
+# kind / bits / signedness / overflow policy) for every value through
+# the function, using NEP 50 promotion, and:
+#
+# * allows int64/float64 NumPy arithmetic (exact in both engines,
+#   with the interval guard bounding integer overflow);
+# * allows narrow-integer +,-,* (and unary minus/abs) only when
+#   interval analysis proves every intermediate stays inside the
+#   dtype range, making Numba's promotion wrap-equivalent -- a later
+#   call whose values could wrap declines that call;
+# * declines float32/float16 arithmetic, mixed narrow promotions,
+#   bitwise/shift/floor-div/mod/power on narrow or unsigned types,
+#   unsigned-vs-signed comparisons, out-of-range stores into narrow
+#   arrays (CPython raises OverflowError, Numba wraps), NumPy-typed
+#   values stored into Python containers, and any return whose
+#   exact type (NumPy scalar vs Python scalar) is path-dependent;
+# * otherwise reconstructs the exact NumPy scalar return type.
+#
+# Anything unprovable declines the Numba candidate; Rust/CPython
+# runs instead with exact semantics.  (The Rust engine declines
+# ndarrays/NumPy scalars in its classifier, so it has no equivalent
+# divergence.)
+
+_NP_CASTS = {f"{p}{b}" for p in ("int", "uint", "float")
+             for b in (8, 16, 32, 64)} | {"bool_", "bool"}
+
+
+def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
+                 has_np_ref=None):
+    """(decline reason, return spec) for NumPy dtype semantics."""
+    aliases = _alias_map(tree, params)
+    env = {}          # name -> NumericType or None (unknown/non-numeric)
+    containers = {}   # name -> (container kind, elem NumericType, ndim)
+    conflicts = set() # names with path-dependent numeric type
+    reasons = []
+    checking = [False]
+
+    def reason(msg):
+        if checking[0] and not reasons:
+            reasons.append(msg)
+
+    def interval_of(node):
+        iv = node_intervals.get(id(node))
+        return iv if isinstance(iv, tuple) else None
+
+    def in_range(node, nt):
+        iv = interval_of(node)
+        rng = nt.int_range()
+        return iv is not None and rng is not None and \
+            rng[0] <= iv[0] and iv[1] <= rng[1]
+
+    # -- sources ---------------------------------------------------------
+    has_numpy = False
+    for name, a in zip(params, args):
+        nt = _numpy_scalar_type(a)
+        if nt is not None:
+            env[name] = nt
+            has_numpy = True
+        elif _is_ndarray(a):
+            elem = NumericType.from_numpy_dtype(a.dtype)
+            if elem is None:
+                return (f"numba engine declined: ndarray dtype "
+                        f"{a.dtype.name} semantics cannot be "
+                        "preserved"), None
+            containers[name] = ("ndarray", elem, a.ndim)
+            env[name] = None
+            has_numpy = True
+        elif type(a) in (list, tuple):
+            kind = _homogeneous_kind(a) if a else None
+            elem = {"int": NumericType.python_int(),
+                    "float": NumericType.python_float()}.get(kind)
+            containers[name] = (type(a).__name__, elem, 1)
+            env[name] = None
+        elif type(a) is dict:
+            kinds = _dict_kinds(a)
+            elem = {"int": NumericType.python_int(),
+                    "float": NumericType.python_float()}.get(
+                        kinds[1]) if kinds else None
+            containers[name] = ("dict", elem, 1)
+            env[name] = None
+        elif type(a) is str:
+            containers[name] = ("str", None, 1)
+            env[name] = None
+        else:
+            env[name] = NumericType.from_python_value(a)
+    for name, val in globals_snapshot.items():
+        env[name] = NumericType.from_python_value(val)
+    if not has_numpy:
+        if has_np_ref is None:
+            has_np_ref = any(
+                isinstance(n, ast.Attribute)
+                and isinstance(n.value, ast.Name)
+                and n.value.id in ("np", "numpy")
+                for n in ast.walk(tree))
+        if not has_np_ref:
+            return None, None
+
+    # Loop-carried names per node: narrow arithmetic on a loop-carried
+    # value cannot be range-proven from one abstract iteration (the
+    # interval analysis widens augassigns by trip count, but a plain
+    # ``s = s + x`` assignment is only rechecked once), so it declines
+    # unless it is the augassign form with a repeat-widened interval.
+    loop_carried = {}
+
+    def mark_loops(node, carried):
+        if isinstance(node, (ast.For, ast.While)):
+            assigned = {n.id for n in ast.walk(node)
+                        if isinstance(n, ast.Name)
+                        and isinstance(n.ctx, ast.Store)}
+            carried = carried | assigned
+        loop_carried[id(node)] = carried
+        for child in ast.iter_child_nodes(node):
+            mark_loops(child, carried)
+
+    mark_loops(tree, frozenset())
+
+    def root_container(node):
+        """(container descriptor, subscript depth, has slice)."""
+        depth = 0
+        sliced = False
+        while isinstance(node, ast.Subscript):
+            if isinstance(node.slice, ast.Slice):
+                sliced = True
+            elif isinstance(node.slice, ast.Tuple):
+                depth += len(node.slice.elts)
+            else:
+                depth += 1
+            node = node.value
+        if isinstance(node, ast.Name):
+            name = node.id
+            if name in aliases:
+                name = params[aliases[name]]
+            if name in containers:
+                return containers[name], depth, sliced
+        return None, depth, sliced
+
+    def join_types(types):
+        types = [t for t in types if t is not None]
+        if not types:
+            return None
+        if all(t == types[0] for t in types):
+            return types[0]
+        return None
+
+    def check_arith(node, op, lt, rt, result):
+        """Decline reason for a binary/augassign operation, or None."""
+        if result is None:
+            return ("numba engine declined: NumPy dtype promotion "
+                    f"of {lt} and {rt} cannot be established")
+        if result.kind == "bool":
+            return ("numba engine declined: bool dtype arithmetic "
+                    "semantics cannot be preserved")
+        if isinstance(op, ast.Div):
+            if result.kind == "float" and result.bits < 64:
+                return ("numba engine declined: float32 division "
+                        "precision cannot be preserved")
+            return None
+        if isinstance(op, (ast.Add, ast.Sub, ast.Mult)):
+            if result.kind == "float":
+                if result.bits < 64:
+                    return (f"numba engine declined: {result} "
+                            "arithmetic precision cannot be preserved "
+                            "by Numba float64 promotion")
+                return None
+            if result.is_narrow_int or \
+                    (result.kind == "integer" and not result.signed
+                     and result.bits < 64):
+                carried = loop_carried.get(id(node), frozenset())
+                names = {n.id for n in ast.walk(node)
+                         if isinstance(n, ast.Name)
+                         and isinstance(n.ctx, ast.Load)}
+                if not isinstance(node, ast.AugAssign) and \
+                        names & carried:
+                    return (f"numba engine declined: {result} "
+                            "arithmetic on a loop-carried value "
+                            "cannot be proven in range")
+                if not in_range(node, result):
+                    return (f"numba engine declined: {result} "
+                            "arithmetic may wrap; Numba promotion "
+                            "would not reproduce dtype overflow")
+            return None
+        # FloorDiv / Mod / Pow / bitwise / shifts / MatMult.
+        if result.is_numpy and not (
+                result.kind == "integer" and result.bits == 64
+                and result.signed):
+            return (f"numba engine declined: {result} "
+                    f"{type(op).__name__} semantics cannot be "
+                    "preserved by Numba promotion")
+        return None
+
+    def expr_type(node):
+        if isinstance(node, ast.Constant):
+            return NumericType.from_python_value(node.value)
+        if isinstance(node, ast.Name):
+            if node.id in conflicts:
+                return None
+            if node.id in containers:
+                return None
+            return env.get(node.id)
+        if isinstance(node, ast.Subscript):
+            cont, depth, sliced = root_container(node)
+            if cont is not None:
+                if sliced or depth < cont[2]:
+                    return None      # subarray / row, not a scalar
+                return cont[1]
+            if isinstance(node.value, (ast.List, ast.Tuple)):
+                return join_types([expr_type(e)
+                                   for e in node.value.elts])
+            if isinstance(node.value, ast.Dict):
+                return join_types([expr_type(v)
+                                   for v in node.value.values])
+            return None
+        if isinstance(node, ast.BinOp):
+            # Whole-array arithmetic is not modelled.
+            for side in (node.left, node.right):
+                cont, depth, sliced = root_container(side)
+                if cont is not None and cont[0] == "ndarray" and \
+                        (sliced or depth < cont[2]):
+                    reason("numba engine declined: ndarray "
+                           "arithmetic semantics cannot be preserved")
+                    return None
+                if isinstance(side, ast.Name) and \
+                        side.id in containers and \
+                        containers[side.id][0] == "ndarray":
+                    reason("numba engine declined: ndarray "
+                           "arithmetic semantics cannot be preserved")
+                    return None
+            lt, rt = expr_type(node.left), expr_type(node.right)
+            if lt is None or rt is None:
+                if (lt is not None and lt.is_numpy) or \
+                        (rt is not None and rt.is_numpy):
+                    reason("numba engine declined: NumPy-typed "
+                           "arithmetic with an unproven operand type")
+                return None
+            result = lt.promote(rt)
+            if lt.is_numpy or rt.is_numpy:
+                r = check_arith(node, node.op, lt, rt, result)
+                if r:
+                    reason(r)
+            return result
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                expr_type(node.operand)
+                return NumericType.python_bool()
+            t = expr_type(node.operand)
+            if t is None:
+                return None
+            if isinstance(node.op, ast.Invert):
+                if t.is_numpy and not (t.kind == "integer"
+                                       and t.bits == 64 and t.signed):
+                    reason(f"numba engine declined: {t} invert "
+                           "semantics cannot be preserved")
+                return t
+            # USub / UAdd: exact for floats, wrap for narrow ints.
+            if t.is_numpy and t.kind == "integer" and \
+                    (t.is_narrow_int or not t.signed):
+                if not in_range(node, t):
+                    reason(f"numba engine declined: {t} negation "
+                           "may wrap; Numba promotion would not "
+                           "reproduce dtype overflow")
+            if t.kind == "bool" and t.is_numpy:
+                reason("numba engine declined: bool dtype "
+                       "arithmetic semantics cannot be preserved")
+            return t
+        if isinstance(node, ast.BoolOp):
+            return join_types([expr_type(v) for v in node.values])
+        if isinstance(node, ast.Compare):
+            operands = [node.left] + list(node.comparators)
+            types = [expr_type(o) for o in operands]
+            for (o1, t1), (o2, t2) in zip(zip(operands, types),
+                                          zip(operands[1:], types[1:])):
+                for ot, tt, oo in ((t1, t2, o2), (t2, t1, o1)):
+                    if ot is not None and ot.is_numpy and \
+                            ot.kind == "integer" and not ot.signed:
+                        # Unsigned vs signed: Numba comparison
+                        # promotion differs from NumPy's.
+                        if tt is not None and tt.is_numpy and \
+                                tt.kind == "integer" and tt.signed:
+                            reason("numba engine declined: unsigned/"
+                                   "signed NumPy comparison semantics "
+                                   "cannot be preserved")
+                        elif tt is not None and tt.origin == "python" \
+                                and tt.kind == "integer":
+                            iv = interval_of(oo)
+                            if iv is None or iv[0] < 0:
+                                reason("numba engine declined: "
+                                       "unsigned NumPy comparison "
+                                       "against a possibly negative "
+                                       "value cannot be preserved")
+            return NumericType.python_bool()
+        if isinstance(node, ast.IfExp):
+            expr_type(node.test)
+            return join_types([expr_type(node.body),
+                               expr_type(node.orelse)])
+        if isinstance(node, ast.Call):
+            return call_type(node)
+        if isinstance(node, ast.Attribute):
+            if node.attr in ("size", "ndim"):
+                return NumericType.python_int()
+            return None
+        return None
+
+    def call_type(node):
+        f = node.func
+        if isinstance(f, ast.Name):
+            name = f.id
+            arg_types = [expr_type(a) for a in node.args]
+            if name in ("len", "ord"):
+                return NumericType.python_int()
+            if name == "int":
+                return NumericType.python_int()
+            if name == "float":
+                return NumericType.python_float()
+            if name == "bool":
+                return NumericType.python_bool()
+            if name == "abs" and arg_types:
+                t = arg_types[0]
+                if t is not None and t.is_numpy and \
+                        t.kind == "integer" and t.signed and \
+                        t.is_narrow_int:
+                    iv = interval_of(node.args[0])
+                    lo = t.int_range()[0]
+                    if iv is None or iv[0] <= lo:
+                        reason(f"numba engine declined: abs({t}) "
+                               "may wrap at the dtype minimum")
+                return t
+            if name in ("min", "max"):
+                if len(node.args) == 1:
+                    cont, depth, sliced = root_container(node.args[0])
+                    if cont is not None and not sliced:
+                        return cont[1]
+                    if isinstance(node.args[0], ast.Name) and \
+                            node.args[0].id in containers:
+                        return containers[node.args[0].id][1]
+                    return arg_types[0] if arg_types else None
+                result = arg_types[0] if arg_types else None
+                for t in arg_types[1:]:
+                    if result is None or t is None:
+                        return None
+                    result = result.promote(t)
+                return result
+            return None
+        if isinstance(f, ast.Attribute):
+            base = f.value.id if isinstance(f.value, ast.Name) else None
+            if base in ("math",):
+                for a in node.args:
+                    expr_type(a)
+                return NumericType.python_int() if f.attr in (
+                    "floor", "ceil", "trunc", "gcd") else \
+                    NumericType.python_float()
+            if base in ("np", "numpy"):
+                for a in node.args:
+                    expr_type(a)
+                if f.attr in _NP_CASTS:
+                    return NumericType.from_numpy_dtype(
+                        "bool" if f.attr.startswith("bool") else f.attr)
+                reason(f"numba engine declined: numpy.{f.attr}() "
+                       "dtype semantics cannot be established")
+                return None
+            if f.attr == "get" and isinstance(f.value, ast.Name) and \
+                    f.value.id in containers:
+                elem = containers[f.value.id][1]
+                if len(node.args) >= 2:
+                    return join_types([elem, expr_type(node.args[1])])
+                return elem
+            for a in node.args:
+                expr_type(a)
+            if f.attr in ("startswith", "endswith"):
+                return NumericType.python_bool()
+            return None
+        return None
+
+    def container_of(node):
+        if isinstance(node, ast.Name):
+            name = node.id
+            if name in aliases:
+                name = params[aliases[name]]
+            return containers.get(name)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return (type(node).__name__.lower(),
+                    join_types([expr_type(e) for e in node.elts]), 1)
+        if isinstance(node, ast.Dict):
+            return ("dict",
+                    join_types([expr_type(v) for v in node.values]), 1)
+        if isinstance(node, ast.Subscript):
+            cont, depth, sliced = root_container(node)
+            if cont is not None and (sliced or depth < cont[2]):
+                return cont
+        return None
+
+    # Guaranteed-accumulator pattern: ``s = <python scalar>`` then an
+    # unconditional ``s += <numpy expr>`` as a direct statement of a
+    # for loop over a provably non-empty iterable, with no other
+    # assignment.  The return type is then the promoted NumPy type
+    # on every path; without the guarantee it is path-dependent
+    # (python scalar if the loop never runs) and must decline.
+    def guaranteed_accumulators():
+        assigns = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        assigns.setdefault(t.id, []).append(("assign", node))
+            elif isinstance(node, ast.AugAssign) and \
+                    isinstance(node.target, ast.Name):
+                assigns.setdefault(node.target.id, []).append(
+                    ("aug", node))
+        out = set()
+        lengths = {name: len(a) for name, a in zip(params, args)
+                   if type(a) in (list, tuple, dict, str)
+                   or _is_ndarray(a)}
+
+        def nonempty(it):
+            if isinstance(it, ast.Name):
+                return lengths.get(it.id, 0) > 0
+            if isinstance(it, ast.Call) and isinstance(it.func, ast.Name):
+                if it.func.id == "range" and it.args:
+                    last = it.args[-1]
+                    if isinstance(last, ast.Constant) and \
+                            type(last.value) is int:
+                        return last.value > 0
+                    if isinstance(last, ast.Call) and \
+                            isinstance(last.func, ast.Name) and \
+                            last.func.id == "len" and last.args and \
+                            isinstance(last.args[0], ast.Name):
+                        return lengths.get(last.args[0].id, 0) > 0
+                if it.func.id == "enumerate" and it.args:
+                    return nonempty(it.args[0])
+            return False
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.For) or not nonempty(node.iter):
+                continue
+            for stmt in node.body:
+                if isinstance(stmt, (ast.Break, ast.Continue,
+                                     ast.Return, ast.If)):
+                    break
+                if isinstance(stmt, ast.AugAssign) and \
+                        isinstance(stmt.target, ast.Name):
+                    name = stmt.target.id
+                    kinds = [k for k, _ in assigns.get(name, [])]
+                    if kinds.count("assign") == 1 and \
+                            kinds.count("aug") >= 1 and \
+                            all(k in ("assign", "aug") for k in kinds):
+                        out.add(name)
+        return out
+
+    accumulators = guaranteed_accumulators()
+
+    def note_type(name, t):
+        if t is None:
+            return
+        cur = env.get(name)
+        if cur is None:
+            if name not in containers:
+                env[name] = t
+        elif cur != t:
+            if name in accumulators and cur.origin == "python" and \
+                    t.is_numpy:
+                env[name] = t      # guaranteed promotion, see above
+            elif name in accumulators and t.origin == "python" and \
+                    cur.is_numpy:
+                pass               # init seen after augassign type
+            else:
+                conflicts.add(name)
+
+    # Flow-insensitive type collection to a fixed point.
+    for _ in range(8):
+        before = (dict(env), dict(containers), set(conflicts))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                cont = container_of(node.value)
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        if cont is not None:
+                            if t.id in containers and \
+                                    containers[t.id] != cont:
+                                conflicts.add(t.id)
+                            containers[t.id] = cont
+                        else:
+                            note_type(t.id, expr_type(node.value))
+                    elif isinstance(t, (ast.Tuple, ast.List)) and \
+                            isinstance(node.value, (ast.Tuple, ast.List)) \
+                            and len(t.elts) == len(node.value.elts):
+                        for elt, v in zip(t.elts, node.value.elts):
+                            if isinstance(elt, ast.Name):
+                                note_type(elt.id, expr_type(v))
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if isinstance(node.target, ast.Name):
+                    cont = container_of(node.value)
+                    if cont is not None:
+                        containers[node.target.id] = cont
+                    else:
+                        note_type(node.target.id, expr_type(node.value))
+            elif isinstance(node, ast.AugAssign) and \
+                    isinstance(node.target, ast.Name):
+                cur = env.get(node.target.id)
+                rt = expr_type(node.value)
+                if cur is not None and rt is not None:
+                    note_type(node.target.id, cur.promote(rt))
+            elif isinstance(node, ast.For):
+                elem = None
+                cont, depth, sliced = root_container(node.iter)
+                if cont is not None and not sliced and depth < cont[2]:
+                    elem = cont[1]
+                elif isinstance(node.iter, ast.Name) and \
+                        node.iter.id in containers:
+                    c = containers[node.iter.id]
+                    if c[0] == "ndarray" and c[2] > 1:
+                        elem = None     # iterating rows, not scalars
+                    else:
+                        elem = c[1]
+                elif isinstance(node.iter, ast.Call) and \
+                        isinstance(node.iter.func, ast.Name) and \
+                        node.iter.func.id in ("range", "prange"):
+                    elem = NumericType.python_int()
+                if isinstance(node.target, ast.Name):
+                    note_type(node.target.id, elem)
+                elif isinstance(node.target, (ast.Tuple, ast.List)):
+                    elts = node.target.elts
+                    if isinstance(node.iter, ast.Call) and \
+                            isinstance(node.iter.func, ast.Name) and \
+                            node.iter.func.id == "enumerate" and \
+                            len(elts) == 2 and node.iter.args:
+                        inner = node.iter.args[0]
+                        icont = containers.get(inner.id) \
+                            if isinstance(inner, ast.Name) else None
+                        if isinstance(elts[0], ast.Name):
+                            note_type(elts[0].id,
+                                      NumericType.python_int())
+                        if isinstance(elts[1], ast.Name):
+                            note_type(elts[1].id,
+                                      icont[1] if icont else None)
+                    else:
+                        for elt in elts:
+                            if isinstance(elt, ast.Name):
+                                conflicts.add(elt.id)
+        if (dict(env), dict(containers), set(conflicts)) == before:
+            break
+
+    # -- checking pass ----------------------------------------------------
+    checking[0] = True
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Compare,
+                             ast.Call)):
+            expr_type(node)
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name):
+                if node.target.id in containers:
+                    if containers[node.target.id][0] == "ndarray":
+                        reason("numba engine declined: in-place "
+                               "ndarray augassign dtype semantics "
+                               "cannot be preserved")
+                    expr_type(node.value)
+                else:
+                    cur = env.get(node.target.id)
+                    # Pre-promotion type: for a guaranteed accumulator
+                    # env already holds the promoted type, which is
+                    # also the augassign result type.
+                    rt = expr_type(node.value)
+                    if cur is not None and rt is not None and \
+                            (cur.is_numpy or rt.is_numpy):
+                        result = cur.promote(rt)
+                        r = check_arith(node, node.op, cur, rt, result)
+                        if r:
+                            reason(r)
+            elif isinstance(node.target, ast.Subscript):
+                cont, depth, sliced = root_container(node.target)
+                vt = expr_type(node.value)
+                if cont is not None and cont[0] == "ndarray" and \
+                        not sliced and depth >= cont[2]:
+                    elem = cont[1]
+                    # In-place element augassign casts back to the
+                    # dtype in both engines (wrap included), for
+                    # +,-,* with a same-kind operand.
+                    if not isinstance(node.op, (ast.Add, ast.Sub,
+                                                ast.Mult)):
+                        reason("numba engine declined: ndarray "
+                               "element augassign operator dtype "
+                               "semantics cannot be preserved")
+                    elif vt is not None and vt.kind != elem.kind and \
+                            not (vt.kind == "integer"
+                                 and elem.kind == "float"):
+                        reason("numba engine declined: ndarray "
+                               "element augassign kind change cannot "
+                               "be preserved")
+                elif cont is not None and cont[0] in ("list", "dict"):
+                    if vt is not None and vt.is_numpy:
+                        reason("numba engine declined: NumPy-typed "
+                               "value stored into a Python container "
+                               "would lose its dtype")
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) \
+                else [node.target]
+            if node.value is None:
+                continue
+            vt = expr_type(node.value)
+            for t in targets:
+                if not isinstance(t, ast.Subscript):
+                    continue
+                cont, depth, sliced = root_container(t)
+                if cont is None:
+                    continue
+                if cont[0] == "ndarray" and not sliced and \
+                        depth >= cont[2]:
+                    elem = cont[1]
+                    if vt is not None and vt.kind == "float" and \
+                            elem.kind == "integer":
+                        reason("numba engine declined: float store "
+                               "into an integer ndarray cannot be "
+                               "proven equivalent")
+                    elif elem.kind == "integer" and \
+                            elem.bits is not None and \
+                            not (vt is not None and vt == elem):
+                        # CPython raises OverflowError for an
+                        # out-of-range store into a fixed-width
+                        # array; Numba wraps.  Prove in range.
+                        if not in_range(node.value, elem):
+                            reason("numba engine declined: store "
+                                   f"into {elem} ndarray may be out "
+                                   "of range (CPython raises, Numba "
+                                   "wraps)")
+                elif cont[0] in ("list", "dict", "tuple"):
+                    if vt is not None and vt.is_numpy:
+                        reason("numba engine declined: NumPy-typed "
+                               "value stored into a Python container "
+                               "would lose its dtype")
+    if reasons:
+        return reasons[0], None
+
+    # -- return type -------------------------------------------------------
+    def spec_for(node):
+        """(spec, ok): exact return-type reconstruction for a value."""
+        if isinstance(node, (ast.Tuple, ast.List)):
+            specs = []
+            ok = True
+            for elt in node.elts:
+                s, elt_ok = spec_for(elt)
+                specs.append(s)
+                ok = ok and elt_ok
+            if not ok:
+                return None, False
+            if all(s is None for s in specs):
+                return None, True
+            return (type(node).__name__.lower(), tuple(specs)), True
+        if isinstance(node, ast.Name) and node.id in containers:
+            cont = containers[node.id]
+            if cont[0] in ("list", "tuple") and cont[1] is not None \
+                    and cont[1].is_numpy:
+                return ("list_elem", cont[1].dtype_name), True
+            if cont[0] == "dict" and cont[1] is not None and \
+                    cont[1].is_numpy:
+                return ("dict_value", cont[1].dtype_name), True
+            return None, True     # identity/plain container return
+        if isinstance(node, ast.Dict):
+            vt = join_types([expr_type(v) for v in node.values])
+            if vt is not None and vt.is_numpy:
+                return ("dict_value", vt.dtype_name), True
+            return None, True
+        if isinstance(node, ast.Constant) and \
+                type(node.value) in (str, type(None), bytes):
+            return None, True
+        if isinstance(node, ast.JoinedStr):
+            return None, True
+        t = expr_type(node)
+        if t is None:
+            return None, False    # unproven: may be a NumPy scalar
+        if t.is_numpy:
+            return ("numpy", t.dtype_name), True
+        return None, True
+
+    def definitely_returns(stmts):
+        if not stmts:
+            return False
+        last = stmts[-1]
+        if isinstance(last, ast.Return):
+            return True
+        if isinstance(last, ast.If) and last.orelse:
+            return definitely_returns(last.body) and \
+                definitely_returns(last.orelse)
+        return False
+
+    specs = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Return):
+            if node.value is None:
+                specs.add(("none",))
+                continue
+            spec, ok = spec_for(node.value)
+            if not ok:
+                return ("numba engine declined: return type cannot "
+                        "be proven (NumPy scalar vs Python scalar)"), \
+                    None
+            specs.add(spec)
+    if len(specs) > 1:
+        return ("numba engine declined: return type is "
+                "path-dependent (NumPy scalar vs Python scalar)"), None
+    spec = specs.pop() if specs else None
+    if spec == ("none",):
+        spec = None
+    elif spec is not None and not definitely_returns(tree.body):
+        return ("numba engine declined: return type is "
+                "path-dependent (NumPy scalar vs implicit None)"), None
+    return None, spec
+
+
+# ---------------------------------------------------------------------------
 # Integer interval analysis (overflow guard)
 # ---------------------------------------------------------------------------
 # Interval = (lo, hi) for ints, None = float/unknown-not-int.
@@ -1059,6 +1841,10 @@ class _Interval:
         self._max_lengths = {}  # upper-bound lengths (growing dicts)
         self.guards = []      # (while lineno, col, vars, threshold)
         self.ok = True
+        # id(node) -> joined interval across every abstract visit;
+        # the dtype guard uses these to prove narrow-dtype arithmetic
+        # stays in range (wrap-equivalent under Numba promotion).
+        self.node_intervals = {}
         for name, a in zip(params, args):
             self.env[name] = self._arg_interval(a)
             if type(a) in (list, dict, str) or _is_ndarray(a):
@@ -1103,6 +1889,9 @@ class _Interval:
             return (min(a.values()), max(a.values()))
         if _is_ndarray(a) and a.dtype.kind in "iu" and a.size:
             return (int(a.min()), int(a.max()))
+        nt = _numpy_scalar_type(a)
+        if nt is not None and nt.kind in ("integer", "bool"):
+            return (int(a), int(a))
         return None
 
     def run(self):
@@ -1111,6 +1900,15 @@ class _Interval:
 
     # -- expressions ---------------------------------------------------
     def expr(self, node):
+        iv = self._expr(node)
+        prev = self.node_intervals.get(id(node))
+        if prev is None:
+            self.node_intervals[id(node)] = iv
+        elif prev is not _UNKNOWN_INT:
+            self.node_intervals[id(node)] = _join(prev, iv)
+        return iv
+
+    def _expr(self, node):
         if not self.ok:
             return None
         if isinstance(node, ast.Constant):
@@ -1485,6 +2283,18 @@ class _Interval:
             rhs = self.expr(node.value)
             self._assign_target(node.target, rhs, repeat,
                                 aug_op=node.op, rhs_iv=rhs)
+            # Record the repeat-widened result interval for the
+            # dtype guard's narrow-range proof.
+            base = node.target
+            while isinstance(base, ast.Subscript):
+                base = base.value
+            if isinstance(base, ast.Name):
+                iv = self.env.get(base.id)
+                prev = self.node_intervals.get(id(node))
+                if prev is None:
+                    self.node_intervals[id(node)] = iv
+                elif prev is not _UNKNOWN_INT:
+                    self.node_intervals[id(node)] = _join(prev, iv)
         elif isinstance(node, ast.Return):
             if node.value is not None:
                 iv = self.expr(node.value)
@@ -1817,11 +2627,24 @@ class NumbaEngine:
                             if isinstance(n, ast.FunctionDef))
             except Exception:
                 tree = None
+        if tree is not None:
+            # Analyse the body only: the decorator expression
+            # (@cp.jit(engine=...)) and default expressions are not
+            # part of the function Numba compiles, and screening
+            # them declined every decorator-form function.
+            tree = copy.deepcopy(tree)
+            tree.decorator_list = []
+            tree.args.defaults = []
+            tree.args.kw_defaults = [None] * len(tree.args.kwonlyargs)
         self._tree = tree
         if params is None and tree is not None:
             params = [a.arg for a in tree.args.posonlyargs + tree.args.args]
         self._params = params or []
         self._analysis = _analyze(func, tree, self._params)
+        self._has_np_ref = tree is not None and any(
+            isinstance(n, ast.Attribute)
+            and isinstance(n.value, ast.Name)
+            and n.value.id in ("np", "numpy") for n in ast.walk(tree))
         self._dispatchers = {}   # globals snapshot -> dispatcher
         self._verified = set()   # (spec key, globals snapshot)
         self._declined = {}      # spec key -> permanent reason
@@ -1856,6 +2679,8 @@ class NumbaEngine:
             elif t is dict:
                 kinds = _dict_kinds(a)
                 parts.append(("dict", kinds, len(a).bit_length()))
+            elif _is_numpy_scalar(a):
+                parts.append(("numpy_scalar", a.dtype.str))
             elif _is_ndarray(a):
                 layout = ("C" if a.flags["C_CONTIGUOUS"] else
                           "F" if a.flags["F_CONTIGUOUS"] else "A")
@@ -1868,7 +2693,7 @@ class NumbaEngine:
 
     def needs_verification(self, args):
         snap = self._globals_snapshot()
-        reason, plan = self._guard(args, snap)
+        reason, plan, _spec = self._guard(args, snap)
         if reason:
             return False
         return (self._spec_key(args), snap, plan) not in self._verified
@@ -1944,16 +2769,21 @@ class NumbaEngine:
         return func
 
     def _guard(self, args, snap):
-        """Per-call semantic guard; (decline reason, guard plan)."""
+        """Per-call semantic guard.
+
+        Returns (decline reason, guard plan, return spec): the plan
+        is the while-loop overflow-guard plan, the spec is the
+        dtype guard's exact return-type reconstruction.
+        """
         if self._analysis.reason:
-            return self._analysis.reason, ()
+            return self._analysis.reason, (), None
         if snap is None:
-            return "numba engine declined: guarded global changed type", ()
+            return "numba engine declined: guarded global changed type", (), None
         containers = [a for a in args
                       if type(a) in (list, dict) or _is_ndarray(a)]
         if len({id(c) for c in containers}) != len(containers):
             return ("numba engine declined: same container passed twice "
-                    "(aliasing)"), ()
+                    "(aliasing)"), (), None
         # Distinct ndarray objects can share memory (views).  Copies
         # would lose the aliasing relationship and copy-back would
         # overwrite mutations made through the other view, so any
@@ -1965,7 +2795,7 @@ class NumbaEngine:
             for pos, (i, a) in enumerate(arrays):
                 if a.dtype.kind == "O":
                     return ("numba engine declined: object-dtype "
-                            "ndarray semantics cannot be preserved"), ()
+                            "ndarray semantics cannot be preserved"), (), None
                 # Self-overlapping elements (stride 0 / sub-itemsize
                 # strides): a materialised copy cannot reproduce
                 # sequential aliased writes.
@@ -1973,17 +2803,17 @@ class NumbaEngine:
                     if dim > 1 and abs(stride) < a.itemsize:
                         return ("numba engine declined: ndarray "
                                 "elements overlap themselves "
-                                "(strided aliasing)"), ()
+                                "(strided aliasing)"), (), None
                 if not a.flags["WRITEABLE"] and \
                         i in self._analysis.mutates_params:
                     return ("numba engine declined: function mutates "
                             "a read-only ndarray; fallback raises "
-                            "the genuine ValueError"), ()
+                            "the genuine ValueError"), (), None
                 for _j, b in arrays[pos + 1:]:
                     if np.may_share_memory(a, b):
                         return ("numba engine declined: ndarray "
                                 "arguments may share memory "
-                                "(overlapping views)"), ()
+                                "(overlapping views)"), (), None
         # Type preservation: element/variable/return kinds.  The
         # verdict depends only on argument kinds, so cache it --
         # the AST walk must not tax every call.
@@ -2010,13 +2840,20 @@ class NumbaEngine:
                 self._tree, self._params, args, dict(snap))
         reason = self._kind_cache[signature]
         if reason:
-            return reason, ()
+            return reason, (), None
         # Integer overflow interval analysis on actual values.
         iv = _Interval(self._tree, self._params, args, dict(snap))
         if not iv.run():
             return ("numba engine declined: integer overflow cannot be "
-                    "proven safe for these arguments"), ()
-        return None, tuple(iv.guards)
+                    "proven safe for these arguments"), (), None
+        # NumPy dtype semantics: narrow/float32 arithmetic only when
+        # proven wrap/precision-equivalent; exact return type.
+        reason, return_spec = _dtype_guard(
+            self._tree, self._params, args, dict(snap),
+            iv.node_intervals, has_np_ref=self._has_np_ref)
+        if reason:
+            return reason, (), None
+        return None, tuple(iv.guards), return_spec
 
     # -- transactional call ---------------------------------------------
     def _run_converted(self, dispatcher, args):
@@ -2032,14 +2869,15 @@ class NumbaEngine:
         result = dispatcher(*converted)
         return result, converted
 
-    def _map_result(self, result, args, converted):
-        """Map a Numba result back, preserving parameter identity."""
+    def _map_result(self, result, args, converted, return_spec=None):
+        """Map a Numba result back, preserving parameter identity
+        and reconstructing exact NumPy scalar return types."""
         if self._analysis.returns_param is not None:
             return args[self._analysis.returns_param]
         for i, c in enumerate(converted):
             if result is c:
                 return args[i]
-        return _plain_result(result)
+        return _apply_return_spec(result, return_spec)
 
     def _copy_back(self, args, converted):
         """Copy mutations back exactly once; decline reason or None.
@@ -2111,7 +2949,7 @@ class NumbaEngine:
         key = self._spec_key(args)
         if key in self._declined:
             return False, self._declined[key]
-        reason, plan = self._guard(args, snap)
+        reason, plan, return_spec = self._guard(args, snap)
         if reason:
             return False, reason
         dispatcher = self._dispatcher(snap, plan)
@@ -2131,7 +2969,8 @@ class NumbaEngine:
             return False, msg
         if vkey not in self._verified:
             verdict = self._verify(dispatcher, args, converted, result,
-                                   py_func, probe_variants, snap, plan)
+                                   py_func, probe_variants, snap, plan,
+                                   return_spec)
             if verdict is not None:
                 self._declined[key] = verdict
                 return False, verdict
@@ -2139,10 +2978,11 @@ class NumbaEngine:
         decline = self._copy_back(args, converted)
         if decline:
             return False, decline
-        return True, self._map_result(result, args, converted)
+        return True, self._map_result(result, args, converted,
+                                      return_spec)
 
     def _verify(self, dispatcher, args, converted, result, py_func,
-                probe_variants, snap, plan=()):
+                probe_variants, snap, plan=(), return_spec=None):
         """Differential verification on copies; reason or None.
 
         Probe variants are synthesised inputs: for while-loop
@@ -2157,7 +2997,7 @@ class NumbaEngine:
         import threading
         has_while = self._tree is not None and any(
             isinstance(n, ast.While) for n in ast.walk(self._tree))
-        cases = [(args, converted, result, True)]
+        cases = [(args, converted, result, True, return_spec)]
         for variant in probe_variants:
             if has_while and any(
                     type(a) is int and type(v) is int and
@@ -2165,7 +3005,7 @@ class NumbaEngine:
                      or abs(v) > abs(a))
                     for a, v in zip(args, variant)):
                 continue
-            vreason, vplan = self._guard(variant, snap)
+            vreason, vplan, vspec = self._guard(variant, snap)
             if vreason or vplan != plan:
                 # Variant needs a different guard plan than the
                 # dispatcher under test; skipping is safe.
@@ -2185,8 +3025,9 @@ class NumbaEngine:
             if thread.is_alive() or "value" not in outcome:
                 continue
             vresult, vconverted = outcome["value"]
-            cases.append((variant, vconverted, vresult, False))
-        for case_args, case_converted, case_result, is_main in cases:
+            cases.append((variant, vconverted, vresult, False, vspec))
+        for case_args, case_converted, case_result, is_main, \
+                case_spec in cases:
             py_args = copy.deepcopy(list(case_args))
             outcome = {}
 
@@ -2208,7 +3049,8 @@ class NumbaEngine:
                 return ("numba engine declined: CPython raises on "
                         "verification input; fallback preserves exception")
             expected = outcome["value"]
-            got = self._map_result(case_result, case_args, case_converted)
+            got = self._map_result(case_result, case_args,
+                                   case_converted, case_spec)
             # Identity-return: compare values, identity is restored by
             # _map_result on the real call.
             exp_cmp = py_args[self._analysis.returns_param] \

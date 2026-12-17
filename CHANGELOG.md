@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.3.5 — 2026-12-16
+
+### Added
+- **Unified numeric type system** (`unified_ir.NumericType`): origin
+  (python/rust/numpy), kind, bit width, signedness and overflow
+  policy (arbitrary precision / checked-fallback / NumPy wrap /
+  IEEE), with NEP 50 promotion modelling -- Python scalars are weak
+  and adopt a NumPy operand's dtype, NumPy operands promote by
+  kind/width. `FunctionIR` carries per-parameter numeric types.
+
+### Fixed
+- **NumPy dtype semantics in the Numba engine** (independent-review
+  reproducers). Numba promotes narrow NumPy integers to int64, so
+  `int8(127) + int8(1)` returned 128 instead of the wrapped
+  `int8(-128)`, `uint8(0) - 1` returned a huge value instead of
+  `uint8(255)`, float32 arithmetic computed in float64, and a plain
+  array read returned `int`/`float` instead of the NumPy scalar
+  type CPython returns -- verification normalised NumPy scalars
+  through `.item()`, hiding the type divergence. A dtype guard now
+  tracks `NumericType` through expressions: int64/float64 NumPy
+  arithmetic runs natively (exact), narrow-integer `+`/`-`/`*` runs
+  only when interval analysis proves the result stays in dtype
+  range (wrap-equivalent; a later call whose values could wrap
+  declines that call), and float32 arithmetic, mixed narrow
+  promotions, bitwise/shift/floor-div/mod/power on narrow or
+  unsigned types, unsigned-vs-signed comparisons, out-of-range
+  stores into narrow arrays (CPython raises `OverflowError`, Numba
+  wraps), NumPy-typed values stored into Python containers, and
+  path-dependent return types all decline to Rust/CPython. Results
+  CPython would type as NumPy scalars are reconstructed to the
+  exact dtype (including guaranteed-accumulator returns), NumPy
+  scalar arguments are supported, and differential verification
+  compares NumPy scalar types dtype-exactly. The Rust engine was
+  audited for the same class: its classifier declines ndarrays and
+  NumPy scalars to CPython, so it cannot diverge this way.
+- **Decorator-form Numba eligibility.** `@cp.jit(engine="numba")`
+  previously declined every Numba candidate (the decorator
+  expression was screened as an impure method call); the analysis
+  now screens the function body only.
+
 ## 1.3.4 — 2026-12-16
 
 ### Fixed
