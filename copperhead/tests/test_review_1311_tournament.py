@@ -160,7 +160,7 @@ def test_signed_zero_float_state_match():
     assert _state_match(-0.0, -0.0)
     assert _state_match(0.0, 0.0)
     assert _state_match(float("nan"), float("nan"))
-    assert _state_match(-float("nan"), float("nan"))
+    assert not _state_match(-float("nan"), float("nan"))  # NaN sign strict (1.3.12)
     assert not _state_match(float("nan"), 0.0)
     assert not _state_match([-0.0], [0.0])
     assert _state_match([float("nan")], [float("nan")])

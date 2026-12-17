@@ -78,7 +78,9 @@ from .trust import (alias_analysis as _alias_analysis,
                     alias_sets as _alias_sets,
                     classify as _trust_classify, dtype_hasobject,
                     element_types_subset, homogeneous_exact,
-                    is_exact, type_tag as _type_tag,
+                    identity_risk_for_args as _identity_risk,
+                    is_exact, return_provenance as _return_provenance,
+                    type_tag as _type_tag,
                     is_ndarray as _trust_is_ndarray,
                     is_numpy_scalar as _trust_is_numpy_scalar,
                     is_typed_dict as _trust_is_typed_dict,
@@ -299,62 +301,32 @@ def _to_numba_arg(a, homog_id=None):
 def _values_match(expected, got):
     """Strict differential comparison: types *and* values.
 
-    ``2 == 2.0 == True`` in Python, but a Numba candidate that turns
-    a float store into an int (or a bool into an int) has changed
-    observable semantics, so leaf types must match exactly.  NumPy
-    scalars must match dtype-exactly too: ``numpy.int8(3)`` never
-    passes for ``3`` or ``numpy.int64(3)`` -- normalising through
-    ``.item()`` hid exactly the return-type divergence the dtype
-    guard now reconstructs (or declines).
+    Delegates to the canonical comparator in
+    ``copperhead.autotuner`` so every engine verifies with the
+    same semantics: exact types (``2`` != ``2.0`` != ``True``),
+    NumPy dtype-exact scalars, signed zero *and* NaN sign strict
+    (``-0.0`` != ``0.0``, ``-nan`` != ``nan``), dict key order,
+    and nested identity graph.  The old local comparator treated
+    ``-0.0 == 0.0`` and any NaN as matching, so a Numba candidate
+    could flip a sign bit and still verify.  Ndarray layout
+    metadata is not compared here: the converted copy
+    legitimately differs in strides/writeability from the
+    original (tournament state comparison stays metadata-strict).
+    Typed Dict/List results are normalised to plain containers
+    first, preserving insertion order.
     """
-    if _is_numpy_scalar(expected) or _is_numpy_scalar(got):
-        if not (_is_numpy_scalar(expected) and _is_numpy_scalar(got)):
-            return False
-        if type(expected) is not type(got) or \
-                expected.dtype != got.dtype:
-            return False
-        if expected != expected and got != got:  # both NaN
-            return True
-        return bool(expected == got)
-    if _is_ndarray(expected) or _is_ndarray(got):
+    from .autotuner import _state_match
+    if _is_typed_dict(expected) or _is_typed_dict(got):
         try:
-            return (_is_ndarray(expected) and _is_ndarray(got)
-                    and expected.dtype == got.dtype
-                    and expected.shape == got.shape
-                    and bool((expected == got).all()))
+            expected, got = dict(expected), dict(got)
         except Exception:
             return False
-    if type(expected) is dict or _is_typed_dict(expected) or \
-            type(got) is dict or _is_typed_dict(got):
-        try:
-            e, g = dict(expected), dict(got)
-        except Exception:
-            return False
-        # Key order and key types: 1, 1.0 and True are equal keys in
-        # Python but observably different objects in the dict.
-        if [(type(k), k) for k in e] != [(type(k), k) for k in g]:
-            return False
-        return all(_values_match(e[k], g[k]) for k in e)
     if _is_typed_list(expected) or _is_typed_list(got):
         try:
-            return _values_match(list(expected), list(got))
+            expected, got = list(expected), list(got)
         except Exception:
             return False
-    if type(expected) is list or type(got) is list:
-        return type(expected) is list and type(got) is list and \
-            len(expected) == len(got) and all(
-                _values_match(e, g) for e, g in zip(expected, got))
-    if type(expected) is tuple or type(got) is tuple:
-        return type(expected) is tuple and type(got) is tuple and \
-            len(expected) == len(got) and all(
-                _values_match(e, g) for e, g in zip(expected, got))
-    if type(expected) is not type(got):
-        return False
-    if type(expected) is float:
-        if expected != expected and got != got:  # both NaN
-            return True
-        return expected == got
-    return expected == got
+    return _state_match(expected, got, ndarray_metadata=False)
 
 
 def _plain_result(r):
@@ -3553,6 +3525,11 @@ class NumbaEngine:
             params = [a.arg for a in tree.args.posonlyargs + tree.args.args]
         self._params = params or []
         self._analysis = _analyze(func, tree, self._params)
+        try:
+            self._return_provenance = _return_provenance(
+                tree, self._params)
+        except Exception:
+            self._return_provenance = frozenset({("unknown",)})
         self._has_np_ref = tree is not None and any(
             isinstance(n, ast.Attribute)
             and isinstance(n.value, ast.Name)
@@ -3724,6 +3701,18 @@ class NumbaEngine:
         """
         if self._analysis.reason:
             return self._analysis.reason, (), None
+        # Direct-param provenance is allowed through the guard:
+        # _verify compares the full outcome identity graph
+        # against CPython and declines if the native result is
+        # not the argument object (min/max selection, stale
+        # alias), while a true identity return is mapped back
+        # to the caller's object.  Stored-element/shared/nested
+        # identity declines here, before any native run.
+        identity = _identity_risk(
+            self._return_provenance, args,
+            allow_direct_param=True)
+        if identity:
+            return f"numba engine declined: {identity}", (), None
         # Rebound mutable parameter: the binding no longer denotes
         # its argument root, so root-keyed guards cannot be
         # trusted for it.  Decline this call; Rust/CPython apply
@@ -4009,16 +3998,43 @@ class NumbaEngine:
                 # also keeps read-only arrays and large read-only
                 # lists free of pointless copying.
                 continue
-            if type(a) is list and _is_ndarray(c):
-                a[:] = c.tolist()
-            elif type(a) is list and _is_typed_list(c):
-                a[:] = list(c)
+            if type(a) is list and (_is_ndarray(c) or
+                                    _is_typed_list(c)):
+                new_vals = c.tolist() if _is_ndarray(c) else list(c)
+                # Reuse stored element objects whose exact value
+                # survives, so element identity (a[0] is x) is
+                # not silently replaced by an equal reconstruction.
+                pool = {}
+                for old in a:
+                    pool.setdefault(
+                        (type(old), repr(old)), []).append(old)
+                restored = []
+                for v in new_vals:
+                    bucket = pool.get((type(v), repr(v)))
+                    if bucket and _values_match(bucket[0], v):
+                        restored.append(bucket.pop(0))
+                    else:
+                        restored.append(v)
+                a[:] = restored
             elif type(a) is dict and _is_typed_dict(c):
                 # Preserve caller identity and the converted dict's
                 # actual insertion order: delete+reinsert moves a
                 # key to the end in CPython, and the typed Dict
-                # records exactly that order.
-                new = dict(c)
+                # records exactly that order.  Reuse original key
+                # objects (and unchanged value objects) so key /
+                # value identity survives copy-back.
+                old_keys = {(type(k), repr(k)): k for k in a}
+                old_vals = {(type(k), repr(k)): v
+                            for k, v in a.items()}
+                new = {}
+                for k, v in dict(c).items():
+                    key = old_keys.get((type(k), repr(k)), k)
+                    old_v = old_vals.get((type(k), repr(k)))
+                    if old_v is not None and \
+                            type(old_v) is type(v) and \
+                            _values_match(old_v, v):
+                        v = old_v
+                    new[key] = v
                 a.clear()
                 a.update(new)
             elif _is_ndarray(a) and _is_ndarray(c):
@@ -4145,14 +4161,19 @@ class NumbaEngine:
             outcome = {}
 
             def run_py(py_args=py_args, outcome=outcome):
-                # Suppress warnings: verification runs on copies and
+                # Record warnings: verification runs on copies and
                 # must not duplicate a warning the real call emits
-                # once (or, on native success, correctly never).
+                # once, but a CPython warning the native candidate
+                # cannot reproduce is a semantic mismatch.
                 import warnings as _warnings
                 try:
-                    with _warnings.catch_warnings():
-                        _warnings.simplefilter("ignore")
+                    with _warnings.catch_warnings(
+                            record=True) as caught:
+                        _warnings.simplefilter("always")
                         outcome["value"] = py_func(*py_args)
+                    outcome["warnings"] = tuple(
+                        (w.category.__name__, str(w.message))
+                        for w in caught)
                 except Exception as e:
                     outcome["error"] = e
 
@@ -4167,6 +4188,11 @@ class NumbaEngine:
             if "error" in outcome:
                 return ("numba engine declined: CPython raises on "
                         "verification input; fallback preserves exception")
+            if outcome.get("warnings"):
+                return ("numba engine declined: CPython emits "
+                        f"{outcome['warnings'][0][0]} on verification "
+                        "input; native warning semantics cannot be "
+                        "proven equivalent")
             expected = outcome["value"]
             # Post-execution state as the *caller* would see it:
             # simulate copy-back onto fresh copies of the original
@@ -4194,13 +4220,17 @@ class NumbaEngine:
             # where ``got is simulated[i]``, so an equal-valued
             # non-identity return (or a stale identity return of
             # an equal value) declines instead of passing.
-            if not _values_match(expected, got):
-                return ("numba engine declined: result differs from "
-                        f"CPython ({got!r} != {expected!r})")
-            if [expected is p for p in py_args] != \
-                    [got is s for s in simulated]:
-                return ("numba engine declined: result identity "
-                        "differs from CPython")
+            from .autotuner import _outcome_match
+            # Container identity graph + root identity strict;
+            # scalar identity is guard-declined by provenance
+            # (stored element / shared / nested) or root-checked
+            # here, while dict-key objects reconstructed by
+            # copy-back are not identity-mapped to arguments.
+            if not _outcome_match(expected, py_args, got, simulated,
+                                  scalar_identity=False):
+                return ("numba engine declined: result/state/identity "
+                        "differs from CPython "
+                        f"({got!r} != {expected!r})")
             if not self._mutated_match(py_args, case_converted):
                 return ("numba engine declined: container mutation "
                         "differs from CPython")

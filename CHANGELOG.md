@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.3.12 — 2026-12-17
+
+### Fixed
+- **Return identity provenance (critical).** Native engines
+  reconstruct results by value, which silently broke identity:
+  explicit Rust returned two independent lists for ``(a, a)``,
+  and both engines (plus admitted auto) returned equal-but-
+  distinct objects for stored-element returns ``a[0]`` (large
+  int / float / str), ``min``/``max`` selection, and tuple
+  unpacking. A shared return-provenance analysis
+  (``copperhead/trust.py``) now produces descriptors for every
+  return/yield; engines decline native execution when identity
+  is observable but cannot be reconstructed, and a sole direct
+  parameter return is reconstructed as the caller's exact
+  object in Rust as well as Numba. Computed values, small-int
+  elements, and ndarray elements (fresh NumPy scalar per access)
+  stay native.
+- **Graph verifier nested scalar identity.** Scalars are
+  identity-graph nodes in tournament outcome comparison: a
+  result that *is* a stored element, repeated shared scalars,
+  and distinct-but-equal scalars must match exactly, including
+  inside large flat containers.
+- **Ndarray state match + deepcopy buffer graph.** Tournament
+  state comparison now checks strides, writeability, and
+  view/base mapping (a contiguous copy is not a strided view;
+  a writeable copy is not read-only). Tournament argument
+  copying reconstructs views over one copied root buffer,
+  preserving sharing, offsets, strides, and writeability;
+  arrays backed by non-ndarray buffers are rejected from the
+  tournament instead of being silently detached.
+- **Comparator consolidation.** Numba's internal comparison
+  delegates to the canonical comparator: signed zero *and* NaN
+  sign are strict everywhere (float, complex, NumPy scalars and
+  arrays), exact types and dict order included. Copy-back
+  reuses stored key/element objects whose exact value survives.
+- **Tournament fail-closed + warnings.** If the reference
+  raises, fails, warns differently, or changes outcome during
+  timing repetitions, no native candidate may win. Warnings
+  are part of the verified outcome: candidates must emit
+  exactly the reference's warnings (category + message), and
+  Numba verification declines when CPython warns on a
+  verification input.
+- **Demotion per specialisation scope.** Backend declines and
+  demotion are keyed by specialisation + physical descriptor;
+  demoting Numba/Rust for one argument shape no longer demotes
+  it for every other shape.
+
 ## 1.3.11 — 2026-12-17
 
 ### Fixed

@@ -109,14 +109,12 @@ def test_return_list():
     assert native(literal, 0) == [0, 0]
 
 
-def test_returned_list_is_independent_copy():
+def test_returned_list_preserves_identity():
+    # CPython ``return xs`` is the same object; native
+    # reconstruction must not silently substitute a copy.
     src = [1, 2, 3]
     out = native(identity_list, src)
-    assert out == src and out is not src
-    out.append(99)
-    assert src == [1, 2, 3]
-    again = native(identity_list, src)
-    assert again == [1, 2, 3]
+    assert out is src
 
 
 def test_large_and_repeated_calls():

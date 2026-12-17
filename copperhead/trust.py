@@ -594,3 +594,374 @@ def alias_sets(tree, roots):
                         rset.add(name)
                         changed = True
     return sets
+
+
+# ---------------------------------------------------------------------------
+# Return provenance / identity analysis (shared by every engine)
+# ---------------------------------------------------------------------------
+#
+# Native engines reconstruct results by value.  That is exact for
+# computed values, but Python also guarantees *identity* for some
+# returns: ``return a[0]`` is the stored element object,
+# ``return min(a, b)`` is one of the operands, ``x, y = a;
+# return x`` is an element, and ``return (a, a)`` shares one
+# mutable object twice.  Reconstructing those by value silently
+# breaks ``is`` (and mutation through one alias of a shared
+# result).  This analysis produces provenance descriptors for
+# every return/yield; engines evaluate them against the actual
+# arguments and decline native execution when identity is
+# observable but cannot be reconstructed.  Ndarray elements are
+# exempt: ``arr[0]`` manufactures a fresh NumPy scalar each time,
+# so there is no stored object whose identity could be lost.
+
+def _nested_tag(tag):
+    kind = tag[0]
+    if kind in ("param", "element", "local", "local_value",
+                "unknown"):
+        return ("nested_" + kind,) + tag[1:]
+    return tag
+
+
+def _element_tag(tag):
+    kind = tag[0]
+    if kind == "param":
+        return ("element", tag[1])
+    if kind in ("element", "nested_element"):
+        return tag if kind == "element" else ("element", tag[1])
+    if kind in ("local", "local_value"):
+        return ("element_local", tag[1])
+    return ("element_unknown",)
+
+
+def return_provenance(tree, params):
+    """Provenance descriptors for all return/yield values.
+
+    Returns a frozenset of descriptor tuples: ``("param", i)``
+    direct parameter return, ``("element", i)`` stored element of
+    parameter ``i`` (subscript / unpack / min-max / dict.get),
+    ``("nested_*", ...)`` the same inside a returned container,
+    ``("shared", name)`` a repeated name/subscript inside one
+    returned structure, ``("local", name)`` a local container.
+    Flow-insensitive union over assignments, like alias_analysis.
+    """
+    if tree is None:
+        return frozenset()
+    params = list(params)
+    # name -> provenance tags of its value
+    prov = {name: {("param", i)} for i, name in enumerate(params)}
+
+    def expr_tags(node, depth=0):
+        if node is None or depth > 12:
+            return set()
+        if isinstance(node, _ast.Name):
+            return set(prov.get(node.id, {("unknown",)}))
+        if isinstance(node, _ast.Constant):
+            return set()
+        if isinstance(node, _ast.Subscript):
+            base = expr_tags(node.value, depth + 1)
+            if isinstance(node.slice, _ast.Slice):
+                # Slice is a fresh container of the same elements.
+                return {_nested_tag(_element_tag(t)) for t in base}
+            return {_element_tag(t) for t in base}
+        if isinstance(node, _ast.Starred):
+            return expr_tags(node.value, depth + 1)
+        if isinstance(node, _ast.IfExp):
+            return expr_tags(node.body, depth + 1) | \
+                expr_tags(node.orelse, depth + 1)
+        if isinstance(node, _ast.BoolOp):
+            out = set()
+            for v in node.values:
+                out |= expr_tags(v, depth + 1)
+            return out
+        if isinstance(node, (_ast.Tuple, _ast.List, _ast.Set)):
+            out = set()
+            for elt in node.elts:
+                out |= {_nested_tag(t)
+                        for t in expr_tags(elt, depth + 1)}
+            return out
+        if isinstance(node, _ast.Dict):
+            out = set()
+            for k in node.keys:
+                if k is not None:
+                    out |= {_nested_tag(t)
+                            for t in expr_tags(k, depth + 1)}
+            for v in node.values:
+                out |= {_nested_tag(t)
+                        for t in expr_tags(v, depth + 1)}
+            return out
+        if isinstance(node, _ast.Call):
+            func = node.func
+            if isinstance(func, _ast.Name):
+                name = func.id
+                if name in ("min", "max"):
+                    if len(node.args) == 1 and not node.keywords:
+                        # Selection from a container: an element.
+                        return {_element_tag(t) for t in
+                                expr_tags(node.args[0], depth + 1)}
+                    out = set()
+                    for a in node.args:
+                        out |= expr_tags(a, depth + 1)
+                    return out
+                if name in ("list", "tuple", "set", "frozenset",
+                            "sorted", "reversed", "dict"):
+                    out = set()
+                    for a in node.args:
+                        out |= {_nested_tag(_element_tag(t))
+                                for t in expr_tags(a, depth + 1)}
+                    return out
+                if name in ("len", "abs", "int", "float", "bool",
+                            "round", "ord", "sum", "str", "bytes",
+                            "range", "enumerate", "zip", "type",
+                            "isinstance", "repr", "hash", "id",
+                            "format", "ascii", "chr", "hex", "oct",
+                            "bin", "divmod", "pow", "complex",
+                            "bytearray", "memoryview"):
+                    return set()
+                # Unknown call: may return an argument/element.
+                out = set()
+                for a in node.args:
+                    out |= expr_tags(a, depth + 1)
+                return out or {("unknown",)}
+            if isinstance(func, _ast.Attribute):
+                base = expr_tags(func.value, depth + 1)
+                if func.attr in ("get", "pop", "setdefault"):
+                    return {_element_tag(t) for t in base}
+                if func.attr in ("keys", "values", "items",
+                                 "copy", "tolist"):
+                    return {_nested_tag(_element_tag(t))
+                            for t in base}
+                if func.attr in ("item",):
+                    return set()
+                return set()
+            return {("unknown",)}
+        if isinstance(node, _ast.BinOp):
+            # Container concatenation keeps element identity.
+            if isinstance(node.op, _ast.Add):
+                left = expr_tags(node.left, depth + 1)
+                right = expr_tags(node.right, depth + 1)
+                if any(t[0].startswith("nested_")
+                       for t in left | right):
+                    return left | right
+            return set()
+        if isinstance(node, (_ast.ListComp, _ast.SetComp,
+                             _ast.GeneratorExp)):
+            out = set()
+            for gen in node.generators:
+                out |= {_element_tag(t)
+                        for t in expr_tags(gen.iter, depth + 1)}
+            # Element expression may transform; only a bare name
+            # (the loop target) keeps element identity.
+            if isinstance(node.elt, _ast.Name):
+                return {_nested_tag(t) for t in out}
+            return set()
+        if isinstance(node, _ast.DictComp):
+            return set()
+        return set()
+
+    # Fixed-point propagation through assignments / unpacking /
+    # for-targets.  Union over paths (may-provenance).
+    changed = True
+    rounds = 0
+    while changed and rounds < 20:
+        changed = False
+        rounds += 1
+
+        def bind(name, tags):
+            nonlocal changed
+            cur = prov.setdefault(name, set())
+            if not tags <= cur:
+                cur.update(tags)
+                changed = True
+
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, _ast.Name):
+                        tags = expr_tags(node.value)
+                        if isinstance(node.value,
+                                      (_ast.List, _ast.Dict,
+                                       _ast.Set, _ast.ListComp,
+                                       _ast.SetComp, _ast.DictComp)):
+                            tags = tags | {("local", t.id)}
+                        elif not tags:
+                            tags = {("local_value", t.id)}
+                        bind(t.id, tags)
+                    elif isinstance(t, (_ast.Tuple, _ast.List)):
+                        if isinstance(node.value,
+                                      (_ast.Tuple, _ast.List)) and \
+                                len(t.elts) == len(node.value.elts) \
+                                and len(node.targets) == 1:
+                            for te, ve in zip(t.elts,
+                                              node.value.elts):
+                                for nm in _target_names(te):
+                                    bind(nm, expr_tags(ve) or
+                                         {("local_value", nm)})
+                        else:
+                            src = expr_tags(node.value)
+                            tags = {_element_tag(x) for x in src}
+                            for nm in _target_names(t):
+                                bind(nm, tags or
+                                     {("local_value", nm)})
+            elif isinstance(node, _ast.AnnAssign) and \
+                    node.value is not None and \
+                    isinstance(node.target, _ast.Name):
+                bind(node.target.id,
+                     expr_tags(node.value) or
+                     {("local_value", node.target.id)})
+            elif isinstance(node, _ast.NamedExpr) and \
+                    isinstance(node.target, _ast.Name):
+                bind(node.target.id,
+                     expr_tags(node.value) or
+                     {("local_value", node.target.id)})
+            elif isinstance(node, (_ast.For, _ast.AsyncFor,
+                                   _ast.comprehension)):
+                src = expr_tags(node.iter)
+                tags = {_element_tag(x) for x in src}
+                for nm in _target_names(node.target):
+                    bind(nm, tags or {("local_value", nm)})
+            elif isinstance(node, _ast.AugAssign) and \
+                    isinstance(node.target, _ast.Name):
+                # Scalar augassign computes a new value; container
+                # augassign keeps the container.  Union is the
+                # conservative may-provenance either way, but a
+                # pure scalar param must not stay "param" (that
+                # was the stale-alias bug): mark local_value and
+                # drop the direct param tag for this name.
+                nm = node.target.id
+                cur = prov.get(nm, set())
+                new = {t for t in cur
+                       if t[0] in ("local", "nested_param",
+                                   "nested_element")}
+                new.add(("local_value", nm))
+                if new != cur:
+                    prov[nm] = new
+                    changed = True
+
+    descriptors = set()
+    for node in _ast.walk(tree):
+        value = None
+        if isinstance(node, _ast.Return):
+            value = node.value
+        elif isinstance(node, (_ast.Yield, _ast.YieldFrom)):
+            value = node.value
+        if value is None:
+            continue
+        descriptors |= expr_tags(value)
+        # Repeated name/subscript inside one returned structure:
+        # sharing is observable even for a local computed scalar.
+        if isinstance(value, (_ast.Tuple, _ast.List, _ast.Set,
+                              _ast.Dict)):
+            # Only a name/subscript appearing as a bare element
+            # (or dict key/value) twice shares identity; a name
+            # merely read twice inside computations (x, x*2.0)
+            # does not.
+            seen = {}
+
+            def visit(node):
+                if isinstance(node, (_ast.Tuple, _ast.List,
+                                     _ast.Set)):
+                    for elt in node.elts:
+                        visit(elt)
+                elif isinstance(node, _ast.Dict):
+                    for k in node.keys:
+                        if k is not None:
+                            visit(k)
+                    for v in node.values:
+                        visit(v)
+                elif isinstance(node, _ast.Name):
+                    key = ("name", node.id)
+                    seen[key] = seen.get(key, 0) + 1
+                elif isinstance(node, _ast.Subscript):
+                    try:
+                        key = ("sub", _ast.dump(node))
+                    except Exception:
+                        return
+                    seen[key] = seen.get(key, 0) + 1
+
+            visit(value)
+            for (kind, name), count in seen.items():
+                if count > 1:
+                    descriptors.add(("shared", name))
+    return frozenset(descriptors)
+
+
+def _scalar_identity_observable(v):
+    t = type(v)
+    if t is float or t is str or t is bytes or t is complex:
+        return True
+    if t is int:
+        return abs(v) > 256
+    if is_exact(t, (list, dict, tuple, set, frozenset)) or \
+            is_ndarray(v) or is_numpy_scalar(v):
+        return True
+    return False
+
+
+def _element_identity_observable(a):
+    """True if a stored element of ``a`` has observable identity."""
+    t = type(a)
+    if is_ndarray(a):
+        return False  # fresh NumPy scalar per access
+    if t is str or t is bytes:
+        return False  # characters/ints are manufactured/cached
+    if t is dict:
+        vals = list(a.values())
+    elif is_exact(t, (list, tuple, set, frozenset)):
+        vals = a
+    else:
+        return True
+    if not vals:
+        return False
+    # Homogeneous small ints are interned; anything else stored
+    # in a container is an object whose identity a return of the
+    # element would expose.
+    if element_types_subset(vals, (int,)):
+        try:
+            return max(vals) > 256 or min(vals) < -256
+        except Exception:
+            return True
+    if element_types_subset(vals, (bool, type(None))):
+        return False
+    return True
+
+
+def identity_risk_for_args(descriptors, args,
+                           allow_direct_param=False):
+    """Decline reason if native reconstruction would lose identity.
+
+    ``allow_direct_param``: the engine identity-maps a sole direct
+    parameter return (Numba), so ``("param", i)`` alone is safe.
+    """
+    for desc in descriptors:
+        kind = desc[0]
+        if kind == "param":
+            if allow_direct_param:
+                continue
+            i = desc[1]
+            if i < len(args) and \
+                    _scalar_identity_observable(args[i]):
+                return ("identity return of a parameter cannot be "
+                        "reconstructed by value")
+        elif kind in ("element", "nested_element"):
+            i = desc[1]
+            if i < len(args) and \
+                    _element_identity_observable(args[i]):
+                return ("identity of a stored element (subscript / "
+                        "unpack / min-max selection) cannot be "
+                        "reconstructed by value")
+        elif kind == "nested_param":
+            i = desc[1]
+            if i < len(args) and \
+                    _scalar_identity_observable(args[i]):
+                return ("nested mutable/scalar parameter identity "
+                        "inside a returned container cannot be "
+                        "reconstructed by value")
+        elif kind in ("shared", "element_unknown",
+                      "nested_unknown", "unknown"):
+            return ("shared/local object identity inside a "
+                    "returned structure cannot be reconstructed "
+                    "by value")
+        elif kind in ("local_value", "nested_local_value",
+                      "local", "nested_local", "element_local"):
+            continue
+    return None

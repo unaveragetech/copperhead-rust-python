@@ -92,7 +92,7 @@ def test_rust_missing_spec_declines_and_evicts():
     key = _preset_rust(f, (1,))
     f._get_spec = lambda at, sample=None: None
     assert f(1) == 4999950001
-    assert f._backend_declines.get("rust") == 1
+    assert sum(v for (name, _s), v in f._backend_declines.items() if name == "rust") == 1
     assert key not in f._engine_choice
     assert "rust" not in f._auto_fast.values()
     assert "declined in production" in f._engine_notes[key]
@@ -106,7 +106,7 @@ def test_rust_missing_spec_demotes_after_three():
         # cannot run in production counts toward demotion.
         _preset_rust(f, (1,))
         assert f(1) == 4999950001
-    assert "rust" in f._demoted_backends
+    assert any(name == "rust" for name, _scope in f._demoted_backends)
     assert "rust" not in f._engine_choice.values()
 
 
@@ -121,7 +121,7 @@ def test_rust_fallback_and_error_decline_and_evict(outcome):
     spec = _FakeSpec(outcome)
     f._get_spec = lambda at, sample=None: spec
     assert f(1) == 4999950001        # genuine Python result
-    assert f._backend_declines.get("rust") == 1
+    assert sum(v for (name, _s), v in f._backend_declines.items() if name == "rust") == 1
     assert key not in f._engine_choice
 
 
@@ -133,7 +133,7 @@ def test_rust_container_mismatch_declines_and_evicts():
     f._get_spec = lambda at, sample=None: spec
     # Same container twice: copy-back cannot honour aliasing.
     assert f(xs, xs) == 4999950002
-    assert f._backend_declines.get("rust") == 1
+    assert sum(v for (name, _s), v in f._backend_declines.items() if name == "rust") == 1
     assert key not in f._engine_choice
     assert "container mismatch" in f._engine_notes[key]
 
@@ -147,7 +147,7 @@ def test_rust_ndarray_container_mismatch_declines():
     spec = _FakeSpec((0, {}, 0), container_params=(0, 1))
     f._get_spec = lambda at, sample=None: spec
     assert f(a, b) == 4999950003
-    assert f._backend_declines.get("rust") == 1
+    assert sum(v for (name, _s), v in f._backend_declines.items() if name == "rust") == 1
     assert key not in f._engine_choice
 
 
@@ -156,7 +156,7 @@ def test_rust_production_success_keeps_choice():
     key = _preset_rust(f, (1,))
     f._get_spec = lambda at, sample=None: _FakeSpec((42, {}, 0))
     assert f(1) == 42
-    assert f._backend_declines.get("rust", 0) == 0
+    assert not any(name == "rust" for name, _s in f._backend_declines)
     assert f._engine_choice[key] == "rust"
 
 
@@ -168,8 +168,8 @@ def test_numba_decline_then_rust_missing_evicts_both():
     f._numba_call = lambda args: (False, "numba declined")
     f._get_spec = lambda at_, sample=None: None
     assert f(1) == 4999950001
-    assert f._backend_declines.get("numba") == 1
-    assert f._backend_declines.get("rust") == 1
+    assert sum(v for (name, _s), v in f._backend_declines.items() if name == "numba") == 1
+    assert sum(v for (name, _s), v in f._backend_declines.items() if name == "rust") == 1
     # The tentative Rust choice must not be cached forever.
     assert key not in f._engine_choice
 
@@ -182,7 +182,7 @@ def test_auto_choice_exception_fails_closed_python():
 
     f._get_numba_engine = boom
     assert f._auto_choice((100000,)) == "python"
-    assert f._backend_declines.get("rust") == 1
+    assert sum(v for (name, _s), v in f._backend_declines.items() if name == "rust") == 1
     assert set(f._engine_choice.values()) == {"python"}
     assert "fail closed" in " ".join(f._engine_notes.values())
 
@@ -192,7 +192,7 @@ def test_generator_missing_spec_declines():
     key = _preset_rust(f, (0,))
     f._get_spec = lambda at, sample=None: None
     it = f(0)
-    assert f._backend_declines.get("rust") == 1
+    assert sum(v for (name, _s), v in f._backend_declines.items() if name == "rust") == 1
     assert key not in f._engine_choice
     assert next(it) == 0
 
@@ -207,7 +207,7 @@ def test_generator_fallback_and_error_decline(outcome, first):
     f._get_spec = lambda at, sample=None: _FakeSpec(outcome)
     it = f(0)
     assert next(it) == first
-    assert f._backend_declines.get("rust") == 1
+    assert sum(v for (name, _s), v in f._backend_declines.items() if name == "rust") == 1
     assert key not in f._engine_choice
 
 

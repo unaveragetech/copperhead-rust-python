@@ -206,7 +206,7 @@ def test_backend_demotion_after_repeated_declines():
     f = cp.jit(_range_loop, engine="auto", warn=False)
     for _ in range(3):
         f._record_backend_decline("numba")
-    assert "numba" in f._demoted_backends
+    assert any(name == "numba" for name, _scope in f._demoted_backends)
     assert f(10) == 45
 
 

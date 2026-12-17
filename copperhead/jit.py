@@ -53,7 +53,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .trust import (alias_analysis as _alias_analysis,
                     classify as _trust_classify, element_type_ids,
                     homogeneous_exact,
+                    identity_risk_for_args as _identity_risk,
                     is_exact, is_ndarray as _trust_is_ndarray,
+                    return_provenance as _return_provenance,
                     type_tag as _type_tag)
 
 __all__ = [
@@ -6706,6 +6708,7 @@ class JitFunction:
         self._reasons: Dict[Tuple[str, ...], str] = {}
         self._warned = False
         self._tree = None
+        self._return_provenance = frozenset()
         self._readonly_params = ()
         self._work = (0, [], [], set())
         self._source_unavailable = False
@@ -6774,6 +6777,11 @@ class JitFunction:
                             for v in _rets) \
                     and len({v.id for v in _rets}) == 1:
                 self._returns_param = self._params.index(_rets[0].id)
+            try:
+                self._return_provenance = _return_provenance(
+                    fd, self._params)
+            except Exception:
+                self._return_provenance = frozenset({("unknown",)})
         except Unsupported as e:
             self._reasons[()] = str(e)
             self._tree = None
@@ -7434,6 +7442,8 @@ class JitFunction:
             self.native_calls += 1
             for item in yielded:
                 yield item
+            if getattr(self, "_returns_param", None) is not None:
+                return args[self._returns_param]
             return value
 
         return gen()
@@ -7853,6 +7863,19 @@ class JitFunction:
                 parts.append((kind,))
         return tuple(parts)
 
+    def _identity_decline(self, args):
+        """Reason Rust reconstruction would lose return identity.
+
+        A sole direct parameter return is reconstructed exactly
+        (the caller's object, after copy-back); nested mutable
+        returns, stored-element returns and shared locals decline
+        to CPython instead of returning equal-but-distinct objects.
+        """
+        return _identity_risk(
+            getattr(self, "_return_provenance", frozenset()), args,
+            allow_direct_param=getattr(
+                self, "_returns_param", None) is not None)
+
     def _auto_key(self, args, at):
         """Specialisation + physical descriptor + size bucket.
 
@@ -7884,17 +7907,40 @@ class JitFunction:
                 self._size_bucket(args))
 
 
-    def _record_backend_decline(self, name):
-        count = self._backend_declines.get(name, 0) + 1
-        self._backend_declines[name] = count
-        if count >= 3 and name not in self._demoted_backends:
-            self._demoted_backends.add(name)
+    def _demotion_scope(self, args, at=None):
+        """Specialisation scope for backend demotion.
+
+        Demotion is per specialisation (Copperhead types +
+        physical descriptor), not global: Rust declining an
+        ndarray specialisation must not demote it for the
+        list specialisation it handles well, and vice versa.
+        Size bucket is excluded -- decline causes are type/shape
+        properties, not size properties.
+        """
+        return (at or (), self._physical_descriptor(args))
+
+    def _is_demoted(self, name, scope):
+        return (name, scope) in self._demoted_backends
+
+    def _decline_count(self, name, scope):
+        return self._backend_declines.get((name, scope), 0)
+
+    def _record_backend_decline(self, name, scope=None):
+        if scope is None:
+            scope = ((), ())
+        key = (name, scope)
+        count = self._backend_declines.get(key, 0) + 1
+        self._backend_declines[key] = count
+        if count >= 3 and key not in self._demoted_backends:
+            self._demoted_backends.add(key)
+            # Evict only this specialisation's cached choices.
             self._engine_choice = {
                 k: v for k, v in self._engine_choice.items()
-                if v != name}
+                if not (v == name and k[:2] == scope)}
             self._auto_fast = {
                 k: v for k, v in self._auto_fast.items()
-                if v != name}
+                if not (v == name and k[0] == scope[1])}
+        return count
 
     def _rust_production_decline(self, args, at, reason):
         """Auto chose Rust but production cannot run it.
@@ -7906,15 +7952,15 @@ class JitFunction:
         native error, container mismatch -- forever under a
         cached ``rust`` choice that production never honours.
         """
-        self._record_backend_decline("rust")
+        scope = self._demotion_scope(args, at)
+        count = self._record_backend_decline("rust", scope)
         key = self._auto_key(args, at)
         if self._engine_choice.get(key) == "rust":
             del self._engine_choice[key]
         fast_key = self._auto_fast_key(args)
         if self._auto_fast.get(fast_key) == "rust":
             del self._auto_fast[fast_key]
-        count = self._backend_declines.get("rust", 0)
-        demoted = "rust" in self._demoted_backends
+        demoted = self._is_demoted("rust", scope)
         self._engine_notes[key] = (
             f"auto: python (rust declined in production: {reason}; "
             f"cached rust choice evicted, decline {count}/3"
@@ -7947,6 +7993,8 @@ class JitFunction:
         if at is None:
             at = self._types_of(args)
         key = self._auto_key(args, at)
+        scope = key[:2]
+        identity_decline = self._identity_decline(args)
         if key in self._engine_choice:
             return self._engine_choice[key]
         # Fast-path key from the ORIGINAL arguments: deepcopy of a
@@ -8033,7 +8081,7 @@ class JitFunction:
 
             eng = self._get_numba_engine()
             numba_ok = False
-            if eng is not None and "numba" in self._demoted_backends:
+            if eng is not None and self._is_demoted("numba", scope):
                 eng = None
             if eng is not None:
                 probes = (self._probe_variants(args)
@@ -8041,90 +8089,83 @@ class JitFunction:
                 numba_ok, _ = eng.try_call(
                     args, self._py, probe_variants=probes)
                 if not numba_ok:
-                    self._record_backend_decline("numba")
-            if getattr(self, "_returns_param", None) is not None:
-                # Rust returns an independent copy; only Numba
-                # (identity-mapped) or CPython preserve identity.
-                if numba_ok:
-                    choice, note = "numba", \
-                        "auto: numba (identity return)"
-                else:
-                    choice, note = "python", \
-                        "auto: python (identity return)"
+                    self._record_backend_decline("numba", scope)
+            spec = self._get_spec(at, sample=args) if at else None
+            if self._is_demoted("rust", scope) or identity_decline:
+                spec = None
+            candidates = {}
+            if spec is not None:
+                def rust_candidate(a, spec=spec):
+                    # Full production dispatch: classification,
+                    # native call, copy-back.  No container
+                    # snapshot: tournament repetitions run on
+                    # fresh deep copies that are discarded
+                    # after the rep, and a guard fallback /
+                    # native error disqualifies the candidate
+                    # instead of restoring -- the snapshot copy
+                    # was pure per-rep overhead.  Copy-back is
+                    # still applied so post-state verification
+                    # sees the mutation.
+                    if self._types_of(a) is None:
+                        raise RuntimeError("rust candidate failed")
+                    r = spec.call(a)
+                    if r is _FALLBACK or r[2]:
+                        raise RuntimeError("rust candidate failed")
+                    value, copybacks, _err = r
+                    for i, data in copybacks.items():
+                        if i in spec.readonly_containers:
+                            continue
+                        c = a[i]
+                        if type(c) is list:
+                            c[:] = data
+                        else:
+                            c.clear()
+                            c.update(data)
+                    if getattr(self, "_returns_param", None) \
+                            is not None:
+                        return a[self._returns_param]
+                    return value
+                candidates["rust"] = rust_candidate
+            if numba_ok:
+                def numba_candidate(a):
+                    # Full production dispatch: verification
+                    # check + guarded transactional try_call.
+                    if eng.needs_verification(a):
+                        self._probe_variants(a)
+                    ok, val = eng.try_call(a, self._py)
+                    if not ok:
+                        raise RuntimeError(val)
+                    return val
+                candidates["numba"] = numba_candidate
+            candidates["python"] = python_candidate
+            if len(candidates) == 1:
+                choice = "python"
+                note = "auto: python (native engines declined)"
             else:
-                spec = self._get_spec(at, sample=args) if at else None
-                if "rust" in self._demoted_backends:
-                    spec = None
-                candidates = {}
-                if spec is not None:
-                    def rust_candidate(a, spec=spec):
-                        # Full production dispatch: classification,
-                        # native call, copy-back.  No container
-                        # snapshot: tournament repetitions run on
-                        # fresh deep copies that are discarded
-                        # after the rep, and a guard fallback /
-                        # native error disqualifies the candidate
-                        # instead of restoring -- the snapshot copy
-                        # was pure per-rep overhead.  Copy-back is
-                        # still applied so post-state verification
-                        # sees the mutation.
-                        if self._types_of(a) is None:
-                            raise RuntimeError("rust candidate failed")
-                        r = spec.call(a)
-                        if r is _FALLBACK or r[2]:
-                            raise RuntimeError("rust candidate failed")
-                        value, copybacks, _err = r
-                        for i, data in copybacks.items():
-                            if i in spec.readonly_containers:
-                                continue
-                            c = a[i]
-                            if type(c) is list:
-                                c[:] = data
-                            else:
-                                c.clear()
-                                c.update(data)
-                        return value
-                    candidates["rust"] = rust_candidate
-                if numba_ok:
-                    def numba_candidate(a):
-                        # Full production dispatch: verification
-                        # check + guarded transactional try_call.
-                        if eng.needs_verification(a):
-                            self._probe_variants(a)
-                        ok, val = eng.try_call(a, self._py)
-                        if not ok:
-                            raise RuntimeError(val)
-                        return val
-                    candidates["numba"] = numba_candidate
-                candidates["python"] = python_candidate
-                if len(candidates) == 1:
+                choice, note = run_tournament(candidates)
+                # All-None table = reference failed, fail
+                # closed: natives were never verified and must
+                # not collect declines for a Python exception.
+                if any(v is not None for v in
+                       self._tournament_table.values()):
+                    for _name in candidates:
+                        if _name != "python" and \
+                                self._tournament_table.get(
+                                    _name) is None:
+                            self._record_backend_decline(_name, scope)
+                if self._is_demoted(choice, scope):
                     choice = "python"
-                    note = "auto: python (native engines declined)"
-                else:
-                    choice, note = run_tournament(candidates)
-                    # All-None table = reference failed, fail
-                    # closed: natives were never verified and must
-                    # not collect declines for a Python exception.
-                    if any(v is not None for v in
-                           self._tournament_table.values()):
-                        for _name in candidates:
-                            if _name != "python" and \
-                                    self._tournament_table.get(
-                                        _name) is None:
-                                self._record_backend_decline(_name)
-                    if choice in self._demoted_backends:
-                        choice = "python"
-                        note += " (winner demoted after repeated declines)"
-                    elif choice != "python" and \
-                            self._tournament_table.get(choice) is None:
-                        # Every candidate failed (e.g. the call
-                        # itself raises): the tournament's nominal
-                        # winner never produced a verified result,
-                        # so caching it would cache a failure.
-                        choice = "python"
-                        note += " (winner failed; fail closed)"
+                    note += " (winner demoted after repeated declines)"
+                elif choice != "python" and \
+                        self._tournament_table.get(choice) is None:
+                    # Every candidate failed (e.g. the call
+                    # itself raises): the tournament's nominal
+                    # winner never produced a verified result,
+                    # so caching it would cache a failure.
+                    choice = "python"
+                    note += " (winner failed; fail closed)"
         except Exception as e:
-            self._record_backend_decline("rust")
+            self._record_backend_decline("rust", scope)
             choice, note = "python", (
                 "auto: python (selection failed: "
                 f"{type(e).__name__}; fail closed, rust decline "
@@ -8219,14 +8260,16 @@ class JitFunction:
                 ok, value = self._numba_call(args)
                 if ok:
                     return value
-                self._record_backend_decline("numba")
+                scope = self._demotion_scope(args, at)
+                self._record_backend_decline("numba", scope)
                 # Numba declined after being chosen: fall through
-                # to Rust, unless identity must be preserved or
-                # Rust is demoted.  The Rust choice is tentative:
-                # production failure below evicts it and records
-                # a Rust decline instead of caching it forever.
-                if getattr(self, "_returns_param", None) is not None \
-                        or "rust" in self._demoted_backends:
+                # to Rust, unless identity cannot be reconstructed
+                # or Rust is demoted for this specialisation.  The
+                # Rust choice is tentative: production failure
+                # below evicts it and records a Rust decline
+                # instead of caching it forever.
+                if self._identity_decline(args) \
+                        or self._is_demoted("rust", scope):
                     self._engine_choice[
                         self._auto_key(args, at)] = "python"
                     self._auto_fast[desc_key] = "python"
@@ -8237,7 +8280,13 @@ class JitFunction:
             auto_rust = True
         if at is None:
             at = self._types_of(args)
-        spec = self._get_spec(at, sample=args) if at is not None else None
+        identity_decline = self._identity_decline(args)
+        if identity_decline and self._strict and not auto_rust:
+            raise Unsupported(identity_decline)
+        spec = None if identity_decline else (
+            self._get_spec(at, sample=args) if at is not None else None)
+        if identity_decline and not auto_rust:
+            self._warn_once(identity_decline)
         container_mismatch = False
         if spec is not None:
             # Mutation safety: the same container passed twice, or a
@@ -8255,8 +8304,9 @@ class JitFunction:
             # decline and evict the cached choice.
             self._rust_production_decline(
                 args, at,
-                "container mismatch" if container_mismatch
-                else "no production spec")
+                identity_decline or
+                ("container mismatch" if container_mismatch
+                 else "no production spec"))
         if getattr(self, "_is_generator", False):
             on_decline = None
             if auto_rust and spec is not None:
@@ -8306,6 +8356,13 @@ class JitFunction:
                             a.clear()
                             a.update(data)
                     self.native_calls += 1
+                    if getattr(self, "_returns_param", None) \
+                            is not None:
+                        # Provenance reconstruction: every path
+                        # returns this parameter, so hand back the
+                        # caller's object (copy-back applied),
+                        # not the by-value reconstruction.
+                        return args[self._returns_param]
                     return value
         self.python_calls += 1
         return self._py(*args)

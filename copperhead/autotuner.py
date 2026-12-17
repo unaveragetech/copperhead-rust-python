@@ -138,6 +138,16 @@ def args_eligible(args, _depth=0, _budget=None):
         # object-bearing dtypes (incl. structured hasobject) are
         # ineligible because deepcopy would execute element code.
         if eligible_descriptor(_trust_classify(a)):
+            if is_ndarray(a):
+                # Buffer graph must be preservable: base chain
+                # must end at an owning ndarray.  Arrays backed
+                # by bytes/memoryview/other objects are rejected
+                # rather than silently detached by deepcopy.
+                base = a.base
+                while is_ndarray(base):
+                    base = base.base
+                if base is not None:
+                    return False
             continue
         return False
     return True
@@ -195,7 +205,83 @@ def _copy_args(args, readonly):
     shared = {i for i in readonly
               if not any(j not in readonly and args[j] is args[i]
                          for j in range(len(args)))}
+    # Ndarray buffer graph: deepcopy detaches views from their
+    # base (a view copy becomes an independent array), losing
+    # strides/writeability/view-mapping semantics the tournament
+    # is supposed to verify.  Reconstruct views over one copied
+    # root buffer per ultimate base instead.  A readonly argument
+    # whose buffer is shared with a copied argument cannot stay
+    # shared either -- candidate mutation through the copy would
+    # leak into the caller's buffer.
+    def reachable_arrays(root):
+        out, seen, stack = [], set(), [root]
+        while stack:
+            node = stack.pop()
+            if is_ndarray(node):
+                if id(node) not in seen:
+                    seen.add(id(node))
+                    out.append(node)
+            elif type(node) in (list, tuple):
+                if id(node) not in seen:
+                    seen.add(id(node))
+                    stack.extend(node)
+            elif type(node) is dict:
+                if id(node) not in seen:
+                    seen.add(id(node))
+                    stack.extend(node.keys())
+                    stack.extend(node.values())
+        return out
+
+    per_index = [reachable_arrays(a) for a in args]
+    if shared and any(per_index):
+        try:
+            import numpy as _np
+            for i in list(shared):
+                for j in range(len(args)):
+                    if j in shared:
+                        continue
+                    if any(_np.shares_memory(x, y)
+                           for x in per_index[i]
+                           for y in per_index[j]):
+                        shared.discard(i)
+                        break
+        except Exception:
+            shared = set()
     memo = {id(args[i]): args[i] for i in shared}
+    copied_arrays = []
+    for i, arrs in enumerate(per_index):
+        if i not in shared:
+            copied_arrays.extend(arrs)
+    if copied_arrays:
+        import numpy as _np
+        roots = {}
+        for arr in copied_arrays:
+            if id(arr) in memo:
+                continue
+            ultimate = arr
+            while is_ndarray(ultimate.base):
+                ultimate = ultimate.base
+            if ultimate.base is not None:
+                raise ValueError(
+                    "ndarray buffer graph cannot be preserved")
+            if id(ultimate) not in roots:
+                roots[id(ultimate)] = _np.array(
+                    ultimate, copy=True, order="K")
+            root_copy = roots[id(ultimate)]
+            if arr is ultimate:
+                view = root_copy
+            else:
+                view = _np.ndarray(
+                    arr.shape, dtype=arr.dtype, buffer=root_copy,
+                    offset=arr.ctypes.data - ultimate.ctypes.data,
+                    strides=arr.strides)
+            memo[id(arr)] = view
+        # Writeability after all views exist (a readonly root
+        # must not block constructing its views).
+        for arr in copied_arrays:
+            view = memo[id(arr)]
+            if not arr.flags["WRITEABLE"]:
+                view.flags.writeable = False
     return [args[i] if i in shared
             else copy.deepcopy(args[i], memo)
             for i in range(len(args))]
@@ -252,9 +338,11 @@ def benchmark(fn, args, reps=5, readonly_indices=()):
 
 
 def _float_match(expected, actual):
-    """Float equality with NaN matching NaN and -0.0 != 0.0."""
+    """Float equality; NaN sign and signed zero are strict."""
     if math.isnan(expected) or math.isnan(actual):
-        return math.isnan(expected) and math.isnan(actual)
+        return math.isnan(expected) and math.isnan(actual) and \
+            math.copysign(1.0, expected) == \
+            math.copysign(1.0, actual)
     if expected != actual:
         return False
     # Equal and nonzero (or infinite): sign already agrees.
@@ -277,7 +365,9 @@ def _numpy_scalar_match(expected, actual):
         if kind == "f":
             if _np.isnan(expected) or _np.isnan(actual):
                 return bool(_np.isnan(expected)) and \
-                    bool(_np.isnan(actual))
+                    bool(_np.isnan(actual)) and \
+                    bool(_np.signbit(expected)) == \
+                    bool(_np.signbit(actual))
             return bool(expected == actual) and \
                 bool(_np.signbit(expected)) == \
                 bool(_np.signbit(actual))
@@ -290,11 +380,36 @@ def _numpy_scalar_match(expected, actual):
         return False
 
 
-def _ndarray_match(expected, actual):
-    """dtype/shape/value equality; NaN matches, -0.0 != 0.0."""
+def _ndarray_match(expected, actual, metadata=True):
+    """dtype/shape/value equality; NaN sign / signed zero strict.
+
+    With ``metadata`` (tournament state comparison), strides,
+    writeability and view/base mapping must also match: a
+    contiguous copy is not a strided view, and a writeable copy
+    is not a read-only array.  Internal value comparisons
+    (Numba copy-back preflight) pass metadata=False, since the
+    converted copy legitimately differs in layout.
+    """
     if expected.dtype != actual.dtype or \
             expected.shape != actual.shape:
         return False
+    if metadata:
+        if expected.strides != actual.strides or \
+                bool(expected.flags["WRITEABLE"]) != \
+                bool(actual.flags["WRITEABLE"]) or \
+                (expected.base is None) != (actual.base is None):
+            return False
+        eb, ab = expected.base, actual.base
+        if is_ndarray(eb) and is_ndarray(ab):
+            if eb.dtype != ab.dtype or eb.shape != ab.shape or \
+                    eb.strides != ab.strides or \
+                    bool(eb.flags["WRITEABLE"]) != \
+                    bool(ab.flags["WRITEABLE"]) or \
+                    expected.ctypes.data - eb.ctypes.data != \
+                    actual.ctypes.data - ab.ctypes.data:
+                return False
+        elif eb is not None and type(eb) is not type(ab):
+            return False
     kind = expected.dtype.kind
     if kind == "O":
         # Comparing object elements would run user __eq__.
@@ -303,18 +418,24 @@ def _ndarray_match(expected, actual):
         import numpy as _np
         if kind == "f":
             return bool(((_np.isnan(expected) &
-                          _np.isnan(actual)) |
+                          _np.isnan(actual) &
+                          (_np.signbit(expected) ==
+                           _np.signbit(actual))) |
                          ((expected == actual) &
                           (_np.signbit(expected) ==
                            _np.signbit(actual)))).all())
         if kind == "c":
             return bool(((_np.isnan(expected.real) &
-                          _np.isnan(actual.real)) |
+                          _np.isnan(actual.real) &
+                          (_np.signbit(expected.real) ==
+                           _np.signbit(actual.real))) |
                          ((expected.real == actual.real) &
                           (_np.signbit(expected.real) ==
                            _np.signbit(actual.real)))).all()) and \
                 bool(((_np.isnan(expected.imag) &
-                       _np.isnan(actual.imag)) |
+                       _np.isnan(actual.imag) &
+                       (_np.signbit(expected.imag) ==
+                        _np.signbit(actual.imag))) |
                       ((expected.imag == actual.imag) &
                        (_np.signbit(expected.imag) ==
                         _np.signbit(actual.imag)))).all())
@@ -352,11 +473,10 @@ def _is_flat_leaf_container(node):
     """Large container of plain leaves only (C-speed type scan).
 
     Such a node, when it is the identical object on both sides,
-    contains no subobject whose identity could be aliased
-    elsewhere, so recording the node mapping is enough -- a large
-    shared readonly list need not be walked element by element on
-    every rep.  Anything containing containers/ndarrays/unknown
-    objects is traversed, so nested identity is still recorded.
+    need not be walked element by element on every rep; its
+    element ids are registered as a set so scalar identity
+    against other roots is still checked.  Anything containing
+    containers/ndarrays/unknown objects is traversed.
     """
     if len(node) <= 64:
         return False
@@ -367,7 +487,8 @@ def _is_flat_leaf_container(node):
     return element_types_subset(node, leaf_types)
 
 
-def _graph_match(exp_roots, act_roots):
+def _graph_match(exp_roots, act_roots, ndarray_metadata=True,
+                 scalar_identity=True):
     """Identity-graph isomorphism between expected/actual roots.
 
     Containers (exact list/tuple/dict) and exact ndarrays are
@@ -393,6 +514,7 @@ def _graph_match(exp_roots, act_roots):
     """
     exp_map = {}   # id(expected node) -> actual node
     act_map = {}   # id(actual node) -> expected node
+    flat_id_sets = []  # element ids of identical flat containers
     array_pairs = []
     stack = [iter(zip(exp_roots, act_roots))]
     pairs = 0
@@ -420,28 +542,77 @@ def _graph_match(exp_roots, act_roots):
                 return False  # actual node already claimed
             exp_map[id(expected)] = actual
             act_map[id(actual)] = expected
-            if te is list or te is tuple:
+            if te is list or te is tuple or te is dict:
                 if len(expected) != len(actual):
                     return False
-                if expected is not actual or \
-                        not _is_flat_leaf_container(expected):
-                    stack.append(iter(zip(expected, actual)))
-            elif te is dict:
-                if len(expected) != len(actual):
-                    return False
-                if expected is not actual or \
-                        not _is_flat_leaf_container(expected):
+                if expected is actual and \
+                        _is_flat_leaf_container(expected):
+                    elements = (list(expected.keys()) +
+                                list(expected.values())
+                                if te is dict else expected)
+                    ids = set(map(id, elements))
+                    # A previously seen scalar that lives in this
+                    # identical container must map to itself.
+                    for eid in ids & exp_map.keys():
+                        if id(exp_map[eid]) != eid:
+                            return False
+                    for aid in ids & act_map.keys():
+                        if id(act_map[aid]) != aid:
+                            return False
+                    flat_id_sets.append(ids)
+                elif te is dict:
                     stack.append(iter(itertools.chain(
                         zip(expected.keys(), actual.keys()),
                         zip(expected.values(), actual.values()))))
+                else:
+                    stack.append(iter(zip(expected, actual)))
             else:  # exact ndarray
                 array_pairs.append((expected, actual))
                 if expected is not actual and \
-                        not _ndarray_match(expected, actual):
+                        not _ndarray_match(
+                            expected, actual,
+                            metadata=ndarray_metadata):
                     return False
+                elif expected is actual and ndarray_metadata:
+                    pass  # identical object: metadata trivially equal
             continue
+        # Scalar identity graph: int/float/str/bytes/complex and
+        # NumPy scalars are nodes too.  A stored element returned
+        # by the reference (result is args[0][0]) must be the
+        # corresponding stored element on the candidate side, not
+        # an equal reconstruction; shared scalars must stay
+        # shared and distinct equal scalars must stay distinct.
+        # bool/None are singletons and need no mapping.
+        if scalar_identity and te is not bool and \
+                expected is not None and \
+                (is_exact(te, _EXACT_SCALARS) or te is complex or
+                 is_numpy_scalar(expected)):
+            if any(id(expected) in ids for ids in flat_id_sets) \
+                    and actual is not expected:
+                return False
+            if any(id(actual) in ids for ids in flat_id_sets) \
+                    and expected is not actual:
+                return False
+            prev_actual = exp_map.get(id(expected))
+            if prev_actual is not None:
+                if prev_actual is not actual:
+                    return False
+            elif id(actual) in act_map:
+                return False
+            else:
+                exp_map[id(expected)] = actual
+                act_map[id(actual)] = expected
         if not _leaf_match(expected, actual):
             return False
+    if ndarray_metadata:
+        for exp_arr, act_arr in array_pairs:
+            eb, ab = exp_arr.base, act_arr.base
+            if eb is not None and id(eb) in exp_map and \
+                    exp_map[id(eb)] is not ab:
+                return False
+            if ab is not None and id(ab) in act_map and \
+                    act_map[id(ab)] is not eb:
+                return False
     if len(array_pairs) > _MAX_SHARING_ARRAYS:
         return False
     if len(array_pairs) > 1:
@@ -464,7 +635,8 @@ def _graph_match(exp_roots, act_roots):
     return True
 
 
-def _state_match(expected, actual, _depth=0):
+def _state_match(expected, actual, _depth=0,
+                 ndarray_metadata=True):
     """Exact state comparison (types and identity shape included).
 
     ``2`` never matches ``2.0`` or ``True``; ``-0.0`` never matches
@@ -477,10 +649,12 @@ def _state_match(expected, actual, _depth=0):
     ``_depth`` is accepted for compatibility and ignored -- the
     comparison is iterative and pair-budgeted, not depth-capped.
     """
-    return _graph_match([expected], [actual])
+    return _graph_match([expected], [actual],
+                        ndarray_metadata=ndarray_metadata)
 
 
-def _outcome_match(exp_result, exp_args, act_result, act_args):
+def _outcome_match(exp_result, exp_args, act_result, act_args,
+                   scalar_identity=True):
     """Result + post-execution argument state, identity included.
 
     Root aliasing is exact for every type: if the reference result
@@ -502,7 +676,8 @@ def _outcome_match(exp_result, exp_args, act_result, act_args):
                     (act_args[i] is act_args[j]):
                 return False
     return _graph_match([exp_result] + list(exp_args),
-                        [act_result] + list(act_args))
+                        [act_result] + list(act_args),
+                        scalar_identity=scalar_identity)
 
 
 def tournament(candidates, args, reps=7, reference="python",
@@ -532,8 +707,13 @@ def tournament(candidates, args, reps=7, reference="python",
 
     Fail closed on the reference: if the reference candidate is
     present but raises (or returns CandidateOutcome.failure) on
-    the capture run, there is no verified expected outcome, so no
-    native candidate may win and none is even run.  The return is
+    the capture run *or on any timing repetition*, or its
+    warnings/outcome change between reps, there is no stable
+    verified expected outcome, so no native candidate may win.
+    Warnings are part of the outcome: every candidate must emit
+    exactly the reference's warnings (category + message), so a
+    native candidate that swallows a NumPy overflow warning is
+    disqualified however fast.  The return is
     ``(reference, {name: None for every candidate})`` -- winner
     is the reference name and the all-None table is the explicit
     failure signal; callers must not read it as "every native
@@ -556,12 +736,20 @@ def tournament(candidates, args, reps=7, reference="python",
     times = {name: [] for name in names}
     failed = set()
     expected = None
+    expected_warnings = ()
+
+    def run_recorded(fn, a):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = fn(a)
+        return result, tuple(
+            (w.category.__name__, str(w.message)) for w in caught)
+
     if reference in candidates:
         ref_args = _copy_args(args, readonly)
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                ref_result = candidates[reference](ref_args)
+            ref_result, expected_warnings = run_recorded(
+                candidates[reference], ref_args)
         except Exception:
             return reference, {name: None for name in names}
         ok, ref_value = _unwrap_outcome(ref_result)
@@ -576,22 +764,29 @@ def tournament(candidates, args, reps=7, reference="python",
             a = _copy_args(args, readonly)
             t0 = time.perf_counter()
             try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    result = candidates[name](a)
+                result, caught = run_recorded(candidates[name], a)
             except Exception:
+                if name == reference and expected is not None:
+                    # Reference raised during timing: the captured
+                    # outcome is not stable, fail closed.
+                    return reference, {n: None for n in names}
                 failed.add(name)
                 continue
             elapsed = time.perf_counter() - t0
             ok, value = _unwrap_outcome(result)
             if not ok:
+                if name == reference and expected is not None:
+                    return reference, {n: None for n in names}
                 failed.add(name)
                 continue
-            if expected is not None and name != reference and \
-                    not _outcome_match(expected[0], expected[1],
-                                       value, a):
-                failed.add(name)
-                continue
+            if expected is not None:
+                if caught != expected_warnings or \
+                        not _outcome_match(expected[0], expected[1],
+                                           value, a):
+                    if name == reference:
+                        return reference, {n: None for n in names}
+                    failed.add(name)
+                    continue
             times[name].append(elapsed)
     table = {name: (statistics.median(times[name])
                     if times[name] and name not in failed else None)
