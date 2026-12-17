@@ -31,6 +31,12 @@ def collatz_total(limit):
 collatz_total(300_000)       # 1st call: compiles (~1 s, cached on disk). Every later call: native.
 ```
 
+## 📈 Growth
+
+![Copperhead growth chart](docs/growth-chart.png)
+
+23 releases in two days (1.0.0 → 1.3.13), bundled suite 212 → 540 tests, independent verification accumulating to 816 prior-harness checks — every release proven against every earlier finding.
+
 ## ⚡ Benchmarks
 
 Measured 2026-12-16, Python 3.12.3, Linux x86_64, best of 3, compile excluded, results verified equal (`python benchmarks/jit_bench.py`):
