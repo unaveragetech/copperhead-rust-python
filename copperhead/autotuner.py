@@ -17,8 +17,12 @@ def benchmark(fn, args, reps=5):
         a = copy.deepcopy(list(args))
         t0 = time.perf_counter()
         try:
-            fn(a)
+            result = fn(a)
         except Exception:
+            return None
+        # A candidate reporting failure (ok, reason) is not timed as a
+        # success: only genuinely successful candidates can win.
+        if isinstance(result, tuple) and result and result[0] is False:
             return None
         dt = time.perf_counter() - t0
         best = dt if best is None else min(best, dt)

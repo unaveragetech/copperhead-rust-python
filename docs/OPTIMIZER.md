@@ -651,6 +651,15 @@ not already derive).  Where Numba genuinely helps:
   facts (CFG blocks via Numba's bytecode interpreter, typed signature)
   intercepted before LLVM lowering.  `fn.backend_comparison()` shows
   tournament timings; `fn.export_rust(*args)` is the readable export.
+- **Semantic compatibility layer (1.3.2):** CPython remains the
+  authority.  Integer overflow is guarded by interval analysis on
+  the actual arguments (unsafe calls fall back, never wrap);
+  container mutation is transactional (Numba runs on copies,
+  copy-back exactly once after verified success); returning a
+  parameter preserves object identity; scalar globals are guarded
+  and recompiled when they change; bounds checking is on.  Functions
+  whose semantics Numba cannot preserve (impure calls, closures,
+  aliasing) decline the Numba candidate conservatively.
 - Graceful absence: without Numba installed, `engine="numba"` warns
   once and runs Python; `engine="auto"` uses Rust.  Never an import
   error, never silently wrong.

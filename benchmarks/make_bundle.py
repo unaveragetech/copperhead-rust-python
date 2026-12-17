@@ -1,6 +1,6 @@
 """Build the Copperhead release bundle zip.
 
-Run:  python benchmarks/make_bundle.py [--version 1.3.1] [--output PATH]
+Run:  python benchmarks/make_bundle.py [--version 1.3.2] [--output PATH]
 
 The bundle is a single self-contained zip for people who want everything
 in one download instead of hunting across PyPI, GitHub and the docs:
@@ -15,6 +15,7 @@ in one download instead of hunting across PyPI, GitHub and the docs:
       benchmarks/handwritten/   bench.py, handwritten.rs, RESULTS.md,
                                 results.json
       benchmarks/showcase.py    (imported by the handwritten bench)
+      benchmarks/regression.py  benchmark regression harness + baseline
       benchmarks/jit_bench.py
       examples/                 small runnable programs
 
@@ -64,6 +65,8 @@ REPO_FILES = [
     "benchmarks/handwritten/RESULTS.md",
     "benchmarks/handwritten/results.json",
     "benchmarks/showcase.py",
+    "benchmarks/regression.py",
+    "benchmarks/regression-baseline.json",
     "benchmarks/extended_workloads.py",
     "benchmarks/jit_bench.py",
     "benchmarks/make_bundle.py",
@@ -382,7 +385,7 @@ def build(version, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--version", default="1.3.1",
+    parser.add_argument("--version", default="1.3.2",
                         help="released version to bundle (default 1.2.5)")
     parser.add_argument("--output", default=None,
                         help="zip path (default: "

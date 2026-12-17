@@ -5888,6 +5888,17 @@ class JitFunction:
             self._tree = fd
             self._line_offset = func.__code__.co_firstlineno - 1
             self._params = [a.arg for a in fd.args.posonlyargs + fd.args.args]
+            # Identity: every return returns the same parameter and the
+            # body ends in a return -> native result maps back to the
+            # caller's original object (copy-back already applied).
+            _rets = [n.value for n in ast.walk(fd)
+                     if isinstance(n, ast.Return)]
+            self._returns_param = None
+            if _rets and fd.body and isinstance(fd.body[-1], ast.Return) \
+                    and all(isinstance(v, ast.Name) and v.id in self._params
+                            for v in _rets) \
+                    and len({v.id for v in _rets}) == 1:
+                self._returns_param = self._params.index(_rets[0].id)
         except Unsupported as e:
             self._reasons[()] = str(e)
             self._tree = None
@@ -6464,7 +6475,7 @@ class JitFunction:
             try:
                 from .numba_backend import NumbaEngine
                 self._numba_engine = NumbaEngine(
-                    self._py,
+                    self._py, tree=self._tree, params=self._params,
                     fastmath=bool(self._numba_options.get(
                         "fastmath",
                         self._allow_float_reassoc
@@ -6509,6 +6520,10 @@ class JitFunction:
         key = at or ()
         if key in self._engine_choice:
             return self._engine_choice[key]
+        # Verification/tournament run on copies: a mutating function
+        # must apply its effects exactly once, on the real call.
+        import copy as _copy
+        args = tuple(_copy.deepcopy(list(args)))
         choice, note = "rust", "auto: rust (default)"
         try:
             eng = self._get_numba_engine()
@@ -6518,7 +6533,14 @@ class JitFunction:
                 probes = (self._probe_variants(args)
                           if eng.needs_verification(args) else ())
                 ok, _ = eng.try_call(args, self._py, probe_variants=probes)
-                if not ok:
+                if getattr(self, "_returns_param", None) is not None:
+                    # Rust returns an independent copy; only Numba
+                    # (identity-mapped) or CPython preserve identity.
+                    if ok:
+                        choice, note = "numba", "auto: numba (identity return)"
+                    else:
+                        choice, note = "python", "auto: python (identity return)"
+                elif not ok:
                     note = "auto: rust (numba declined)"
                 else:
                     spec = self._get_spec(at, sample=args) if at else None
@@ -6526,9 +6548,14 @@ class JitFunction:
                         choice, note = "numba", "auto: numba (rust declined)"
                     else:
                         from .autotuner import tournament
+                        def _numba_candidate(a):
+                            ok, val = eng.try_call(a, self._py)
+                            if not ok:
+                                raise RuntimeError(val)
+                            return val
                         winner, table = tournament(
                             {"rust": lambda a: spec.call(a),
-                             "numba": lambda a: eng.try_call(a, self._py)},
+                             "numba": _numba_candidate},
                             args, reps=5)
                         choice = winner
                         self._tournament_table = table
@@ -6556,11 +6583,18 @@ class JitFunction:
             return self._py(*args)
         if self._engine == "auto":
             choice = self._auto_choice(args)
+            if choice == "python":
+                self.python_calls += 1
+                return self._py(*args)
             if choice == "numba":
                 ok, value = self._numba_call(args)
                 if ok:
                     return value
-                # Numba declined after being chosen: fall through to Rust.
+                # Numba declined after being chosen: fall through to
+                # Rust, unless identity must be preserved.
+                if getattr(self, "_returns_param", None) is not None:
+                    self.python_calls += 1
+                    return self._py(*args)
                 self._engine_choice[self._types_of(args) or ()] = "rust"
         at = self._types_of(args)
         spec = self._get_spec(at, sample=args) if at is not None else None

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.3.2 — 2026-12-16
+
+### Fixed
+- **Numba semantic compatibility layer.** Independent review found
+  five silently-wrong cases in the Numba/auto engines; all fixed:
+  integer overflow now guarded by interval analysis on actual
+  arguments (`square(2**32)` falls back instead of wrapping to 0);
+  container mutation is transactional (Numba runs on copies,
+  copy-back exactly once after verified success, never
+  double-applied on fallback); returning a parameter preserves
+  object identity (auto mode excludes the Rust copy path for such
+  functions); scalar globals are part of the specialisation key and
+  recompiled/re-verified when they change; bounds checking enabled
+  in njit. Conservative eligibility screening declines Numba for
+  impure/closure/aliasing/identity cases it cannot preserve --
+  Rust remains the default engine. Tournament benchmarks only
+  genuinely successful verified candidates, on copies.
+- Bundle now includes `benchmarks/regression.py` and its baseline.
+
 ## 1.3.1 — 2026-12-16
 
 ### Added

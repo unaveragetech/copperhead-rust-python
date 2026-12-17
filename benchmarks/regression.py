@@ -69,7 +69,7 @@ def close(a, b):
 def engines_for(fn):
     engs = {"plain": cp.jit(fn), "forward": cp.jit(fn, optimize="forward")}
     try:
-        engs["numba"] = cp.jit(fn, engine="numba")
+        engs["numba"] = cp.jit(fn, engine="numba", warn=False)
     except Exception:
         pass
     return engs
@@ -86,6 +86,13 @@ def run(quick=False):
         for name, eng in engs.items():
             try:
                 ok[name] = close(eng(*args), expected)
+                # A declined engine falls back to CPython: correct but
+                # not a native timing.  Record declined, do not time.
+                native = eng.numba_calls if name == "numba" \
+                    else eng.native_calls
+                if ok[name] and not native:
+                    ok[name] = False
+                    print(f"{key} {name}: declined (fallback), not timed")
             except Exception as exc:  # engine declines: record, don't time
                 ok[name] = False
                 print(f"{key} {name}: declined/error {exc!r}")
