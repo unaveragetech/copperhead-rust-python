@@ -66,7 +66,7 @@ Copperhead needs `rustc` ([rustup.rs](https://rustup.rs)) to compile. Check with
 python -c "import copperhead as cp; print(cp.rust_available())"   # -> True
 ```
 
-Without `rustc` everything still works — decorated functions simply run as plain Python. Requires Python 3.9+; the full test suite passes on CPython 3.11, 3.12 and 3.13, and CI runs 3.9–3.13 on every push. Compiled libraries are cached in `~/.cache/copperhead` (Windows: `%LOCALAPPDATA%\copperhead`; override with `COPPERHEAD_CACHE`, wipe with `cp.clear_cache()`).
+Without `rustc` everything still works — decorated functions simply run as plain Python. Requires Python 3.9+; the full test suite passes on CPython 3.11, 3.12 and 3.13, and CI runs 3.10–3.13 on every push. Compiled libraries are cached in `~/.cache/copperhead` (Windows: `%LOCALAPPDATA%\copperhead`; override with `COPPERHEAD_CACHE`, wipe with `cp.clear_cache()`).
 
 ## 🔧 How it works
 
