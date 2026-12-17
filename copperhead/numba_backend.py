@@ -74,9 +74,11 @@ import copy
 import inspect
 import textwrap
 
-from .trust import (classify as _trust_classify, dtype_hasobject,
+from .trust import (alias_analysis as _alias_analysis,
+                    alias_sets as _alias_sets,
+                    classify as _trust_classify, dtype_hasobject,
                     element_types_subset, homogeneous_exact,
-                    is_exact,
+                    is_exact, type_tag as _type_tag,
                     is_ndarray as _trust_is_ndarray,
                     is_numpy_scalar as _trust_is_numpy_scalar,
                     is_typed_dict as _trust_is_typed_dict,
@@ -419,64 +421,21 @@ class _Analysis:
 
 
 def _alias_map(tree, params):
-    """Local name -> param index for unambiguous ``b = param`` aliases.
+    """Local name -> param index, transitive (``c = a; d = c``).
 
-    A local assigned anything else (or assigned a parameter and later
-    rebound) is not an alias.  Mutation through an alias is mutation
-    of the parameter, for copy-back, read-only and type guards.
+    Delegates to the shared analysis in copperhead.trust so
+    copy-back, read-only, kind/dtype guards and abstract memory
+    all resolve alias chains identically.  The old direct-only
+    map (``b = param`` only) made a parameter mutated through a
+    second hop look read-only: copy-back was skipped and the
+    mutation was silently lost.
     """
-    aliases = {}
-    ambiguous = set()
-    for node in ast.walk(tree):
-        targets = values = None
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            targets, values = node.targets, [node.value]
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, values = [node.target], [node.value]
-        if targets is None:
-            continue
-        t, v = targets[0], values[0]
-        if isinstance(t, (ast.Tuple, ast.List)) and \
-                isinstance(v, (ast.Tuple, ast.List)) and \
-                len(t.elts) == len(v.elts):
-            pairs = list(zip(t.elts, v.elts))
-        else:
-            pairs = [(t, v)]
-        for t, v in pairs:
-            if not isinstance(t, ast.Name) or t.id in params:
-                continue
-            if isinstance(v, ast.Name) and v.id in params:
-                idx = params.index(v.id)
-                if t.id in aliases and aliases[t.id] != idx:
-                    ambiguous.add(t.id)
-                aliases[t.id] = idx
-            elif t.id in aliases:
-                ambiguous.add(t.id)
-    for name in ambiguous:
-        aliases.pop(name, None)
-    return aliases
+    return _alias_analysis(tree, params)[0]
 
 
 def _ever_alias_map(tree, params):
-    """Local name -> set of param indices it is ever assigned from.
-
-    Mutation through a sometimes-alias (``b = v`` on one path,
-    ``b = [0]`` on another) may or may not reach the parameter, so
-    copy-back/read-only handling must assume it can.
-    """
-    ever = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            t, v = node.targets[0], node.value
-            pairs = list(zip(t.elts, v.elts)) if \
-                isinstance(t, (ast.Tuple, ast.List)) and \
-                isinstance(v, (ast.Tuple, ast.List)) and \
-                len(t.elts) == len(v.elts) else [(t, v)]
-            for t, v in pairs:
-                if isinstance(t, ast.Name) and t.id not in params and \
-                        isinstance(v, ast.Name) and v.id in params:
-                    ever.setdefault(t.id, set()).add(params.index(v.id))
-    return ever
+    """Local name -> param indices ever assigned from, transitive."""
+    return _alias_analysis(tree, params)[1]
 
 
 def _analyze(func, tree, params):
@@ -610,7 +569,8 @@ def _analyze(func, tree, params):
                 an.reason = f"numba engine declined: unresolved name {name}"
                 return an
             val = globs[name]
-            if type(val).__name__ == "module":
+            import types as _types
+            if type(val) is _types.ModuleType:
                 continue
             if is_exact(type(val), (int, float, bool)):
                 if name not in an.globals_used:
@@ -655,11 +615,14 @@ def _analyze(func, tree, params):
                 mark_mutated(node.target.id)
         if isinstance(node, ast.Return) and node.value is not None:
             v = node.value
-            if isinstance(v, ast.Name) and v.id in params and \
-                    v.id not in body_assigned:
+            if isinstance(v, ast.Name) and \
+                    ((v.id in params and v.id not in body_assigned)
+                     or v.id in aliases):
                 # Identity return only when the parameter is never
                 # rebound; `x = x * 3; return x` returns a value.
-                idx = params.index(v.id)
+                # Returning an unambiguous alias (``c = a; d = c;
+                # return d``) is identity return of the parameter.
+                idx = param_index(v.id)
                 if an.returns_param is not None and an.returns_param != idx:
                     an.reason = ("numba engine declined: returns different "
                                  "parameters on different paths")
@@ -667,7 +630,8 @@ def _analyze(func, tree, params):
                 an.returns_param = idx
             elif isinstance(v, (ast.Tuple, ast.List)):
                 for elt in ast.walk(v):
-                    if isinstance(elt, ast.Name) and elt.id in params:
+                    if isinstance(elt, ast.Name) and \
+                            (elt.id in params or elt.id in ever_aliases):
                         an.reason = ("numba engine declined: container "
                                      "identity inside a returned tuple/list")
                         return an
@@ -678,9 +642,7 @@ def _analyze(func, tree, params):
             if isinstance(node, ast.Return):
                 v = node.value
                 if not (isinstance(v, ast.Name)
-                        and params.index(v.id) == an.returns_param
-                        if isinstance(v, ast.Name) and v.id in params
-                        else False):
+                        and param_index(v.id) == an.returns_param):
                     an.reason = ("numba engine declined: mixed "
                                  "identity/value returns")
                     return an
@@ -1103,7 +1065,7 @@ def _kind_guard(tree, params, args, globals_snapshot):
                                   if node.target.id in params else None)
                 if idx is not None and is_exact(type(args[idx]), (list, dict)):
                     return ("numba engine declined: in-place "
-                            f"{type(args[idx]).__name__} augassign "
+                            f"{_type_tag(type(args[idx]))} augassign "
                             "cannot be copied back transactionally")
         elif isinstance(node, ast.Delete):
             for t in node.targets:
@@ -1218,7 +1180,7 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
             kind = _homogeneous_kind(a) if a else None
             elem = {"int": NumericType.python_int(),
                     "float": NumericType.python_float()}.get(kind)
-            containers[name] = (type(a).__name__, elem, 1)
+            containers[name] = (_type_tag(type(a)), elem, 1)
             env[name] = None
         elif type(a) is dict:
             kinds = _dict_kinds(a)
@@ -2870,18 +2832,11 @@ def _float_warning_guard(tree, params, args, globals_snapshot):
     for name, a in zip(params, args):
         if is_exact(type(a), (list, tuple, dict)) or _is_ndarray(a):
             mem[name] = arg_bounds(a)
-    aliases = {name: {name} for name in mem}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and \
-                isinstance(node.value, ast.Name):
-            src = node.value.id
-            for t in node.targets:
-                if isinstance(t, ast.Name) and src in aliases:
-                    aliases.setdefault(t.id, set()).update(
-                        aliases[src])
-                    for root in list(aliases[t.id]):
-                        aliases.setdefault(root, set()).add(t.id)
-                        aliases[root].update(aliases[t.id])
+    # Transitive may-alias sets from the shared analysis: a store
+    # through ``d`` after ``c = a; d = c`` joins ``a``'s memory,
+    # in any source order (the old walk-order union missed
+    # chains whose links appeared out of order).
+    aliases = _alias_sets(tree, list(mem))
 
     def join_bounds(x, y):
         if x is None or y is None:
@@ -3271,6 +3226,90 @@ def _float_warning_guard(tree, params, args, globals_snapshot):
                         if isinstance(t, ast.Name) and t.id not in params:
                             env[t.id] = None
 
+    # Conversion effects: a narrowing cast is an operation with
+    # its own FP-exception semantics.  Storing a float64 into a
+    # float32/float16 array (or an explicit np.float32(x) cast)
+    # warns 'overflow encountered in cast' under over='warn' --
+    # and partial mutation before a warning-as-error must stay
+    # visible -- but Numba's silent conversion swallows it.
+    # The arithmetic check below never saw stores, so
+    # ``a[0] = 1e300`` into float32 proved "safe" and lost the
+    # warning.  Decline unless interval bounds prove the stored
+    # value fits the destination dtype; the CPython fallback
+    # then reproduces warning/exception and partial mutation
+    # exactly once.  Same for float stores outside an integer
+    # dtype's range (NumPy raises/warns, Numba truncates).
+    _FMAX = {"float16": 65504.0, "float32": 3.4028234663852886e38}
+    _FMIN_NORMAL = {"float16": 6.103515625e-05,
+                    "float32": 1.1754943508222875e-38}
+    param_dtype = {name: a.dtype for name, a in zip(params, args)
+                   if _is_ndarray(a)}
+
+    def conversion_reason(dtype_name, value_node):
+        b = bounds(value_node)
+        if dtype_name in _FMAX:
+            if "over" in active and (b is None or
+                                     max(abs(b[0]), abs(b[1]))
+                                     > _FMAX[dtype_name]):
+                return ("numba engine declined: narrowing float "
+                        f"cast to {dtype_name} overflow warning "
+                        "semantics cannot be preserved")
+            if "under" in active and b != (0.0, 0.0) and (
+                    b is None or
+                    (b[0] < _FMIN_NORMAL[dtype_name]
+                     and b[1] > -_FMIN_NORMAL[dtype_name]
+                     and not (b[0] >= _FMIN_NORMAL[dtype_name]
+                              or b[1] <= -_FMIN_NORMAL[dtype_name]))):
+                return ("numba engine declined: narrowing float "
+                        f"cast to {dtype_name} underflow warning "
+                        "semantics cannot be preserved")
+        return None
+
+    for node in ast.walk(tree):
+        stores = []
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Subscript):
+                    stores.append((t, node.value))
+        elif isinstance(node, ast.AnnAssign) and node.value:
+            if isinstance(node.target, ast.Subscript):
+                stores.append((node.target, node.value))
+        elif isinstance(node, ast.AugAssign) and \
+                isinstance(node.target, ast.Subscript):
+            stores.append((node.target, ast.BinOp(
+                left=node.target, op=node.op, right=node.value)))
+        for target, value_node in stores:
+            for root in root_names(target):
+                dt = param_dtype.get(root)
+                if dt is None:
+                    continue
+                reason = conversion_reason(dt.name, value_node)
+                if reason:
+                    return reason
+                if dt.kind in "iu":
+                    b = bounds(value_node)
+                    info = None
+                    try:
+                        import numpy as _np
+                        info = _np.iinfo(dt)
+                    except Exception:
+                        pass
+                    if info is not None and (b is None or
+                                             b[0] < info.min or
+                                             b[1] > info.max):
+                        return ("numba engine declined: store "
+                                f"outside {dt.name} range "
+                                "conversion semantics cannot be "
+                                "preserved")
+        if isinstance(node, ast.Call) and \
+                isinstance(node.func, ast.Attribute) and \
+                node.func.attr in ("float32", "float16") and \
+                isinstance(node.func.value, ast.Name) and \
+                node.func.value.id in ("np", "numpy") and node.args:
+            reason = conversion_reason(node.func.attr, node.args[0])
+            if reason:
+                return reason
+
     LIMIT = 1e308
     for node in ast.walk(tree):
         op = None
@@ -3403,7 +3442,7 @@ class NumbaEngine:
             elif t is str:
                 parts.append(("str", len(a).bit_length()))
             elif t is list:
-                et = type(a[0]).__name__ if a else "empty"
+                et = _type_tag(type(a[0])) if a else "empty"
                 parts.append(("list", et, len(a).bit_length()))
             elif t is dict:
                 kinds = _dict_kinds(a)
@@ -3415,7 +3454,7 @@ class NumbaEngine:
                               tuple(n.bit_length() for n in desc[4]),
                               desc[6]))
             else:
-                parts.append((t.__name__,))
+                parts.append((_type_tag(t),))
         return tuple(parts)
 
     def _validated_descriptors(self, args):
@@ -3577,7 +3616,7 @@ class NumbaEngine:
                     element_types_subset(a.values(), _scalar_types):
                 continue
             return ("numba engine declined: unsupported argument "
-                    f"type {type(a).__name__}"), (), None
+                    f"type {_type_tag(type(a))}"), (), None
         # NumPy errstate: under over/divide/invalid/under='raise',
         # CPython raises FloatingPointError where Numba would
         # silently produce the wrapped/inf/NaN result.  Decline so
@@ -3667,10 +3706,10 @@ class NumbaEngine:
                 return ("dict", _scalar_kind(k), _scalar_kind(v))
             if _is_ndarray(a):
                 return _arg_container(a)
-            return ("scalar", type(a).__name__)
+            return ("scalar", _type_tag(type(a)))
 
         signature = tuple(signature_part(a) for a in args) + \
-            (tuple((n, type(v).__name__) for n, v in snap),)
+            (tuple((n, _type_tag(type(v))) for n, v in snap),)
         if signature not in self._kind_cache:
             self._kind_cache[signature] = _kind_guard(
                 self._tree, self._params, args, dict(snap))
@@ -3700,8 +3739,8 @@ class NumbaEngine:
             c, ok = _to_numba_arg(a, homog)
             if not ok:
                 raise _Decline(
-                    f"numba engine: unsupported argument type "
-                    f"{type(a).__name__}")
+                    "numba engine: unsupported argument type "
+                    f"{_type_tag(type(a))}")
             converted.append(c)
         result = dispatcher(*converted)
         return result, converted

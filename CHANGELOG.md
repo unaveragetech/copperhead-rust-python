@@ -1,5 +1,65 @@
 # Changelog
 
+## 1.3.9 — 2026-12-16
+
+### Fixed
+- **Transitive aliases (critical).** The alias map only recognised
+  direct ``b = param`` assignments, so after ``c = a; d = c`` a
+  mutation through ``d`` (``d[0] = b``) was invisible: the
+  parameter looked read-only, copy-back was skipped, and the
+  caller's container silently kept its old value while the
+  function returned the new one. One shared transitive analysis
+  (``copperhead.trust.alias_analysis`` / ``alias_sets``, fixed
+  point, source-order independent) now feeds every guard --
+  copy-back, read-only parameters, kind/dtype guards, and the
+  float guard's abstract memory. Sometimes-aliases
+  (``c = a`` on one path, ``c = [0]`` on another) are may-aliases
+  for mutation purposes, and returning an unambiguous alias is
+  identity return of the parameter.
+- **Narrowing float cast assignment.** Storing a float64 into a
+  float32/float16 array is a conversion with its own FP-exception
+  semantics (``overflow encountered in cast`` under
+  ``over='warn'``), but the float-warning guard only checked
+  arithmetic, so ``a[0] = 1e300`` into float32 ran natively and
+  swallowed the warning. Conversion-effect analysis now declines
+  narrowing stores and explicit ``np.float32``/``np.float16``
+  casts unless interval bounds prove the value fits the
+  destination dtype (overflow and underflow), and likewise float
+  stores outside an integer dtype's range; the CPython fallback
+  reproduces the warning/exception and partial-mutation state
+  exactly once. Safe narrowing stores still run natively.
+- **Metaclass ``__getattribute__`` hooks in the classifier.**
+  ``type(x).__name__`` is an attribute lookup on the metaclass:
+  a class whose metaclass hooks ``__getattribute__`` ran user
+  code during classification of itself or of a container holding
+  it. The classifier (and spec keys / decline messages) now use
+  identity tags from a fixed table -- no ``__name__``,
+  ``__module__``, ``__qualname__`` or ``repr`` access on any type
+  object, trusted or not. Unsupported objects carry no name in
+  their descriptor.
+- **ctypes list-layout portability.** The type-pointer
+  homogeneity scan read ``PyListObject.ob_item`` at offset 24
+  after only a probe check -- an offset that is only valid for
+  64-bit CPython with the classic var-object header. The layout
+  is now gated *before* any dereference to validated
+  interpreters (CPython 3.9-3.13, 64-bit, GIL build;
+  free-threaded and 3.14+ excluded until validated) and
+  probe-validated on an owned list first; everything else takes
+  the safe ``id()`` identity scan.
+
+### Changed
+- **Complexity-aware compilation admission (engine="auto").**
+  Admission now estimates per-call work from the AST (static ops
+  plus loop-body ops x trip count; whole-container builtins by
+  length). An int argument's magnitude counts as work only when
+  it bounds a loop -- ``tiny(10**18)`` for ``return n + 1`` is
+  one addition and no longer triggers a two-engine compile and
+  tournament. Trivial work (<256 estimated ops/call) never
+  compiles, however often it repeats; large work (>=8192 ops)
+  admits immediately; in between, admission waits for repetition
+  or accumulated Python time, with a payback estimate (compile
+  cost vs measured per-call saving) recorded in the engine note.
+
 ## 1.3.8 — 2026-12-16
 
 ### Fixed

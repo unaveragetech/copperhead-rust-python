@@ -257,10 +257,11 @@ def test_adaptive_admission_small_auto():
     assert time.perf_counter() - t0 < 0.5
     assert f.python_calls == 1 and f.native_calls == 0
     assert not f._engine_choice
-    # Repeated calls cross admission and record a measured choice.
+    # Complexity-aware admission (1.3.9): n + 1 is trivial work;
+    # it never compiles, however often it repeats.
     for i in range(12):
         assert f(i) == i + 1
-    assert f._engine_choice
+    assert not f._engine_choice
 
 
 @needs_numba

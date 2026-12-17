@@ -22,8 +22,24 @@ This module is the single classifier all backends share:
 * descriptors are plain tuples of strings/ints/bools, safe as
   cache keys, and carry the facts guards need (dtype string,
   ``hasobject``, rank, layout, writeable) so downstream code does
-  not re-inspect the object.
+  not re-inspect the object;
+* no ``__name__``/``__module__``/``__qualname__``/``repr`` access on
+  any type object, trusted or not: those are attribute lookups on
+  the metaclass, and a metaclass ``__getattribute__`` hook runs
+  (or lies) on ``type(x).__name__`` just as surely as on a
+  property.  Descriptors carry identity tags from a fixed table
+  (``type_tag``), never names read off the object.
+
+This module also hosts the shared transitive alias analysis
+(``alias_analysis``) so every guard -- copy-back, read-only,
+kind/dtype, abstract memory -- resolves ``c = a; d = c`` chains
+the same way.  A direct-only alias map lost mutations made
+through a second hop: the parameter looked read-only, copy-back
+was skipped, and the caller's container silently kept its old
+value.
 """
+
+import ast as _ast
 
 _EXACT_SCALARS = (bool, int, float, str, bytes, type(None))
 
@@ -79,6 +95,31 @@ def is_exact(t, types):
     return any(t is x for x in types)
 
 
+# Identity tags: fixed strings for exact types we recognise.
+# Anything else is "unsupported" -- deliberately indistinguishable,
+# because distinguishing it would require reading __name__ /
+# __module__ off its metaclass (user code) or trusting an id()
+# that may be reused after the class is freed.
+_TYPE_TAGS = {id(bool): "bool", id(int): "int", id(float): "float",
+              id(str): "str", id(bytes): "bytes",
+              id(type(None)): "none", id(list): "list",
+              id(tuple): "tuple", id(dict): "dict", id(set): "set",
+              id(frozenset): "frozenset"}
+
+
+def type_tag(t):
+    """Fixed tag for an exact type object; no attribute access."""
+    tag = _TYPE_TAGS.get(id(t))
+    if tag is not None:
+        return tag
+    if _load_numpy() is not None:
+        if t is _NDARRAY_TYPE:
+            return "ndarray"
+        if is_exact(t, _NUMPY_SCALAR_TYPES):
+            return "numpy_scalar"
+    return "unsupported"
+
+
 _POINTER_SCAN_OK = None
 
 
@@ -99,30 +140,60 @@ def _type_pointer_array(values):
     try:
         import ctypes
         import sys
+        # Layout gate BEFORE any dereference.  Offset 24 is
+        # PyListObject.ob_item only for 64-bit CPython with the
+        # classic var-object header (refcnt, type, ob_size, then
+        # ob_item): validated for CPython 3.9-3.13, GIL build.
+        # Free-threaded builds change the object header, 3.14+
+        # is unvalidated, and other implementations (PyPy etc.)
+        # have no such layout at all -- on any of those, reading
+        # id(list)+24 would dereference an arbitrary offset.
+        # They take the safe id() scan instead, which executes
+        # no user code either, just slower.
         if sys.implementation.name != "cpython" or \
+                not (3, 9) <= sys.version_info[:2] <= (3, 13) or \
                 ctypes.sizeof(ctypes.c_void_p) != 8:
+            _POINTER_SCAN_OK = False
+            return None
+        import sysconfig
+        if sysconfig.get_config_var("Py_GIL_DISABLED"):
             _POINTER_SCAN_OK = False
             return None
         np = _load_numpy()
         if np is None:
             _POINTER_SCAN_OK = False
             return None
-        types = list(map(type, values))
-        if not types:
-            return np.empty(0, dtype=np.uint64), types
-        ob_item = ctypes.c_void_p.from_address(id(types) + 24).value
-        arr = np.ctypeslib.as_array(
-            (ctypes.c_uint64 * len(types)).from_address(ob_item))
         if _POINTER_SCAN_OK is None:
+            # Validate on a probe list we own before trusting the
+            # layout on caller data: ob_size (offset 16) must be
+            # the probe length and ob_item (offset 24) must point
+            # at exactly the probe's element pointers.
             probe = [float, int, str]
+            ob_size = ctypes.c_ssize_t.from_address(
+                id(probe) + 16).value
             probe_item = ctypes.c_void_p.from_address(
                 id(probe) + 24).value
             probe_arr = np.ctypeslib.as_array(
-                (ctypes.c_uint64 * 3).from_address(probe_item))
+                (ctypes.c_uint64 * 3).from_address(probe_item)) \
+                if probe_item else None
             _POINTER_SCAN_OK = bool(
+                ob_size == 3 and probe_arr is not None and
                 (probe_arr == [id(float), id(int), id(str)]).all())
             if not _POINTER_SCAN_OK:
                 return None
+        types = list(map(type, values))
+        if not types:
+            return np.empty(0, dtype=np.uint64), types
+        if ctypes.c_ssize_t.from_address(id(types) + 16).value \
+                != len(types):
+            _POINTER_SCAN_OK = False
+            return None
+        ob_item = ctypes.c_void_p.from_address(id(types) + 24).value
+        if not ob_item:
+            _POINTER_SCAN_OK = False
+            return None
+        arr = np.ctypeslib.as_array(
+            (ctypes.c_uint64 * len(types)).from_address(ob_item))
         # Keep `types` alive: arr views its ob_item array.
         return arr, types
     except Exception:
@@ -186,16 +257,18 @@ def classify(a):
     """Trusted descriptor for one argument; plain hashable tuple.
 
     Kinds: ('bool'|'int'|'float'|'str'|'bytes'|'none',),
-    ('list'|'tuple', first_elem_type_name|None, len),
-    ('dict', first_key_type_name|None, len),
+    ('list'|'tuple', first_elem_type_tag|None, len),
+    ('dict', first_key_type_tag|None, len),
     ('ndarray', dtype_str, kind, ndim, shape, layout, writeable,
-     hasobject), ('numpy_scalar', dtype_str, kind),
-    ('typed_dict',), ('typed_list',), ('unsupported', type_name).
+     hasobject), ('numpy_scalar', dtype_str, kind, hasobject),
+    ('typed_dict',), ('typed_list',), ('unsupported',).
 
-    ``type_name`` for unsupported objects is read from the type
-    object only for messages/keys; it is never trusted as identity
-    (two distinct fake classes share a descriptor, and both are
-    simply unsupported).
+    Element/key tags come from ``type_tag`` (fixed table by type
+    identity): reading ``type(x).__name__`` would run a metaclass
+    ``__getattribute__`` hook on an untrusted element class.
+    Unsupported objects carry no name at all for the same reason;
+    two distinct fake classes share the descriptor and both are
+    simply unsupported.
     """
     t = type(a)
     if t is bool:
@@ -212,9 +285,10 @@ def classify(a):
         return ("none",)
     if t is list or t is tuple:
         return ("list" if t is list else "tuple",
-                type(a[0]).__name__ if a else None, len(a))
+                type_tag(type(a[0])) if a else None, len(a))
     if t is dict:
-        return ("dict", type(next(iter(a))).__name__ if a else None,
+        return ("dict",
+                type_tag(type(next(iter(a)))) if a else None,
                 len(a))
     if is_ndarray(a):
         dt = a.dtype
@@ -230,7 +304,7 @@ def classify(a):
         return ("typed_dict",)
     if is_typed_list(a):
         return ("typed_list",)
-    return ("unsupported", t.__name__)
+    return ("unsupported",)
 
 
 def eligible_descriptor(desc):
@@ -258,3 +332,140 @@ def element_types_subset(values, types):
         return bool(np.isin(arr, [id(t) for t in types]).all())
     allowed = {id(t) for t in types}
     return element_type_ids(values) <= allowed
+
+
+# ---------------------------------------------------------------------------
+# Transitive alias analysis (shared by every guard)
+# ---------------------------------------------------------------------------
+
+def _assignment_pairs(tree):
+    """(target_name, value_node) for simple name assignments.
+
+    Covers ``x = v``, ``x: T = v``, tuple unpacking of literals,
+    and chained ``x = y = v``.  AugAssign/for-targets rebind names
+    too; callers that care about rebinding scan those separately.
+    """
+    pairs = []
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Assign):
+            for t in node.targets:
+                if isinstance(t, (_ast.Tuple, _ast.List)) and \
+                        isinstance(node.value, (_ast.Tuple, _ast.List)) \
+                        and len(t.elts) == len(node.value.elts) and \
+                        len(node.targets) == 1:
+                    for te, ve in zip(t.elts, node.value.elts):
+                        if isinstance(te, _ast.Name):
+                            pairs.append((te.id, ve))
+                elif isinstance(t, _ast.Name):
+                    pairs.append((t.id, node.value))
+        elif isinstance(node, _ast.AnnAssign) and \
+                node.value is not None and \
+                isinstance(node.target, _ast.Name):
+            pairs.append((node.target.id, node.value))
+    return pairs
+
+
+def alias_analysis(tree, params):
+    """(aliases, ever_aliases): transitive parameter aliasing.
+
+    ``aliases``: local name -> param index for names that are
+    *unambiguously* that parameter on every path, following chains
+    (``c = a; d = c`` makes both ``c`` and ``d`` aliases of ``a``,
+    in any source order -- the analysis iterates to a fixed
+    point, it does not depend on walk order).  A name assigned a
+    parameter (directly or through a chain) and also assigned
+    anything else, or assigned two different parameters, is
+    ambiguous and drops out of ``aliases``.
+
+    ``ever_aliases``: local name -> set of param indices it is
+    ever assigned from, transitively.  Mutation through a
+    sometimes-alias may or may not reach the parameter, so
+    copy-back / read-only / abstract-memory handling must assume
+    it can.  This is the conservative superset every guard uses;
+    a direct-only version of this map is what lost ``d[0] = b``
+    mutations after ``c = a; d = c``.
+    """
+    params = list(params)
+    pairs = _assignment_pairs(tree)
+    # ever: fixed point over name->name edges.
+    ever = {}
+    changed = True
+    while changed:
+        changed = False
+        for name, value in pairs:
+            if name in params or not isinstance(value, _ast.Name):
+                continue
+            src = value.id
+            if src in params:
+                idxs = {params.index(src)}
+            else:
+                idxs = set(ever.get(src, ()))
+            if idxs and not idxs <= ever.get(name, set()):
+                ever.setdefault(name, set()).update(idxs)
+                changed = True
+    rebound = set()
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.AugAssign) and \
+                isinstance(node.target, _ast.Name):
+            rebound.add(node.target.id)
+        elif isinstance(node, (_ast.For, _ast.comprehension)):
+            for n in _ast.walk(node.target):
+                if isinstance(n, _ast.Name):
+                    rebound.add(n.id)
+        elif isinstance(node, _ast.Delete):
+            for t in node.targets:
+                if isinstance(t, _ast.Name):
+                    rebound.add(t.id)
+    # unambiguous: candidate elimination.  Start from names ever
+    # assigned from exactly one parameter; remove any name with
+    # an assignment whose source is not that parameter or a
+    # surviving alias of it.  Order-independent by construction.
+    aliases = {name: next(iter(idxs)) for name, idxs in ever.items()
+               if len(idxs) == 1}
+    changed = True
+    while changed:
+        changed = False
+        for name, value in pairs:
+            if name not in aliases:
+                continue
+            idx = aliases[name]
+            ok = isinstance(value, _ast.Name) and (
+                (value.id in params
+                 and params.index(value.id) == idx)
+                or aliases.get(value.id) == idx)
+            if not ok:
+                del aliases[name]
+                changed = True
+    for name in rebound:
+        aliases.pop(name, None)
+    return aliases, ever
+
+
+def alias_sets(tree, roots):
+    """Name -> set of root names it may alias, transitively.
+
+    For abstract-memory style analyses keyed by container root
+    name rather than parameter index.  Fixed point over
+    name->name assignments, any source order, branches included
+    (may-alias: union over paths).
+    """
+    sets = {r: {r} for r in roots}
+    pairs = [(n, v.id) for n, v in _assignment_pairs(tree)
+             if isinstance(v, _ast.Name)]
+    changed = True
+    while changed:
+        changed = False
+        for name, src in pairs:
+            if src in sets:
+                cur = sets.setdefault(name, set())
+                if not sets[src] <= cur:
+                    cur.update(sets[src])
+                    changed = True
+                # Roots learn their aliases too, so a store
+                # through any member joins every root.
+                for root in list(cur):
+                    rset = sets.setdefault(root, {root})
+                    if name not in rset:
+                        rset.add(name)
+                        changed = True
+    return sets

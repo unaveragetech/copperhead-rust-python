@@ -50,7 +50,8 @@ import threading
 import warnings
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .trust import (classify as _trust_classify, element_type_ids,
+from .trust import (alias_analysis as _alias_analysis,
+                    classify as _trust_classify, element_type_ids,
                     homogeneous_exact,
                     is_exact, is_ndarray as _trust_is_ndarray)
 
@@ -5404,6 +5405,122 @@ _MUTATING_METHODS = {"append", "extend", "insert", "remove", "pop",
                      "discard", "setdefault", "popitem"}
 
 
+def _work_profile(tree, params):
+    """Static complexity profile for compilation admission.
+
+    Returns (base_ops, loops, bulk, loop_bound_params):
+    ``loops`` is [(body_ops, kind, ref)] with kind 'param_int'
+    (``range(n)`` -- the int's magnitude is a trip count),
+    'param_len' (iterating / ``range(len(xs))``), 'const', or
+    'unknown'; ``bulk`` is [(param_index, weight)] for whole-
+    container builtin calls (sum/min/max/sorted/...).
+
+    An int argument's magnitude is work ONLY when it bounds a
+    loop.  ``tiny(10**18)`` for ``def tiny(n): return n + 1``
+    is one addition, not 10**18 operations -- the old size
+    bucket treated magnitude as size and admitted it to a
+    two-engine compile + tournament on the first call.
+    """
+    if tree is None:
+        return (0, [], [], set())
+    param_index = {name: i for i, name in enumerate(params)}
+
+    def ops(node):
+        total = 0
+        for n in ast.walk(node):
+            if isinstance(n, (ast.BinOp, ast.UnaryOp, ast.Compare,
+                              ast.Subscript, ast.BoolOp)):
+                total += 1
+            elif isinstance(n, ast.Call):
+                f = n.func
+                name = f.id if isinstance(f, ast.Name) else \
+                    getattr(f, "attr", "")
+                # Transcendentals / math calls cost far more than
+                # an arithmetic op; weight them so a math-heavy
+                # loop-free function can still justify compiling.
+                total += 20 if name in (
+                    "exp", "log", "log2", "log10", "sin", "cos",
+                    "tan", "sqrt", "pow", "atan2", "sinh", "cosh") \
+                    else 4
+        return total
+
+    def bound_of(it):
+        """(kind, ref) trip-count source for a for-iterable."""
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
+                and it.func.id in ("range", "prange") and it.args:
+            last = it.args[-1] if len(it.args) > 1 else it.args[0]
+            if isinstance(last, ast.Name) and \
+                    last.id in param_index:
+                return ("param_int", param_index[last.id])
+            if isinstance(last, ast.Call) and \
+                    isinstance(last.func, ast.Name) and \
+                    last.func.id == "len" and last.args and \
+                    isinstance(last.args[0], ast.Name) and \
+                    last.args[0].id in param_index:
+                return ("param_len", param_index[last.args[0].id])
+            if isinstance(last, ast.Constant) and \
+                    type(last.value) is int:
+                return ("const", max(0, last.value))
+            return ("unknown", None)
+        if isinstance(it, ast.Name) and it.id in param_index:
+            return ("param_len", param_index[it.id])
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
+                and it.func.id in ("enumerate", "zip", "reversed",
+                                   "sorted") and it.args:
+            return bound_of(it.args[0]) \
+                if isinstance(it.args[0], ast.Name) else \
+                ("unknown", None)
+        return ("unknown", None)
+
+    loops = []
+    bulk = []
+    loop_bound = set()
+    loop_nodes = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.For):
+            kind, ref = bound_of(node.iter)
+            if kind == "param_int":
+                loop_bound.add(ref)
+            body_ops = sum(ops(stmt) for stmt in node.body) + 1
+            loops.append((body_ops, kind, ref))
+            loop_nodes.update(id(n) for n in ast.walk(node))
+        elif isinstance(node, ast.While):
+            body_ops = sum(ops(stmt) for stmt in node.body) + 1
+            loops.append((body_ops, "unknown", None))
+            loop_nodes.update(id(n) for n in ast.walk(node))
+        elif isinstance(node, (ast.ListComp, ast.SetComp,
+                               ast.DictComp, ast.GeneratorExp)):
+            for gen in node.generators:
+                kind, ref = bound_of(gen.iter)
+                if kind == "param_int":
+                    loop_bound.add(ref)
+                elt = node.key if isinstance(node, ast.DictComp) \
+                    else node.elt
+                val = node.value if isinstance(node, ast.DictComp) \
+                    else None
+                loops.append((ops(elt) + (ops(val) if val else 0)
+                              + 1, kind, ref))
+            loop_nodes.update(id(n) for n in ast.walk(node))
+        elif isinstance(node, ast.Call) and \
+                isinstance(node.func, ast.Name) and \
+                node.func.id in ("sum", "min", "max", "sorted",
+                                 "reversed", "list", "tuple", "set") \
+                and node.args and \
+                isinstance(node.args[0], ast.Name) and \
+                node.args[0].id in param_index:
+            bulk.append((param_index[node.args[0].id], 2))
+    base = 0
+    for node in ast.walk(tree):
+        if id(node) in loop_nodes:
+            continue
+        if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Compare,
+                             ast.Subscript, ast.BoolOp)):
+            base += 1
+        elif isinstance(node, ast.Call):
+            base += 4
+    return (base, loops, bulk, loop_bound)
+
+
 def _readonly_params(tree, params):
     """Parameter indices proven never mutated by the function body.
 
@@ -5416,26 +5533,22 @@ def _readonly_params(tree, params):
     """
     if tree is None:
         return ()
-    aliases = {name: i for i, name in enumerate(params)}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            t, v = node.targets[0], node.value
-            pairs = list(zip(t.elts, v.elts)) if \
-                isinstance(t, (ast.Tuple, ast.List)) and \
-                isinstance(v, (ast.Tuple, ast.List)) and \
-                len(t.elts) == len(v.elts) else [(t, v)]
-            for t, v in pairs:
-                if isinstance(t, ast.Name) and t.id not in params and \
-                        isinstance(v, ast.Name) and v.id in aliases:
-                    aliases[t.id] = aliases[v.id]
+    # Transitive ever-aliases from the shared analysis: mutation
+    # through ``d`` after ``c = a; d = c`` (any source order, any
+    # branch) marks ``a`` mutated.  The old walk-order direct map
+    # could call such a parameter read-only and skip copy-back.
+    _aliases, ever = _alias_analysis(tree, params)
+    alias_of = {name: {i} for i, name in enumerate(params)}
+    for name, idxs in ever.items():
+        alias_of[name] = set(idxs)
     mutated = set()
 
-    def base_index(node):
+    def base_indices(node):
         while isinstance(node, ast.Subscript):
             node = node.value
         if isinstance(node, ast.Name):
-            return aliases.get(node.id)
-        return None
+            return alias_of.get(node.id, set())
+        return set()
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.Global, ast.Nonlocal,
@@ -5444,32 +5557,26 @@ def _readonly_params(tree, params):
             return ()
         if isinstance(node, ast.Subscript) and \
                 isinstance(node.ctx, (ast.Store, ast.Del)):
-            idx = base_index(node)
-            if idx is not None:
-                mutated.add(idx)
+            mutated.update(base_indices(node))
         elif isinstance(node, ast.AugAssign):
-            idx = base_index(node.target)
-            if idx is not None:
-                mutated.add(idx)
+            mutated.update(base_indices(node.target))
         elif isinstance(node, ast.Call):
             f = node.func
             if isinstance(f, ast.Attribute) and \
                     f.attr in _MUTATING_METHODS:
-                idx = base_index(f.value)
-                if idx is not None:
-                    mutated.add(idx)
+                mutated.update(base_indices(f.value))
             pure = isinstance(f, ast.Name) and f.id in _READONLY_CALLS
             if not pure:
                 for a in list(node.args) + [k.value for k in
                                             node.keywords]:
-                    if isinstance(a, ast.Name) and a.id in aliases:
-                        mutated.add(aliases[a.id])
+                    if isinstance(a, ast.Name):
+                        mutated.update(alias_of.get(a.id, ()))
         elif isinstance(node, (ast.List, ast.Tuple, ast.Dict, ast.Set)):
             elts = node.elts if hasattr(node, "elts") else \
                 list(node.keys) + list(node.values)
             for elt in elts:
-                if isinstance(elt, ast.Name) and elt.id in aliases:
-                    mutated.add(aliases[elt.id])
+                if isinstance(elt, ast.Name):
+                    mutated.update(alias_of.get(elt.id, ()))
     return tuple(i for i in range(len(params)) if i not in mutated)
 
 
@@ -5986,6 +6093,7 @@ class JitFunction:
         self._warned = False
         self._tree = None
         self._readonly_params = ()
+        self._work = (0, [], [], set())
         self._source_unavailable = False
         self._bytecode_constants = []
         self._bytecode_param_constants = {}
@@ -6031,6 +6139,12 @@ class JitFunction:
             self._line_offset = func.__code__.co_firstlineno - 1
             self._params = [a.arg for a in fd.args.posonlyargs + fd.args.args]
             self._readonly_params = _readonly_params(fd, self._params)
+            try:
+                self._work = _work_profile(fd, self._params)
+            except Exception:
+                # Admission profiling must never break decoration;
+                # unknown complexity admits like large work.
+                self._work = (10 ** 6, [], [], set())
             # Identity: every return returns the same parameter and the
             # body ends in a return -> native result maps back to the
             # caller's original object (copy-back already applied).
@@ -6779,32 +6893,64 @@ class JitFunction:
             self.native_calls += 1
         return ok, value
 
-    @staticmethod
-    def _size_bucket(args):
+    def _size_bucket(self, args):
+        """Size class: container length, or loop-bound int magnitude.
+
+        A non-loop-bound int contributes nothing: ``n + 1`` costs
+        the same for n=1 and n=10**18.
+        """
         size = 0
-        for a in args:
+        loop_bound = self._work[3]
+        for i, a in enumerate(args):
             t = type(a)
             if is_exact(t, (list, dict, str, tuple)):
                 size = max(size, len(a))
-            elif t is int:
+            elif t is int and i in loop_bound:
                 size = max(size, abs(a))
             elif _trust_is_ndarray(a):
                 size = max(size, int(a.size))
         return size.bit_length()
 
-    @classmethod
-    def _auto_key(cls, args, at):
+    def _work_estimate(self, args):
+        """Estimated operations for this call (admission/payback)."""
+        base, loops, bulk, _bound = self._work
+        work = float(base)
+
+        def arg_size(i):
+            if i is None or i >= len(args):
+                return 0
+            a = args[i]
+            if type(a) is int:
+                return min(abs(a), 10 ** 7)
+            if is_exact(type(a), (list, dict, str, tuple)):
+                return len(a)
+            if _trust_is_ndarray(a):
+                return int(a.size)
+            return 0
+
+        for body_ops, kind, ref in loops:
+            trips = ref if kind == "const" else \
+                arg_size(ref) if kind in ("param_int", "param_len") \
+                else 128
+            work += body_ops * max(trips, 0)
+            if work > 1e12:
+                break
+        for idx, weight in bulk:
+            work += weight * arg_size(idx)
+        return work
+
+    def _auto_key(self, args, at):
         """Specialisation + size bucket for the auto tournament.
 
         The fastest engine depends on input size (CPython wins a
         3-element dot product, native wins at 200k), so the choice
         is cached per size bucket -- largest container length /
-        integer magnitude, by bit length -- not per type alone.
+        loop-bound integer magnitude, by bit length -- not per
+        type alone.
         """
-        return (at or (), cls._size_bucket(args))
+        return (at or (), self._size_bucket(args))
 
-    @classmethod
-    def _auto_fast_key(cls, args):
+    def _auto_fast_key(self, args):
         """Cheap descriptor for the auto-python fast path.
 
         Full classification scans every container element; when a
@@ -6826,7 +6972,7 @@ class JitFunction:
                 parts.append(("numpy_scalar", desc[1], desc[3]))
             else:
                 parts.append((desc[0],))
-        return (tuple(parts), cls._size_bucket(args))
+        return (tuple(parts), self._size_bucket(args))
 
     def _auto_choice(self, args, at=None):
         """Pick rust vs numba vs CPython per specialisation+size.
@@ -6982,16 +7128,31 @@ class JitFunction:
             if self._auto_fast.get(desc_key) == "python":
                 self.python_calls += 1
                 return self._py(*args)
-            # Admission counts collapse small size buckets: tiny(1)
-            # and tiny(9) are the same unfamiliar small workload.
-            adm_key = (desc_key[0], 0 if desc_key[1] < 13 else desc_key[1])
+            # Complexity-aware admission.  Estimated work for
+            # THIS call (static ops + loop body ops x trip count,
+            # int magnitude counting only as a loop bound) decides
+            # whether compilation can ever pay back:
+            #   work < 256 ops: trivial -- native dispatch alone
+            #     costs more than the Python body; never compile,
+            #     however often it repeats (``n + 1``).
+            #   work >= 8192: admit immediately.
+            #   otherwise: admit after >=8 calls or >=10ms of
+            #     accumulated Python time (payback estimate in
+            #     the note: compile ~150ms vs per-call saving).
+            work = self._work_estimate(args)
+            if work < 256:
+                self.python_calls += 1
+                self._engine_notes[self._auto_key(args, None)] = (
+                    "auto: python (complexity-aware admission: "
+                    f"~{work:.0f} estimated ops/call is trivial; "
+                    "compilation cannot pay back)")
+                return self._py(*args)
+            adm_key = (desc_key[0],
+                       0 if work < 8192 else int(work).bit_length())
             if adm_key not in self._admitted:
                 state = self._admission.setdefault(adm_key,
                                                    [0, 0.0])
-                # Large work admits immediately; small work must
-                # repeat (>=8 calls) or accumulate >=10ms of Python
-                # time before compilation is justified.
-                if desc_key[1] >= 13 or state[0] >= 8 or \
+                if work >= 8192 or state[0] >= 8 or \
                         state[1] >= 0.010:
                     self._admitted.add(adm_key)
                 else:
@@ -7002,11 +7163,16 @@ class JitFunction:
                     finally:
                         state[0] += 1
                         state[1] += time.perf_counter() - t0
+                        per_call = state[1] / state[0]
+                        saving = max(per_call * 0.8, work * 25e-9)
+                        payback = int(0.150 / saving) + 1 \
+                            if saving > 0 else 0
                         self._engine_notes[
                             self._auto_key(args, None)] = (
                             "auto: python (adaptive admission: "
-                            f"{state[0]} small call(s), "
-                            f"{state[1]*1e3:.2f}ms Python time; "
+                            f"~{work:.0f} ops/call, {state[0]} "
+                            f"call(s), {state[1]*1e3:.2f}ms Python "
+                            f"time, payback ~{payback} calls; "
                             "compilation deferred until justified)")
             at = self._types_of(args)
             choice = self._auto_choice(args, at)
