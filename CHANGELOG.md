@@ -1,5 +1,60 @@
 # Changelog
 
+## 1.3.11 — 2026-12-17
+
+### Fixed
+- **Stale scalar alias (critical).** ``c = a; c += 1; d = c;
+  return d`` returned the stale argument ``a`` in the Numba
+  engine, as did loop-target rebinding (``for c in range(3)``).
+  Alias elimination ran with rebound names still valid alias
+  sources and popped only the rebound name, so ``d`` survived as
+  an alias of ``a``. Invalidation now propagates transitively:
+  every binding form (augassign, for/comprehension targets,
+  delete, non-literal unpacking, walrus, with/except/match
+  captures) seeds elimination, and any name assigned from a
+  rebound or ambiguous source drops out. Differential
+  verification no longer substitutes the presumed identity
+  return for CPython's actual result -- it compares the real
+  result's value, exact type, and identity relation to the
+  arguments, so a stale identity return declines instead of
+  verifying against itself. Conditional identity returns with a
+  fallthrough path (``if flag: return a``) no longer return
+  ``a`` instead of ``None``.
+- **Tournament verification.** A reference (CPython) exception
+  now fails the tournament closed: no candidate is timed or
+  crowned, and native engines collect no demotion declines for
+  a Python exception. Candidate failure is an explicit
+  ``CandidateOutcome`` protocol type, so a legitimate
+  ``(False, x)`` return value is verified as a value instead of
+  being read as a decline. Post-execution comparison is strict
+  about signed zero (``-0.0`` never matches ``0.0``, including
+  NumPy scalars/arrays and dict keys) and compares the full
+  nested identity graph -- shared subobjects, nested argument
+  identity, cycles, and ndarray buffer sharing must match, not
+  just top-level identity.
+- **Rust fallback demotion, connected.** Auto mode choosing
+  Rust but falling back in production (missing spec, container
+  mismatch, guard fallback, native error, generator fallback)
+  now records a Rust decline and evicts the cached choice;
+  three declines demote Rust from future tournaments. Selection
+  failure fails closed to CPython instead of defaulting to
+  Rust. Specialisation keys include the physical container
+  descriptor, so ``list[int]`` and an int64 ndarray (both
+  ``list[int]`` to the classifier) no longer share a cached
+  engine choice, nor do read-only / F-order / different-shape
+  arrays.
+- **Work estimator.** Reassigned and computed loop bounds are
+  abstractly interpreted (``m = n * 2; range(m)``,
+  ``m = len(a)``, ``n //= 2``, branch joins, walrus, local
+  containers), ``len`` vs ``size`` are distinct for ndarrays
+  (``len``/iteration is ``shape[0]``, ``sum`` touches every
+  element), and unknown bounds route to measured admission
+  (call count / accumulated Python time) instead of being
+  trivial-rejected forever. Tournament repetitions share
+  proven read-only flat containers instead of deep-copying them,
+  and the Rust candidate no longer snapshots containers it
+  discards.
+
 ## 1.3.10 — 2026-12-17
 
 ### Fixed

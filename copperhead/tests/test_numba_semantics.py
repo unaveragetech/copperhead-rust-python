@@ -137,9 +137,9 @@ def test_series_accumulation_guard():
 
 @needs_numba
 def test_tournament_only_successful_candidates():
-    from copperhead.autotuner import tournament
+    from copperhead.autotuner import CandidateOutcome, tournament
     winner, table = tournament(
-        {"bad": lambda a: (False, "declined"),
+        {"bad": lambda a: CandidateOutcome.failure("declined"),
          "good": lambda a: 42}, [1], reps=2)
     assert winner == "good"
     assert table["bad"] is None

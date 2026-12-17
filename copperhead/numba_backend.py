@@ -449,6 +449,56 @@ def _ever_alias_map(tree, params):
     return _alias_analysis(tree, params)[1]
 
 
+def _always_returns(stmts):
+    """True if a statement block provably returns on every path.
+
+    Conservative: a ``Return``, an if/else whose branches both
+    return, or a ``while True`` whose body returns with no break
+    targeting it.  Anything else (fallthrough to implicit
+    ``None``, a for loop that may run zero times, match/try/with)
+    is not proven.  Identity-return mapping needs this: checking
+    only explicit ``Return`` nodes classified
+    ``if flag: return a`` as always returning ``a``, so the
+    fallthrough path handed back the argument instead of None.
+    """
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Break, ast.Continue)):
+            return False
+        if isinstance(stmt, ast.Return):
+            return True
+        if isinstance(stmt, ast.If) and stmt.orelse and \
+                _always_returns(stmt.body) and \
+                _always_returns(stmt.orelse):
+            return True
+        if isinstance(stmt, ast.While) and \
+                isinstance(stmt.test, ast.Constant) and \
+                stmt.test.value is True and \
+                _always_returns(stmt.body) and \
+                not _has_own_break(stmt.body):
+            return True
+    return False
+
+
+def _has_own_break(stmts):
+    """True if a break targets the loop owning ``stmts`` (breaks
+    inside nested loops target those loops, not this one)."""
+    stack = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Break):
+            return True
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            # Breaks in the nested loop body target that loop;
+            # breaks in its else clause target this one.
+            stack.extend(node.orelse)
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
 def _analyze(func, tree, params):
     an = _Analysis()
     if tree is None:
@@ -689,17 +739,36 @@ def _analyze(func, tree, params):
                         an.reason = ("numba engine declined: container "
                                      "identity inside a returned tuple/list")
                         return an
-    # Identity mapping is only sound when *every* return returns the
-    # same parameter; mixed returns decline.
+    # Identity mapping is only sound when *every* path returns the
+    # same parameter; mixed returns decline, and so does a
+    # fallthrough path (implicit None is a value return the
+    # explicit-Return scan cannot see).
     if an.returns_param is not None:
+        def return_identity_idx(v):
+            # Same test that set returns_param, per return: a
+            # rebound parameter name is a value, not identity,
+            # even though param_index() still resolves it to its
+            # own root (``if flag: a = 1; return a`` beside
+            # ``c = a; return c``).
+            if not isinstance(v, ast.Name):
+                return None
+            if v.id in aliases:
+                return aliases[v.id]
+            if v.id in params and v.id not in body_assigned:
+                return params.index(v.id)
+            return None
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Return):
-                v = node.value
-                if not (isinstance(v, ast.Name)
-                        and param_index(v.id) == an.returns_param):
+                if return_identity_idx(node.value) != an.returns_param:
                     an.reason = ("numba engine declined: mixed "
                                  "identity/value returns")
                     return an
+        if not _always_returns(tree.body):
+            an.reason = ("numba engine declined: mixed "
+                         "identity/value returns (fallthrough "
+                         "returns None)")
+            return an
     # Aliasing: same container object passed for two params is checked
     # per call (identity), not here.
     return an
@@ -3422,6 +3491,32 @@ def _float_warning_guard(tree, params, args, globals_snapshot):
     return None
 
 
+def _identity_result_compatible(result, arg):
+    """True if a Numba result could be the converted ``arg`` itself.
+
+    Converted containers come back as ndarray/typed List/Dict and
+    NumPy scalars as their Python item, so kind compatibility is
+    not exact type equality -- but a None/scalar result for a
+    container parameter (or vice versa) cannot be identity.
+    """
+    if arg is None:
+        return result is None
+    if result is None:
+        return False
+    if type(arg) is list:
+        return _is_ndarray(result) or _is_typed_list(result) or \
+            type(result) is list
+    if type(arg) is dict:
+        return _is_typed_dict(result) or type(result) is dict
+    if _is_ndarray(arg):
+        return _is_ndarray(result)
+    if _is_numpy_scalar(arg):
+        return is_exact(type(result), (bool, int, float, str, bytes))
+    if type(arg) is tuple:
+        return type(result) is tuple
+    return type(result) is type(arg)
+
+
 # ---------------------------------------------------------------------------
 # Engine
 # ---------------------------------------------------------------------------
@@ -3864,9 +3959,21 @@ class NumbaEngine:
 
     def _map_result(self, result, args, converted, return_spec=None):
         """Map a Numba result back, preserving parameter identity
-        and reconstructing exact NumPy scalar return types."""
+        and reconstructing exact NumPy scalar return types.
+
+        Identity mapping only when the analysis proved every path
+        returns that parameter (unambiguous alias / never-rebound
+        parameter, no fallthrough) *and* the actual result kind
+        is compatible with it -- a ``None`` fallthrough result or
+        a scalar result for a container parameter is a value
+        return, never the stale argument.  Verification compares
+        the mapped result against CPython's actual result, so a
+        misclassification declines instead of being masked here.
+        """
         if self._analysis.returns_param is not None:
-            return args[self._analysis.returns_param]
+            arg = args[self._analysis.returns_param]
+            if _identity_result_compatible(result, arg):
+                return arg
         for i, c in enumerate(converted):
             # Identity mapping only for containers: a scalar result
             # can be identical to a converted scalar argument by
@@ -4061,31 +4168,42 @@ class NumbaEngine:
                 return ("numba engine declined: CPython raises on "
                         "verification input; fallback preserves exception")
             expected = outcome["value"]
-            got = self._map_result(case_result, case_args,
-                                   case_converted, case_spec)
-            # Identity-return: compare values, identity is restored by
-            # _map_result on the real call.
-            exp_cmp = py_args[self._analysis.returns_param] \
-                if self._analysis.returns_param is not None else expected
-            if not _values_match(exp_cmp, _plain_result(got)
-                                 if _is_ndarray(got) else got) and \
-                    not _values_match(exp_cmp, got):
-                return ("numba engine declined: result differs from "
-                        f"CPython ({got!r} != {expected!r})")
-            if not self._mutated_match(py_args, case_converted):
-                return ("numba engine declined: container mutation "
-                        "differs from CPython")
             # Post-execution state as the *caller* would see it:
             # simulate copy-back onto fresh copies of the original
-            # arguments and compare against CPython's post-state.
-            # Comparing converted copies alone missed the rebound
-            # parameter bug -- the converted ``b`` held the
-            # mutation, but copy-back never wrote it to the
-            # caller's ``b``.
+            # arguments first, then map the result against those
+            # simulated caller objects.  Comparing converted copies
+            # alone missed the rebound parameter bug -- the
+            # converted ``b`` held the mutation, but copy-back
+            # never wrote it to the caller's ``b``.  Mapping
+            # against the pre-copy-back originals would likewise
+            # compare a mutated identity return against its stale
+            # contents.
             simulated = copy.deepcopy(list(case_args))
             decline = self._copy_back(simulated, case_converted)
             if decline:
                 return decline
+            got = self._map_result(case_result, simulated,
+                                   case_converted, case_spec)
+            # Compare CPython's *actual* result -- value and exact
+            # type -- never a presumed identity return.  Substituting
+            # ``py_args[returns_param]`` for ``expected`` hid the
+            # stale-alias bug (``c = a; c += 1; d = c; return d``
+            # verified as returning ``a`` because both sides were
+            # replaced by the argument).  The identity relation
+            # must match too: ``expected is py_args[i]`` exactly
+            # where ``got is simulated[i]``, so an equal-valued
+            # non-identity return (or a stale identity return of
+            # an equal value) declines instead of passing.
+            if not _values_match(expected, got):
+                return ("numba engine declined: result differs from "
+                        f"CPython ({got!r} != {expected!r})")
+            if [expected is p for p in py_args] != \
+                    [got is s for s in simulated]:
+                return ("numba engine declined: result identity "
+                        "differs from CPython")
+            if not self._mutated_match(py_args, case_converted):
+                return ("numba engine declined: container mutation "
+                        "differs from CPython")
             for exp, sim in zip(py_args, simulated):
                 if (type(exp) is list or type(exp) is dict or
                         _is_ndarray(exp)) and \

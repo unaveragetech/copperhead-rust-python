@@ -53,7 +53,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .trust import (alias_analysis as _alias_analysis,
                     classify as _trust_classify, element_type_ids,
                     homogeneous_exact,
-                    is_exact, is_ndarray as _trust_is_ndarray)
+                    is_exact, is_ndarray as _trust_is_ndarray,
+                    type_tag as _type_tag)
 
 __all__ = [
     "jit", "JitFunction", "CopperheadWarning", "Unsupported", "BuildError",
@@ -5412,192 +5413,717 @@ def _work_profile(tree, params):
     ``loops`` is a tree: each entry is (trips_spec, body_profile)
     and body_profile has the same shape, so nested loops multiply
     recursively -- ``for i in range(n): for j in range(n): ...``
-    is n*n body work, not n + n.  ``trips_spec`` is
-    ``("range", start, stop, step)`` with each bound a
-    ``("const", v)`` / ``("param", i)`` / ``("len", i)`` /
-    ``("unknown",)`` spec, ``("len", i)`` for iterating a
-    parameter, ``("min", [specs])`` for zip, or ``("unknown",)``.
-    ``bulk`` is [(param_index, weight)] for whole-container
-    builtin calls (sum/min/max/sorted/...).
+    is n*n body work, not n + n.  ``bulk`` is
+    [(length_spec, weight)] for whole-container builtin calls
+    (sum/min/max/sorted/...).
 
-    Range bounds are start/stop/step, not "the last argument":
-    ``range(-100000)`` is zero trips, ``range(0, n, 1000)`` is
-    n/1000, ``range(n, 0, -1)`` is n.  An int argument's
-    magnitude is work ONLY when it bounds a loop.  ``tiny(10**18)``
+    Bounds are abstract-interpreted, not just recognised in
+    ``range(...)`` directly: an environment maps each local name
+    to a value spec -- ``("const", v)`` / ``("param", i)`` /
+    ``("len", i)`` / ``("size", i)`` / ``("shape_dim", i, d)`` /
+    ``("bin", op, l, r)`` / ``("maxof", specs)`` /
+    ``("container", length_spec)`` / ``("unknown",)`` -- threaded
+    through assignments, aug-assignments, branches (joined by
+    max-of, the may-value that costs the most) and loops (joined
+    with the pre-loop environment, since the body may run zero
+    times).  So ``m = n * 2; range(m)``, ``m = len(a)``,
+    ``n //= 2; range(n)`` and ``m = n + len(a)`` all estimate
+    from the actual arguments.  A bound the analysis cannot
+    resolve stays ``("unknown",)``; admission routes those to
+    measured runtime admission instead of guessing.
+
+    ``len`` and ``size`` are distinct specs: ``len(a)`` and
+    iteration over an ndarray are ``shape[0]``, ``a.size`` is the
+    total element count, and bulk ``sum(a)`` touches every
+    element (``("sumlen", i)``) while ``min(a)`` / ``sorted(a)``
+    iterate axis 0 only.  Range bounds are start/stop/step, not
+    "the last argument": ``range(-100000)`` is zero trips,
+    ``range(0, n, 1000)`` is n/1000, ``range(n, 0, -1)`` is n.
+    An int argument's magnitude is work ONLY when it bounds a
+    loop (directly or through a computed local): ``tiny(10**18)``
     for ``def tiny(n): return n + 1`` is one addition, not 10**18
-    operations -- the old size bucket treated magnitude as size
-    and admitted it to a two-engine compile + tournament.
+    operations.
     """
     if tree is None:
         return (0, [], [], set())
     param_index = {name: i for i, name in enumerate(params)}
     loop_bound = set()
+    UNKNOWN = ("unknown",)
+    MATH_CALLS = ("exp", "log", "log2", "log10", "sin", "cos",
+                  "tan", "sqrt", "pow", "atan2", "sinh", "cosh")
+    BULK_CALLS = ("sum", "min", "max", "sorted", "reversed",
+                  "list", "tuple", "set", "frozenset", "dict")
+    CONTAINER_CALLS = ("list", "tuple", "set", "frozenset",
+                       "sorted", "reversed", "dict", "enumerate",
+                       "zip", "range", "prange")
+    BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*",
+               ast.FloorDiv: "//", ast.Div: "/", ast.Mod: "%",
+               ast.Pow: "**", ast.LShift: "<<", ast.RShift: ">>",
+               ast.BitOr: "|", ast.BitAnd: "&", ast.BitXor: "^"}
 
-    def ops(node):
-        total = 0
-        for n in ast.walk(node):
-            if isinstance(n, (ast.BinOp, ast.UnaryOp, ast.Compare,
-                              ast.Subscript, ast.BoolOp)):
-                total += 1
-            elif isinstance(n, ast.Call):
-                f = n.func
-                name = f.id if isinstance(f, ast.Name) else \
-                    getattr(f, "attr", "")
-                # Transcendentals / math calls cost far more than
-                # an arithmetic op; weight them so a math-heavy
-                # loop-free function can still justify compiling.
-                total += 20 if name in (
-                    "exp", "log", "log2", "log10", "sin", "cos",
-                    "tan", "sqrt", "pow", "atan2", "sinh", "cosh") \
-                    else 4
-        return total
+    def note_params(spec):
+        """Int parameters referenced by a bound/length spec are
+        loop-bound: their magnitude classes the size bucket."""
+        if isinstance(spec, tuple) and spec:
+            if spec[0] == "param":
+                loop_bound.add(spec[1])
+                return
+            for part in spec[1:]:
+                note_params(part)
 
-    def bound_spec(node):
-        """Value spec for one range bound expression."""
-        if isinstance(node, ast.Constant) and type(node.value) is int:
-            return ("const", node.value)
-        if isinstance(node, ast.UnaryOp) and \
-                isinstance(node.op, (ast.USub, ast.UAdd)) and \
-                isinstance(node.operand, ast.Constant) and \
-                type(node.operand.value) is int:
-            v = node.operand.value
-            return ("const", -v if isinstance(node.op, ast.USub)
-                    else v)
-        if isinstance(node, ast.Name) and node.id in param_index:
-            loop_bound.add(param_index[node.id])
-            return ("param", param_index[node.id])
-        if isinstance(node, ast.Call) and \
-                isinstance(node.func, ast.Name) and \
-                node.func.id == "len" and node.args and \
-                isinstance(node.args[0], ast.Name) and \
-                node.args[0].id in param_index:
-            return ("len", param_index[node.args[0].id])
-        return ("unknown",)
+    def merge_spec(a, b):
+        if a == b:
+            return a
+        parts = []
+        for s in (a, b):
+            for p in (s[1] if s[0] == "maxof" else (s,)):
+                if p not in parts:
+                    parts.append(p)
+        return ("maxof", tuple(parts))
 
-    def trips_of(it):
+    def merge_env(a, b):
+        out = {}
+        for k in a.keys() | b.keys():
+            if k in a and k in b:
+                out[k] = merge_spec(a[k], b[k])
+            elif k in a:
+                out[k] = merge_spec(a[k], UNKNOWN)
+            else:
+                out[k] = merge_spec(UNKNOWN, b[k])
+        return out
+
+    def len_of_spec(spec):
+        """Length spec of a value with this spec (dual-use: a
+        parameter spec is an int bound if the argument is an int
+        and a container length if it is a container; the runtime
+        argument decides, and the wrong case estimates zero)."""
+        kind = spec[0]
+        if kind == "param":
+            return ("len", spec[1])
+        if kind == "container":
+            return spec[1]
+        if kind == "maxof":
+            return ("maxof", tuple(len_of_spec(s) for s in spec[1]))
+        if kind == "bin":
+            op, left, right = spec[1], spec[2], spec[3]
+            if op == "+":
+                return ("bin", "+", len_of_spec(left),
+                        len_of_spec(right))
+            if op == "*":
+                if left[0] == "const" and right[0] in (
+                        "param", "container", "maxof", "bin"):
+                    return ("bin", "*", left, len_of_spec(right))
+                return ("bin", "*", len_of_spec(left), right)
+            return ("const", 0)
+        if kind == "unknown":
+            return UNKNOWN
+        return ("const", 0)
+
+    def slice_len_spec(node, env):
+        length = container_len_spec(node.value, env)
+        sl = node.slice
+        if not isinstance(sl, ast.Slice):
+            return UNKNOWN
+        if sl.upper is not None:
+            upper = expr_spec(sl.upper, env)
+            if upper[0] == "const" and upper[1] < 0:
+                length = ("bin", "+", length, upper)
+            else:
+                length = ("minof", (length, upper))
+        if sl.lower is not None:
+            lower = expr_spec(sl.lower, env)
+            if lower[0] == "const" and lower[1] < 0:
+                length = ("minof", (length, ("const", -lower[1])))
+            elif lower != ("const", 0):
+                length = merge_spec(
+                    ("bin", "-", length, lower), ("const", 0))
+        if sl.step is not None:
+            step = expr_spec(sl.step, env)
+            if step[0] == "const" and abs(step[1]) > 1:
+                k = abs(step[1])
+                length = ("bin", "//",
+                          ("bin", "+", length, ("const", k - 1)),
+                          ("const", k))
+        return length
+
+    def container_len_spec(node, env):
+        """Length spec of a container expression; UNKNOWN when
+        unknowable, ("const", 0) when provably not a container."""
+        if isinstance(node, ast.Name):
+            return len_of_spec(env.get(node.id, UNKNOWN))
+        if isinstance(node, ast.Constant):
+            if type(node.value) in (str, bytes):
+                return ("const", len(node.value))
+            return ("const", 0)
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return ("const", len(node.elts))
+        if isinstance(node, ast.Dict):
+            return ("const", len(node.keys))
+        if isinstance(node, (ast.ListComp, ast.SetComp,
+                             ast.DictComp, ast.GeneratorExp)):
+            if any(gen.ifs for gen in node.generators):
+                return UNKNOWN
+            length = None
+            gen_env = dict(env)
+            for gen in node.generators:
+                trips = trips_of(gen.iter, gen_env)
+                part = ("tripsval", trips)
+                length = part if length is None else \
+                    ("bin", "*", length, part)
+                gen_env.update(loop_target_updates(
+                    gen.target, gen.iter, trips, gen_env))
+            return length if length is not None else ("const", 0)
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Name):
+                if f.id in ("range", "prange"):
+                    return ("tripsval", range_trips(node, env))
+                if f.id in ("list", "tuple", "set", "frozenset",
+                            "sorted", "reversed", "dict",
+                            "enumerate"):
+                    return container_len_spec(node.args[0], env) \
+                        if node.args else ("const", 0)
+                if f.id == "zip":
+                    return ("minof", tuple(
+                        container_len_spec(a, env)
+                        for a in node.args)) if node.args \
+                        else ("const", 0)
+                if f.id in ("len", "int", "float", "bool", "abs"):
+                    return ("const", 0)
+                return UNKNOWN
+            if isinstance(f, ast.Attribute) and f.attr in (
+                    "keys", "values", "items"):
+                return container_len_spec(f.value, env)
+            return UNKNOWN
+        if isinstance(node, ast.Subscript):
+            return slice_len_spec(node, env)
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Add):
+                return ("bin", "+",
+                        container_len_spec(node.left, env),
+                        container_len_spec(node.right, env))
+            if isinstance(node.op, ast.Mult):
+                left_len = container_len_spec(node.left, env)
+                right_len = container_len_spec(node.right, env)
+                if left_len not in (UNKNOWN, ("const", 0)):
+                    return ("bin", "*", left_len,
+                            expr_spec(node.right, env))
+                if right_len not in (UNKNOWN, ("const", 0)):
+                    return ("bin", "*", expr_spec(node.left, env),
+                            right_len)
+                if left_len == ("const", 0) and \
+                        right_len == ("const", 0):
+                    return ("const", 0)
+                return UNKNOWN
+            return ("const", 0)
+        if isinstance(node, ast.IfExp):
+            return merge_spec(container_len_spec(node.body, env),
+                              container_len_spec(node.orelse, env))
+        if isinstance(node, ast.BoolOp):
+            length = container_len_spec(node.values[0], env)
+            for v in node.values[1:]:
+                length = merge_spec(
+                    length, container_len_spec(v, env))
+            return length
+        if isinstance(node, ast.NamedExpr):
+            return container_len_spec(node.value, env)
+        return UNKNOWN
+
+    def expr_spec(node, env):
+        """Int-value spec of an expression."""
+        if isinstance(node, ast.Constant):
+            if type(node.value) is int:
+                return ("const", node.value)
+            if type(node.value) is bool:
+                return ("const", int(node.value))
+            if type(node.value) is float:
+                return ("const", node.value)
+            return UNKNOWN
+        if isinstance(node, ast.Name):
+            spec = env.get(node.id, UNKNOWN)
+            return UNKNOWN if spec[0] == "container" else spec
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.USub):
+                return ("neg", expr_spec(node.operand, env))
+            if isinstance(node.op, ast.UAdd):
+                return expr_spec(node.operand, env)
+            if isinstance(node.op, ast.Invert):
+                return ("bin", "-", ("const", -1),
+                        expr_spec(node.operand, env))
+            if isinstance(node.op, ast.Not):
+                return ("maxof", (("const", 0), ("const", 1)))
+            return UNKNOWN
+        if isinstance(node, ast.BinOp):
+            op = BIN_OPS.get(type(node.op))
+            if op is None:
+                return UNKNOWN
+            return ("bin", op, expr_spec(node.left, env),
+                    expr_spec(node.right, env))
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Name) and node.args:
+                if f.id == "len" and len(node.args) == 1:
+                    return container_len_spec(node.args[0], env)
+                if f.id == "int" and len(node.args) == 1:
+                    return ("intof", expr_spec(node.args[0], env))
+                if f.id == "float" and len(node.args) == 1:
+                    return expr_spec(node.args[0], env)
+                if f.id == "abs" and len(node.args) == 1:
+                    return ("abs", expr_spec(node.args[0], env))
+                if f.id == "round" and len(node.args) == 1:
+                    return expr_spec(node.args[0], env)
+                if f.id in ("min", "max") and len(node.args) > 1:
+                    return ("call" + f.id, tuple(
+                        expr_spec(a, env) for a in node.args))
+                if f.id == "bool":
+                    return ("maxof", (("const", 0), ("const", 1)))
+            return UNKNOWN
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name):
+                spec = env.get(node.value.id, UNKNOWN)
+                if spec[0] == "param":
+                    if node.attr == "size":
+                        return ("size", spec[1])
+                    if node.attr == "ndim":
+                        return ("ndim", spec[1])
+            return UNKNOWN
+        if isinstance(node, ast.Subscript) and \
+                isinstance(node.value, ast.Attribute) and \
+                node.value.attr == "shape" and \
+                isinstance(node.value.value, ast.Name):
+            spec = env.get(node.value.value.id, UNKNOWN)
+            dim = expr_spec(node.slice, env)
+            if spec[0] == "param" and dim[0] == "const" and \
+                    type(dim[1]) is int:
+                return ("shape_dim", spec[1], dim[1])
+            return UNKNOWN
+        if isinstance(node, ast.IfExp):
+            return merge_spec(expr_spec(node.body, env),
+                              expr_spec(node.orelse, env))
+        if isinstance(node, ast.BoolOp):
+            spec = expr_spec(node.values[0], env)
+            for v in node.values[1:]:
+                spec = merge_spec(spec, expr_spec(v, env))
+            return spec
+        if isinstance(node, ast.NamedExpr):
+            return expr_spec(node.value, env)
+        if isinstance(node, ast.Compare):
+            return ("maxof", (("const", 0), ("const", 1)))
+        return UNKNOWN
+
+    def is_container_form(node, env):
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set,
+                             ast.Dict, ast.ListComp, ast.SetComp,
+                             ast.DictComp, ast.GeneratorExp)):
+            return True
+        if isinstance(node, ast.Constant):
+            return type(node.value) in (str, bytes)
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Name):
+                return f.id in CONTAINER_CALLS
+            return isinstance(f, ast.Attribute) and f.attr in (
+                "keys", "values", "items")
+        if isinstance(node, ast.Subscript):
+            return isinstance(node.slice, ast.Slice)
+        if isinstance(node, ast.BinOp) and isinstance(
+                node.op, (ast.Add, ast.Mult)):
+            return is_container_form(node.left, env) or \
+                is_container_form(node.right, env) or \
+                (isinstance(node.left, ast.Name) and
+                 env.get(node.left.id, UNKNOWN)[0] == "container") \
+                or (isinstance(node.right, ast.Name) and
+                    env.get(node.right.id, UNKNOWN)[0]
+                    == "container")
+        if isinstance(node, ast.IfExp):
+            return is_container_form(node.body, env) and \
+                is_container_form(node.orelse, env)
+        if isinstance(node, ast.BoolOp):
+            return all(is_container_form(v, env)
+                       for v in node.values)
+        if isinstance(node, ast.NamedExpr):
+            return is_container_form(node.value, env)
+        return False
+
+    def value_spec(node, env):
+        """Spec stored for a name assigned this expression."""
+        if isinstance(node, ast.Name):
+            return env.get(node.id, UNKNOWN)
+        if is_container_form(node, env):
+            return ("container", container_len_spec(node, env))
+        return expr_spec(node, env)
+
+    def range_trips(node, env):
+        specs = [expr_spec(a, env) for a in node.args]
+        for s in specs:
+            note_params(s)
+        if len(specs) == 1:
+            return ("range", ("const", 0), specs[0], ("const", 1))
+        if len(specs) == 2:
+            return ("range", specs[0], specs[1], ("const", 1))
+        if len(specs) == 3:
+            return ("range", specs[0], specs[1], specs[2])
+        return UNKNOWN
+
+    def trips_of(it, env):
         """Trips spec for a for-iterable."""
-        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
-                and it.func.id in ("range", "prange") and it.args \
-                and not it.keywords:
-            specs = [bound_spec(a) for a in it.args]
-            if len(specs) == 1:
-                return ("range", ("const", 0), specs[0],
-                        ("const", 1))
-            if len(specs) == 2:
-                return ("range", specs[0], specs[1], ("const", 1))
-            if len(specs) == 3:
-                return ("range", specs[0], specs[1], specs[2])
-            return ("unknown",)
-        if isinstance(it, ast.Name) and it.id in param_index:
-            return ("len", param_index[it.id])
-        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
-                and it.func.id in ("enumerate", "reversed",
-                                   "sorted") and it.args:
-            return trips_of(it.args[0])
-        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
-                and it.func.id == "zip" and it.args:
-            return ("min", [trips_of(a) for a in it.args])
-        return ("unknown",)
+        if isinstance(it, ast.Call) and isinstance(it.func,
+                                                   ast.Name):
+            if it.func.id in ("range", "prange") and it.args \
+                    and not it.keywords:
+                return range_trips(it, env)
+            if it.func.id in ("enumerate", "reversed", "sorted") \
+                    and it.args:
+                return trips_of(it.args[0], env)
+            if it.func.id == "zip" and it.args:
+                return ("min", tuple(trips_of(a, env)
+                                     for a in it.args))
+        length = container_len_spec(it, env)
+        if length == UNKNOWN:
+            return UNKNOWN
+        note_params(length)
+        if length[0] == "len":
+            return length
+        return ("length", length)
 
-    def profile_stmts(stmts):
-        """(base, loops, bulk) for a statement list, recursively."""
-        base = 0
-        loops = []
-        bulk = []
+    def loop_target_updates(target, iter_node, trips, env):
+        """Env updates for a loop target: a range loop variable
+        takes values up to its trip count; elements of a
+        container are data, hence unknown."""
+        updates = {}
+
+        def set_unknown(t):
+            if isinstance(t, ast.Name):
+                updates[t.id] = UNKNOWN
+            elif isinstance(t, (ast.Tuple, ast.List)):
+                for e in t.elts:
+                    set_unknown(e)
+
+        def is_range_call(n):
+            return isinstance(n, ast.Call) and \
+                isinstance(n.func, ast.Name) and \
+                n.func.id in ("range", "prange")
+
+        if isinstance(target, ast.Name):
+            updates[target.id] = ("loopvar", trips) \
+                if is_range_call(iter_node) else UNKNOWN
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            set_unknown(target)
+            if isinstance(iter_node, ast.Call) and \
+                    isinstance(iter_node.func, ast.Name) and \
+                    iter_node.args:
+                if iter_node.func.id == "enumerate" and \
+                        target.elts and \
+                        isinstance(target.elts[0], ast.Name):
+                    updates[target.elts[0].id] = (
+                        "loopvar", trips_of(iter_node.args[0], env))
+                elif iter_node.func.id == "zip":
+                    for elt, comp in zip(target.elts,
+                                         iter_node.args):
+                        if isinstance(elt, ast.Name) and \
+                                is_range_call(comp):
+                            updates[elt.id] = (
+                                "loopvar", trips_of(comp, env))
+        return updates
+
+    def combine(*profiles):
+        base = sum(p[0] for p in profiles)
+        loops = [l for p in profiles for l in p[1]]
+        bulk = [b for p in profiles for b in p[2]]
+        return (base, loops, bulk)
+
+    def bulk_length(name, arg, env):
+        # sum() over an ndarray touches every element (size);
+        # min/max/sorted/reversed/list/... iterate axis 0 (len).
+        if name == "sum" and isinstance(arg, ast.Name):
+            spec = env.get(arg.id, UNKNOWN)
+            if spec[0] == "param":
+                return ("sumlen", spec[1])
+        return container_len_spec(arg, env)
+
+    def expr_profile(node, env):
+        """(base, loops, bulk) for an expression; may update env
+        for walrus targets and local-container mutation."""
+        if node is None:
+            return (0, [], [])
+        if isinstance(node, (ast.ListComp, ast.SetComp,
+                             ast.DictComp, ast.GeneratorExp)):
+            gen_env = dict(env)
+            gen_info = []
+            for gen in node.generators:
+                iter_prof = expr_profile(gen.iter, gen_env)
+                trips = trips_of(gen.iter, gen_env)
+                if_prof = combine(*[expr_profile(c, gen_env)
+                                    for c in gen.ifs]) \
+                    if gen.ifs else (0, [], [])
+                gen_info.append((trips, iter_prof, if_prof))
+                gen_env.update(loop_target_updates(
+                    gen.target, gen.iter, trips, gen_env))
+            if isinstance(node, ast.DictComp):
+                inner = combine(expr_profile(node.key, gen_env),
+                                expr_profile(node.value, gen_env))
+            else:
+                inner = expr_profile(node.elt, gen_env)
+            inner = (inner[0] + 1, inner[1], inner[2])
+            for trips, iter_prof, if_prof in reversed(gen_info):
+                inner = combine(inner, if_prof)
+                inner = (iter_prof[0],
+                         [(trips, inner)] + iter_prof[1],
+                         iter_prof[2])
+            return inner
+        if isinstance(node, ast.Lambda):
+            return (0, [], [])
+        if isinstance(node, ast.NamedExpr):
+            prof = expr_profile(node.value, env)
+            env[node.target.id] = value_spec(node.value, env)
+            return prof
+        if isinstance(node, ast.Call):
+            parts = []
+            if isinstance(node.func, ast.Attribute):
+                parts.append(expr_profile(node.func.value, env))
+            parts.extend(expr_profile(a, env) for a in node.args)
+            parts.extend(expr_profile(k.value, env)
+                         for k in node.keywords)
+            prof = combine(*parts) if parts else (0, [], [])
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) else \
+                getattr(f, "attr", "")
+            # Transcendentals / math calls cost far more than an
+            # arithmetic op; weight them so a math-heavy loop-free
+            # function can still justify compiling.
+            base = prof[0] + (20 if name in MATH_CALLS else 4)
+            bulk = list(prof[2])
+            if isinstance(f, ast.Name) and name in BULK_CALLS \
+                    and node.args:
+                if len(node.args) == 1 or name in ("min", "max"):
+                    length = bulk_length(name, node.args[0], env)
+                    note_params(length)
+                    bulk.append((length, 2))
+            if isinstance(f, ast.Attribute) and \
+                    f.attr in _MUTATING_METHODS and \
+                    isinstance(f.value, ast.Name):
+                spec = env.get(f.value.id, UNKNOWN)
+                if spec[0] == "container" and f.attr not in (
+                        "sort", "reverse"):
+                    env[f.value.id] = ("container", UNKNOWN)
+            return (base, prof[1], bulk)
+        base = 1 if isinstance(node, (ast.BinOp, ast.UnaryOp,
+                                      ast.Compare, ast.Subscript,
+                                      ast.BoolOp)) else 0
+        parts = [expr_profile(child, env)
+                 for child in ast.iter_child_nodes(node)
+                 if isinstance(child, ast.expr)]
+        prof = combine(*parts) if parts else (0, [], [])
+        return (base + prof[0], prof[1], prof[2])
+
+    def assign_plan(target, value, env):
+        """[(name, spec)] for an assignment, specs computed
+        against the pre-assignment environment (swap-safe)."""
+        if isinstance(target, ast.Name):
+            return [(target.id, value_spec(value, env))]
+        if isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, (ast.Tuple, ast.List)) and \
+                    len(target.elts) == len(value.elts):
+                plan = []
+                for t, v in zip(target.elts, value.elts):
+                    plan.extend(assign_plan(t, v, env))
+                return plan
+            plan = []
+            for t in target.elts:
+                if isinstance(t, ast.Name):
+                    plan.append((t.id, UNKNOWN))
+                elif isinstance(t, (ast.Tuple, ast.List)):
+                    plan.extend(assign_plan(t, value, env))
+            return plan
+        return []
+
+    def target_profile(target, env):
+        if isinstance(target, ast.Name):
+            return (0, [], [])
+        if isinstance(target, (ast.Tuple, ast.List)):
+            parts = [target_profile(e, env) for e in target.elts]
+            return combine(*parts) if parts else (0, [], [])
+        return expr_profile(target, env)
+
+    def profile_stmts(stmts, env):
+        base, loops, bulk = 0, [], []
+        cur = dict(env)
         for stmt in stmts:
-            b, l, k = profile_node(stmt)
+            b, l, k, cur = profile_node(stmt, cur)
             base += b
             loops.extend(l)
             bulk.extend(k)
-        return (base, loops, bulk)
+        return (base, loops, bulk, cur)
 
-    def profile_node(node):
+    def profile_node(node, env):
         if isinstance(node, ast.For):
-            body = profile_stmts(node.body)
-            # Loop overhead per trip plus the iterable expression.
-            body = (body[0] + 1, body[1], body[2])
-            base, loops, bulk = profile_stmts(node.orelse)
-            return (base + ops(node.iter), [(trips_of(node.iter),
-                                             body)] + loops, bulk)
+            cur = dict(env)
+            iter_prof = expr_profile(node.iter, cur)
+            trips = trips_of(node.iter, cur)
+            body_env = dict(cur)
+            body_env.update(loop_target_updates(
+                node.target, node.iter, trips, cur))
+            bb, bl, bk, body_out = profile_stmts(node.body,
+                                                 body_env)
+            body = (bb + 1, bl, bk)
+            after = merge_env(cur, body_out)
+            eb, el, ek, else_out = profile_stmts(node.orelse,
+                                                 after)
+            return (iter_prof[0] + eb,
+                    [(trips, body)] + iter_prof[1] + el,
+                    iter_prof[2] + ek, merge_env(after, else_out))
         if isinstance(node, ast.While):
-            body = profile_stmts(node.body)
-            body = (body[0] + 1 + ops(node.test), body[1], body[2])
-            base, loops, bulk = profile_stmts(node.orelse)
-            return (base, [(("unknown",), body)] + loops, bulk)
-        if isinstance(node, (ast.ListComp, ast.SetComp,
-                             ast.DictComp, ast.GeneratorExp)):
-            elt = node.key if isinstance(node, ast.DictComp) \
-                else node.elt
-            inner = (ops(elt) + (ops(node.value)
-                                 if isinstance(node, ast.DictComp)
-                                 else 0) + 1, [], [])
-            for gen in reversed(node.generators):
-                inner = (0, [(trips_of(gen.iter), inner)], [])
-            return inner
-        # Generic node: base ops are this node's own ops excluding
-        # nested loops/comprehensions (profiled recursively) and
-        # excluding nested function definitions.
-        base = 0
-        loops = []
-        bulk = []
-        if isinstance(node, ast.Call) and \
-                isinstance(node.func, ast.Name) and \
-                node.func.id in ("sum", "min", "max", "sorted",
-                                 "reversed", "list", "tuple", "set") \
-                and node.args and \
-                isinstance(node.args[0], ast.Name) and \
-                node.args[0].id in param_index:
-            bulk.append((param_index[node.args[0].id], 2))
+            cur = dict(env)
+            test_prof = expr_profile(node.test, cur)
+            bb, bl, bk, body_out = profile_stmts(node.body, cur)
+            body = combine((bb + 1, bl, bk), test_prof)
+            after = merge_env(cur, body_out)
+            eb, el, ek, else_out = profile_stmts(node.orelse,
+                                                 after)
+            return (eb, [(UNKNOWN, body)] + el, ek,
+                    merge_env(after, else_out))
+        if isinstance(node, ast.If):
+            cur = dict(env)
+            test_prof = expr_profile(node.test, cur)
+            bb, bl, bk, body_out = profile_stmts(node.body, cur)
+            eb, el, ek, else_out = profile_stmts(node.orelse, cur)
+            prof = combine(test_prof, (bb, bl, bk), (eb, el, ek))
+            return prof + (merge_env(body_out, else_out),)
+        if isinstance(node, ast.Assign):
+            cur = dict(env)
+            prof = expr_profile(node.value, cur)
+            for target in node.targets:
+                prof = combine(prof, target_profile(target, cur))
+            plan = []
+            for target in node.targets:
+                plan.extend(assign_plan(target, node.value, cur))
+            for name, spec in plan:
+                cur[name] = spec
+            return prof + (cur,)
+        if isinstance(node, ast.AnnAssign):
+            cur = dict(env)
+            if node.value is None:
+                return (0, [], [], cur)
+            prof = combine(expr_profile(node.value, cur),
+                           target_profile(node.target, cur))
+            for name, spec in assign_plan(node.target, node.value,
+                                          cur):
+                cur[name] = spec
+            return prof + (cur,)
+        if isinstance(node, ast.AugAssign):
+            cur = dict(env)
+            prof = combine(expr_profile(node.value, cur),
+                           target_profile(node.target, cur))
+            if isinstance(node.target, ast.Name):
+                name = node.target.id
+                old = cur.get(name, UNKNOWN)
+                op = BIN_OPS.get(type(node.op), "?")
+                if old[0] == "container":
+                    length = ("bin", "+", old[1],
+                              container_len_spec(node.value, cur)) \
+                        if op == "+" else UNKNOWN
+                    cur[name] = ("container", length)
+                elif op == "+" and is_container_form(node.value,
+                                                     cur):
+                    cur[name] = ("container", ("bin", "+",
+                                               len_of_spec(old),
+                                               container_len_spec(
+                                                   node.value,
+                                                   cur)))
+                else:
+                    cur[name] = ("bin", op, old,
+                                 expr_spec(node.value, cur))
+            return prof + (cur,)
+        if isinstance(node, ast.Return):
+            return expr_profile(node.value, env) + (dict(env),)
+        if isinstance(node, ast.Expr):
+            cur = dict(env)
+            return expr_profile(node.value, cur) + (cur,)
+        if isinstance(node, (ast.FunctionDef,
+                             ast.AsyncFunctionDef, ast.ClassDef)):
+            cur = dict(env)
+            parts = [expr_profile(d, cur)
+                     for d in node.decorator_list]
+            if isinstance(node, (ast.FunctionDef,
+                                 ast.AsyncFunctionDef)):
+                parts.extend(expr_profile(d, cur) for d in
+                             node.args.defaults)
+                parts.extend(expr_profile(d, cur) for d in
+                             node.args.kw_defaults if d is not None)
+            cur[node.name] = UNKNOWN
+            prof = combine(*parts) if parts else (0, [], [])
+            return prof + (cur,)
+        if isinstance(node, ast.Try) or \
+                type(node).__name__ == "TryStar":
+            bb, bl, bk, body_out = profile_stmts(node.body, env)
+            prof = (bb, bl, bk)
+            outs = [body_out]
+            for handler in node.handlers:
+                hb, hl, hk, h_out = profile_stmts(handler.body,
+                                                  env)
+                prof = combine(prof, (hb, hl, hk))
+                outs.append(h_out)
+            if node.orelse:
+                ob, ol, ok, o_out = profile_stmts(node.orelse,
+                                                  body_out)
+                prof = combine(prof, (ob, ol, ok))
+                outs.append(o_out)
+            after = outs[0]
+            for out in outs[1:]:
+                after = merge_env(after, out)
+            if node.finalbody:
+                fb, fl, fk, f_out = profile_stmts(node.finalbody,
+                                                  after)
+                prof = combine(prof, (fb, fl, fk))
+                after = merge_env(after, f_out)
+            return prof + (after,)
+        if isinstance(node, ast.With):
+            cur = dict(env)
+            prof = (0, [], [])
+            for item in node.items:
+                prof = combine(prof, expr_profile(
+                    item.context_expr, cur))
+                if item.optional_vars is not None:
+                    for name, spec in assign_plan(
+                            item.optional_vars, item.context_expr,
+                            cur):
+                        cur[name] = UNKNOWN
+            bb, bl, bk, out = profile_stmts(node.body, cur)
+            return combine(prof, (bb, bl, bk)) + (out,)
+        if isinstance(node, ast.Delete):
+            cur = dict(env)
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    cur[target.id] = UNKNOWN
+                elif isinstance(target, ast.Subscript) and \
+                        isinstance(target.value, ast.Name):
+                    spec = cur.get(target.value.id, UNKNOWN)
+                    if spec[0] == "container":
+                        cur[target.value.id] = ("container",
+                                                UNKNOWN)
+            return (0, [], [], cur)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            cur = dict(env)
+            for alias in node.names:
+                cur[(alias.asname or alias.name).split(".")[0]] = \
+                    UNKNOWN
+            return (0, [], [], cur)
+        # Generic statement: thread the environment through child
+        # statements in order, profile child expressions.
+        cur = dict(env)
+        prof = (0, [], [])
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef,
-                                  ast.AsyncFunctionDef, ast.Lambda)):
-                continue
-            if isinstance(child, (ast.For, ast.While, ast.ListComp,
-                                  ast.SetComp, ast.DictComp,
-                                  ast.GeneratorExp)):
-                b, l, k = profile_node(child)
-                base += b
-                loops.extend(l)
-                bulk.extend(k)
-            elif isinstance(child, ast.stmt):
-                b, l, k = profile_node(child)
-                base += b
-                loops.extend(l)
-                bulk.extend(k)
-            else:
-                # Expression subtree: count ops, but comprehensions
-                # inside it are loops of their own.
-                stack = [child]
-                while stack:
-                    n = stack.pop()
-                    if isinstance(n, (ast.ListComp, ast.SetComp,
-                                      ast.DictComp,
-                                      ast.GeneratorExp)):
-                        b, l, k = profile_node(n)
-                        base += b
-                        loops.extend(l)
-                        bulk.extend(k)
-                        continue
-                    if isinstance(n, (ast.BinOp, ast.UnaryOp,
-                                      ast.Compare, ast.Subscript,
-                                      ast.BoolOp)):
-                        base += 1
-                    elif isinstance(n, ast.Call):
-                        base += 4
-                        if isinstance(n.func, ast.Name) and \
-                                n.func.id in (
-                                    "sum", "min", "max", "sorted",
-                                    "reversed", "list", "tuple",
-                                    "set") and n.args and \
-                                isinstance(n.args[0], ast.Name) \
-                                and n.args[0].id in param_index:
-                            bulk.append(
-                                (param_index[n.args[0].id], 2))
-                    stack.extend(ast.iter_child_nodes(n))
-        return (base, loops, bulk)
+            if isinstance(child, ast.stmt):
+                b, l, k, cur = profile_node(child, cur)
+                prof = combine(prof, (b, l, k))
+            elif isinstance(child, ast.expr):
+                prof = combine(prof, expr_profile(child, cur))
+        return prof + (cur,)
 
-    base, loops, bulk = profile_stmts(tree.body)
+    env = {name: ("param", i) for name, i in param_index.items()}
+    base, loops, bulk, _out = profile_stmts(tree.body, env)
     return (base, loops, bulk, loop_bound)
+
 
 
 def _readonly_params(tree, params):
@@ -6833,20 +7359,30 @@ class JitFunction:
             self._specs[at] = spec
             return spec
 
-    def _generator_call(self, spec, args):
+    def _generator_call(self, spec, args, on_decline=None):
         """Generator semantics: nothing runs until first next() (like
         Python). On first next() the native code materialises all yields
         in one run — values/order/return value/exceptions are exact, but
         side-effect timing is at first next(), not interleaved. Partial
         yields before an exception are delivered, then the genuine
-        Python exception is raised via a Python re-run."""
+        Python exception is raised via a Python re-run.
+
+        ``on_decline(reason)`` (auto engine, Rust chosen) is told
+        when production Rust declines -- missing spec, container
+        mismatch, guard fallback, native error -- so the decline
+        is recorded and the cached choice evicted, exactly as on
+        the non-generator path."""
         py = self._py
         if spec is None:
+            if on_decline is not None:
+                on_decline("no production spec")
             self.python_calls += 1
             return py(*args)
         containers = [args[i] for i in spec.container_params]
         if len({id(c) for c in containers}) != len(containers) or \
                 any(not is_exact(type(c), (list, dict)) for c in containers):
+            if on_decline is not None:
+                on_decline("container mismatch")
             self.python_calls += 1
             return py(*args)
 
@@ -6862,11 +7398,15 @@ class JitFunction:
             except (OverflowError, TypeError, ValueError, ctypes.ArgumentError):
                 r = _FALLBACK
             if r is _FALLBACK:
+                if on_decline is not None:
+                    on_decline("guard fallback")
                 self.python_calls += 1
                 yield from py(*args)
                 return
             yielded, value, copybacks, err = r
             if err:
+                if on_decline is not None:
+                    on_decline(f"native error {err}")
                 for item in yielded:
                     yield item
                 for i, snap in snapshot.items():
@@ -6982,131 +7522,367 @@ class JitFunction:
         return ok, value
 
     def _size_bucket(self, args):
-        """Size class: container length, or loop-bound int magnitude.
+        """Size class: container length, or loop-bound magnitude.
 
         A non-loop-bound int contributes nothing: ``n + 1`` costs
-        the same for n=1 and n=10**18.
+        the same for n=1 and n=10**18.  An ndarray contributes
+        ``shape[0]`` (its ``len`` / iteration count), not ``size``:
+        the physical descriptor in the auto key already carries
+        the exact shape, so a (3, 100000) array must not bucket
+        like a 300000-element 1-D array.
         """
         size = 0
         loop_bound = self._work[3]
         for i, a in enumerate(args):
             t = type(a)
-            if is_exact(t, (list, dict, str, tuple)):
+            if is_exact(t, (list, dict, str, tuple, bytes, set,
+                            frozenset)) or t is array.array:
                 size = max(size, len(a))
             elif t is int and i in loop_bound:
                 size = max(size, abs(a))
+            elif t is float and i in loop_bound:
+                if a == a and abs(a) != float("inf"):
+                    size = max(size, int(abs(a)))
             elif _trust_is_ndarray(a):
-                size = max(size, int(a.size))
+                size = max(size, int(a.shape[0]) if a.ndim else 0)
+            elif i in loop_bound:
+                desc = _trust_classify(a)
+                if desc[0] == "numpy_scalar" and desc[2] in "iu":
+                    size = max(size, abs(int(a)))
         return size.bit_length()
 
-    def _work_estimate(self, args):
-        """Estimated operations for this call (admission/payback).
+    def _work_estimate_info(self, args):
+        """(work, unknown, known_work) for this call.
+
+        ``work`` estimates operations with unknown trip counts /
+        bulk lengths at a 128 placeholder; ``known_work`` is the
+        provable lower bound with unknowns at zero; ``unknown``
+        flags that some executed loop bound or bulk length could
+        not be resolved statically (while loops, data-dependent
+        bounds).  Admission uses all three: known-large admits
+        immediately, known-trivial never compiles, and anything
+        unknown routes to measured admission rather than being
+        trivial-rejected forever on a placeholder guess.
 
         Recursive over the loop tree: nested loops multiply.
-        Range trips are exact start/stop/step arithmetic, so a
-        negative bound is zero work and a stepped range divides.
+        Range trips are exact start/stop/step arithmetic over
+        abstract-interpreted bound specs, so a negative bound is
+        zero work and a stepped range divides.
         """
         cap = 1e12
+        clamp = 10 ** 12
+
+        def arg_at(i):
+            return args[i] if 0 <= i < len(args) else None
 
         def arg_len(i):
-            if i is None or i >= len(args):
+            """len(arg): shape[0] for ndarray, never size."""
+            a = arg_at(i)
+            if a is None:
                 return 0
-            a = args[i]
-            if is_exact(type(a), (list, dict, str, tuple)):
+            if is_exact(type(a), (list, dict, str, tuple, bytes,
+                                  set, frozenset)) or \
+                    type(a) is array.array:
                 return len(a)
             if _trust_is_ndarray(a):
-                return int(a.size)
+                return int(a.shape[0]) if a.ndim else None
             return 0
+
+        def arg_size(i):
+            """arg.size: total elements; only ndarray (and NumPy
+            scalars, size 1) have one."""
+            a = arg_at(i)
+            if a is None:
+                return None
+            if _trust_is_ndarray(a):
+                return int(a.size)
+            desc = _trust_classify(a)
+            if desc[0] == "numpy_scalar":
+                return 1
+            return None
+
+        def arg_sumlen(i):
+            """Elements builtin sum(arg) touches: size for an
+            ndarray (row-wise adds still touch every element),
+            len for plain containers."""
+            a = arg_at(i)
+            if a is not None and _trust_is_ndarray(a):
+                return int(a.size)
+            return arg_len(i)
 
         def spec_value(spec):
             kind = spec[0]
             if kind == "const":
                 return spec[1]
             if kind == "param":
-                i = spec[1]
-                if i < len(args) and type(args[i]) is int:
-                    return args[i]
+                a = arg_at(spec[1])
+                if type(a) is int or type(a) is bool:
+                    return int(a)
+                if type(a) is float:
+                    return a
+                if a is not None:
+                    desc = _trust_classify(a)
+                    if desc[0] == "numpy_scalar" and \
+                            desc[2] in "iufb":
+                        return float(a) if desc[2] == "f" \
+                            else int(a)
                 return None
             if kind == "len":
                 return arg_len(spec[1])
+            if kind == "size":
+                return arg_size(spec[1])
+            if kind == "sumlen":
+                return arg_sumlen(spec[1])
+            if kind == "ndim":
+                a = arg_at(spec[1])
+                return int(a.ndim) if a is not None and \
+                    _trust_is_ndarray(a) else None
+            if kind == "shape_dim":
+                a = arg_at(spec[1])
+                if a is None or not _trust_is_ndarray(a):
+                    return None
+                try:
+                    return int(a.shape[spec[2]])
+                except IndexError:
+                    return None
+            if kind == "neg":
+                v = spec_value(spec[1])
+                return None if v is None else -v
+            if kind == "abs":
+                v = spec_value(spec[1])
+                return None if v is None else abs(v)
+            if kind == "intof":
+                v = spec_value(spec[1])
+                if v is None:
+                    return None
+                try:
+                    return int(v)
+                except (OverflowError, ValueError):
+                    return None
+            if kind in ("maxof", "callmax"):
+                values = [spec_value(s) for s in spec[1]]
+                return None if any(v is None for v in values) \
+                    else max(values, default=None)
+            if kind in ("minof", "callmin"):
+                values = [spec_value(s) for s in spec[1]]
+                return None if any(v is None for v in values) \
+                    else min(values, default=None)
+            if kind == "tripsval":
+                value, unknown = trips(spec[1], 128)
+                return None if unknown else value
+            if kind == "loopvar":
+                value, unknown = trips(spec[1], 128)
+                return None if unknown else max(value - 1, 0)
+            if kind == "bin":
+                op = spec[1]
+                left = spec_value(spec[2])
+                right = spec_value(spec[3])
+                if left is None or right is None:
+                    return None
+                try:
+                    if op == "+":
+                        v = left + right
+                    elif op == "-":
+                        v = left - right
+                    elif op == "*":
+                        v = left * right
+                    elif op == "//":
+                        if right == 0:
+                            return None
+                        v = left // right
+                    elif op == "/":
+                        if right == 0:
+                            return None
+                        v = left / right
+                    elif op == "%":
+                        if right == 0:
+                            return None
+                        v = left % right
+                    elif op == "**":
+                        if abs(left) > 1 and right > 60:
+                            return clamp if left > 0 or \
+                                right % 2 == 0 else -clamp
+                        if right < 0:
+                            return 0
+                        v = left ** right
+                    elif op == "<<":
+                        if right < 0:
+                            return None
+                        if right > 60:
+                            return clamp if left > 0 else \
+                                -clamp if left < 0 else 0
+                        v = int(left) << int(right)
+                    elif op == ">>":
+                        if right < 0:
+                            return None
+                        v = int(left) >> int(right) \
+                            if right <= 10 ** 6 else \
+                            (-1 if left < 0 else 0)
+                    elif op == "|":
+                        v = int(left) | int(right)
+                    elif op == "&":
+                        v = int(left) & int(right)
+                    elif op == "^":
+                        v = int(left) ^ int(right)
+                    else:
+                        return None
+                except (OverflowError, ValueError, ZeroDivisionError):
+                    return None
+                if type(v) is float and v != v:
+                    return None
+                return max(-clamp, min(clamp, v))
             return None
 
-        def trips(spec):
+        def trips(spec, placeholder):
+            """(trip count, unknown?) for a trips spec."""
             kind = spec[0]
             if kind == "range":
                 start = spec_value(spec[1])
                 stop = spec_value(spec[2])
                 step = spec_value(spec[3])
                 if start is None or stop is None or step is None:
-                    return 128
+                    return placeholder, True
+                start, stop, step = int(start), int(stop), \
+                    int(step)
                 if step == 0:
-                    return 0
+                    return 0, False
                 if step > 0:
                     span = stop - start
                     if span <= 0:
-                        return 0
-                    return min((span + step - 1) // step, 10 ** 9)
+                        return 0, False
+                    return min((span + step - 1) // step,
+                               10 ** 9), False
                 span = start - stop
                 if span <= 0:
-                    return 0
+                    return 0, False
                 step = -step
-                return min((span + step - 1) // step, 10 ** 9)
+                return min((span + step - 1) // step, 10 ** 9), \
+                    False
             if kind == "len":
-                return arg_len(spec[1])
+                value = arg_len(spec[1])
+                return (placeholder, True) if value is None \
+                    else (value, False)
+            if kind == "length":
+                value = spec_value(spec[1])
+                return (placeholder, True) if value is None \
+                    else (max(int(value), 0), False)
             if kind == "min":
-                return min((trips(s) for s in spec[1]), default=128)
-            return 128
+                parts = [trips(s, placeholder) for s in spec[1]]
+                if not parts:
+                    return placeholder, True
+                known = [v for v, u in parts if not u]
+                unknown = any(u for _v, u in parts)
+                value = min(v for v, _u in parts)
+                # zip is bounded by its shortest input: a known
+                # component at or under the placeholder makes the
+                # estimate a sound upper bound, not a guess.
+                if known and min(known) <= 128:
+                    return min(known), False
+                return value, unknown
+            return placeholder, True
 
-        def estimate(profile):
+        def estimate(profile, placeholder):
             base, loops, bulk = profile
             work = float(base)
-            for idx, weight in bulk:
-                work += weight * arg_len(idx)
-            for spec, body in loops:
-                t = trips(spec)
-                if t:
-                    work += t * estimate(body)
+            unknown = False
+            for length_spec, weight in bulk:
+                value = spec_value(length_spec)
+                if value is None:
+                    unknown = True
+                    work += weight * placeholder
+                else:
+                    work += weight * max(int(value), 0)
                 if work > cap:
-                    return cap
-            return min(work, cap)
+                    return cap, unknown
+            for spec, body in loops:
+                count, spec_unknown = trips(spec, placeholder)
+                if count:
+                    body_work, body_unknown = estimate(
+                        body, placeholder)
+                    work += count * body_work
+                    unknown = unknown or body_unknown
+                unknown = unknown or spec_unknown
+                if work > cap:
+                    return cap, unknown
+            return min(work, cap), unknown
 
         base, loops, bulk, _bound = self._work
-        return estimate((base, loops, bulk))
+        work, _unknown = estimate((base, loops, bulk), 128)
+        known_work, unknown = estimate((base, loops, bulk), 0)
+        return work, unknown, known_work
+
+    def _work_estimate(self, args):
+        """Estimated operations for this call (admission/payback)."""
+        return self._work_estimate_info(args)[0]
+
+    def _physical_descriptor(self, args):
+        """Exact physical shape of the arguments for auto keys.
+
+        The Copperhead type alone conflates physically different
+        inputs with different dispatch costs and eligibility:
+        ``list[int]`` and a 1-D int64 ndarray both classify as
+        ``list[int]``, but Rust copy-back declines the ndarray,
+        Numba handles it natively, and conversion costs differ.
+        Sharing one cached tournament choice between them is
+        wrong.  The descriptor carries, per argument, the exact
+        container kind, ndarray dtype/shape/layout/writeable,
+        ``array.array`` typecode, and the exact scalar kind --
+        from the trusted classifier (exact type identity first,
+        no attribute access on untrusted objects), so it is
+        cheap: no element scan.
+        """
+        parts = []
+        for a in args:
+            if type(a) is array.array:
+                parts.append(("array", a.typecode))
+                continue
+            desc = _trust_classify(a)
+            kind = desc[0]
+            if kind == "ndarray":
+                parts.append(("ndarray", desc[1], desc[4],
+                              desc[5], desc[6], desc[7]))
+            elif kind == "numpy_scalar":
+                parts.append(("numpy_scalar", desc[1], desc[3]))
+            elif kind in ("list", "tuple"):
+                parts.append((kind, desc[1]))
+            elif kind == "dict":
+                value_tag = _type_tag(type(next(iter(a.values())))) \
+                    if a else None
+                parts.append(("dict", desc[1], value_tag))
+            else:
+                parts.append((kind,))
+        return tuple(parts)
 
     def _auto_key(self, args, at):
-        """Specialisation + size bucket for the auto tournament.
+        """Specialisation + physical descriptor + size bucket.
 
         The fastest engine depends on input size (CPython wins a
         3-element dot product, native wins at 200k), so the choice
         is cached per size bucket -- largest container length /
-        loop-bound integer magnitude, by bit length -- not per
-        type alone.
+        loop-bound magnitude, by bit length -- and per physical
+        descriptor, so a ``list[int]`` choice is never reused for
+        an int64 ndarray (or a read-only / Fortran-order one)
+        that merely shares its Copperhead type.
         """
-        return (at or (), self._size_bucket(args))
+        return (at or (), self._physical_descriptor(args),
+                self._size_bucket(args))
 
     def _auto_fast_key(self, args):
         """Cheap descriptor for the auto-python fast path.
 
         Full classification scans every container element; when a
-        previous tournament at this size bucket chose CPython,
-        running CPython is exact regardless of element homogeneity,
-        so the scan can be skipped entirely.  The descriptor comes
-        from the trusted classifier (exact type identity first):
-        ``type(a) in (list, tuple)`` / ``getattr(a, "dtype")`` on
-        an untrusted object would run metaclass/property hooks.
+        previous tournament at this physical shape + size bucket
+        chose CPython, running CPython is exact regardless of
+        element homogeneity, so the scan can be skipped entirely.
+        The descriptor is the same physical descriptor the
+        tournament key uses, from the trusted classifier (exact
+        type identity first): ``type(a) in (list, tuple)`` /
+        ``getattr(a, "dtype")`` on an untrusted object would run
+        metaclass/property hooks.
         """
-        parts = []
-        for a in args:
-            desc = _trust_classify(a)
-            if desc[0] in ("list", "tuple", "dict"):
-                parts.append((desc[0], desc[1]))
-            elif desc[0] == "ndarray":
-                parts.append(("ndarray", desc[1], desc[3], desc[7]))
-            elif desc[0] == "numpy_scalar":
-                parts.append(("numpy_scalar", desc[1], desc[3]))
-            else:
-                parts.append((desc[0],))
-        return (tuple(parts), self._size_bucket(args))
+        return (self._physical_descriptor(args),
+                self._size_bucket(args))
+
 
     def _record_backend_decline(self, name):
         count = self._backend_declines.get(name, 0) + 1
@@ -7120,6 +7896,30 @@ class JitFunction:
                 k: v for k, v in self._auto_fast.items()
                 if v != name}
 
+    def _rust_production_decline(self, args, at, reason):
+        """Auto chose Rust but production cannot run it.
+
+        Record the decline (three demote Rust from future
+        tournaments) and evict the cached Rust choice for this
+        physical shape, so the next call re-selects instead of
+        paying the same fallback -- missing spec, guard fallback,
+        native error, container mismatch -- forever under a
+        cached ``rust`` choice that production never honours.
+        """
+        self._record_backend_decline("rust")
+        key = self._auto_key(args, at)
+        if self._engine_choice.get(key) == "rust":
+            del self._engine_choice[key]
+        fast_key = self._auto_fast_key(args)
+        if self._auto_fast.get(fast_key) == "rust":
+            del self._auto_fast[fast_key]
+        count = self._backend_declines.get("rust", 0)
+        demoted = "rust" in self._demoted_backends
+        self._engine_notes[key] = (
+            f"auto: python (rust declined in production: {reason}; "
+            f"cached rust choice evicted, decline {count}/3"
+            + ("; rust demoted" if demoted else "") + ")")
+
     def _auto_choice(self, args, at=None):
         """Pick rust vs numba vs CPython per specialisation+size.
 
@@ -7131,7 +7931,9 @@ class JitFunction:
         Timing uses deep-copied arguments so container mutation
         cannot leak between repetitions, and native candidate
         timings include their full per-call conversion/guard cost.
-        Any selection failure defaults to Rust.
+        Any selection failure fails closed to CPython and records
+        a Rust decline: defaulting to Rust cached a choice
+        production might never honour, with no demotion signal.
         """
         # Eligibility before copying: deep-copying an unsupported
         # object would execute its __deepcopy__ -- user code the
@@ -7147,16 +7949,62 @@ class JitFunction:
         key = self._auto_key(args, at)
         if key in self._engine_choice:
             return self._engine_choice[key]
+        # Fast-path key from the ORIGINAL arguments: deepcopy of a
+        # read-only ndarray comes back writeable, so keying the
+        # fast path off the copy would never match the real call.
+        fast_key = self._auto_fast_key(args)
         # Verification/tournament run on copies: a mutating function
         # must apply its effects exactly once, on the real call.
         args = tuple(safe_deepcopy_args(args))
-        choice, note = "rust", "auto: rust (default)"
+        choice, note = "python", "auto: python (fail-closed default)"
         try:
             from .autotuner import tournament
 
             def run_tournament(candidates):
-                winner, table = tournament(candidates, args, reps=7)
+                # Read-only parameters (proven on the AST, so the
+                # Python body itself cannot mutate them) are shared
+                # across repetitions instead of deep-copied: copying
+                # a 200k-element read-only list per rep was pure
+                # tournament overhead.  Only flat scalar containers
+                # / ndarrays / scalars are shared -- a read-only
+                # container holding mutable subobjects could be
+                # mutated through a nested alias the proof cannot
+                # see, so those still copy.  ``args`` here is
+                # already a copy of the caller's arguments.
+                from .trust import element_types_subset as _ets
+                readonly = []
+                for i in getattr(self, "_readonly_params", ()):
+                    if i >= len(args):
+                        continue
+                    a = args[i]
+                    t = type(a)
+                    if t in (int, float, bool, str, bytes,
+                             type(None)) or _trust_is_ndarray(a):
+                        readonly.append(i)
+                    elif t in (list, tuple) and _ets(
+                            a, (int, float, bool, str, bytes,
+                                type(None))):
+                        readonly.append(i)
+                    elif t is dict and _ets(
+                            a, (int, float, bool, str, bytes,
+                                type(None))) and _ets(
+                            a.values(),
+                            (int, float, bool, str, bytes,
+                             type(None))):
+                        readonly.append(i)
+                winner, table = tournament(
+                    candidates, args, reps=7,
+                    readonly_indices=tuple(readonly))
                 self._tournament_table = table
+                if all(v is None for v in table.values()):
+                    # Reference (CPython) itself failed: tournament
+                    # fails closed, no candidate was verified, and
+                    # natives must not be demoted for a Python
+                    # exception.
+                    return "python", (
+                        "auto: python (reference call failed; "
+                        "tournament fail-closed, no candidate "
+                        "verified)")
                 parts = " vs ".join(
                     f"{name} {table[name]*1e3:.3f}ms"
                     if table.get(name) is not None else f"{name} n/a"
@@ -7211,16 +8059,17 @@ class JitFunction:
                 if spec is not None:
                     def rust_candidate(a, spec=spec):
                         # Full production dispatch: classification,
-                        # container snapshot, native call, copy-back.
+                        # native call, copy-back.  No container
+                        # snapshot: tournament repetitions run on
+                        # fresh deep copies that are discarded
+                        # after the rep, and a guard fallback /
+                        # native error disqualifies the candidate
+                        # instead of restoring -- the snapshot copy
+                        # was pure per-rep overhead.  Copy-back is
+                        # still applied so post-state verification
+                        # sees the mutation.
                         if self._types_of(a) is None:
                             raise RuntimeError("rust candidate failed")
-                        snapshot = {}
-                        for i in spec.container_params:
-                            if i in spec.readonly_containers:
-                                continue
-                            c = a[i]
-                            snapshot[i] = list(c) if type(c) is list \
-                                else dict(c)
                         r = spec.call(a)
                         if r is _FALLBACK or r[2]:
                             raise RuntimeError("rust candidate failed")
@@ -7253,20 +8102,36 @@ class JitFunction:
                     note = "auto: python (native engines declined)"
                 else:
                     choice, note = run_tournament(candidates)
-                    for _name in candidates:
-                        if _name != "python" and \
-                                self._tournament_table.get(_name) \
-                                is None:
-                            self._record_backend_decline(_name)
+                    # All-None table = reference failed, fail
+                    # closed: natives were never verified and must
+                    # not collect declines for a Python exception.
+                    if any(v is not None for v in
+                           self._tournament_table.values()):
+                        for _name in candidates:
+                            if _name != "python" and \
+                                    self._tournament_table.get(
+                                        _name) is None:
+                                self._record_backend_decline(_name)
                     if choice in self._demoted_backends:
                         choice = "python"
                         note += " (winner demoted after repeated declines)"
+                    elif choice != "python" and \
+                            self._tournament_table.get(choice) is None:
+                        # Every candidate failed (e.g. the call
+                        # itself raises): the tournament's nominal
+                        # winner never produced a verified result,
+                        # so caching it would cache a failure.
+                        choice = "python"
+                        note += " (winner failed; fail closed)"
         except Exception as e:
-            choice, note = "rust", \
-                f"auto: rust (selection failed: {type(e).__name__})"
+            self._record_backend_decline("rust")
+            choice, note = "python", (
+                "auto: python (selection failed: "
+                f"{type(e).__name__}; fail closed, rust decline "
+                "recorded)")
         self._engine_choice[key] = choice
         self._engine_notes[key] = note
-        self._auto_fast[self._auto_fast_key(args)] = choice
+        self._auto_fast[fast_key] = choice
         return choice
 
     def __call__(self, *args, **kwargs):
@@ -7283,6 +8148,7 @@ class JitFunction:
             self.python_calls += 1
             return self._py(*args)
         at = None
+        auto_rust = False
         if self._engine == "auto":
             desc_key = self._auto_fast_key(args)
             if self._auto_fast.get(desc_key) == "python":
@@ -7290,29 +8156,36 @@ class JitFunction:
                 return self._py(*args)
             # Complexity-aware admission.  Estimated work for
             # THIS call (static ops + loop body ops x trip count,
-            # int magnitude counting only as a loop bound) decides
+            # int magnitude counting only as a loop bound, bounds
+            # abstract-interpreted through locals) decides
             # whether compilation can ever pay back:
-            #   work < 256 ops: trivial -- native dispatch alone
-            #     costs more than the Python body; never compile,
-            #     however often it repeats (``n + 1``).
-            #   work >= 8192: admit immediately.
-            #   otherwise: admit after >=8 calls or >=10ms of
+            #   known work < 256 ops: trivial -- native dispatch
+            #     alone costs more than the Python body; never
+            #     compile, however often it repeats (``n + 1``).
+            #   known work >= 8192: admit immediately.
+            #   otherwise -- including unknown bounds (while
+            #     loops, data-dependent trips), whose placeholder
+            #     estimate must not trivial-reject them forever:
+            #     measured admission after >=8 calls or >=10ms of
             #     accumulated Python time (payback estimate in
             #     the note: compile ~150ms vs per-call saving).
-            work = self._work_estimate(args)
-            if work < 256:
+            work, unknown, known_work = \
+                self._work_estimate_info(args)
+            if not unknown and work < 256:
                 self.python_calls += 1
                 self._engine_notes[self._auto_key(args, None)] = (
                     "auto: python (complexity-aware admission: "
                     f"~{work:.0f} estimated ops/call is trivial; "
                     "compilation cannot pay back)")
                 return self._py(*args)
+            adm_work = known_work if unknown else work
             adm_key = (desc_key[0],
-                       0 if work < 8192 else int(work).bit_length())
+                       0 if adm_work < 8192
+                       else int(adm_work).bit_length())
             if adm_key not in self._admitted:
                 state = self._admission.setdefault(adm_key,
                                                    [0, 0.0])
-                if work >= 8192 or state[0] >= 8 or \
+                if known_work >= 8192 or state[0] >= 8 or \
                         state[1] >= 0.010:
                     self._admitted.add(adm_key)
                 else:
@@ -7330,9 +8203,12 @@ class JitFunction:
                         self._engine_notes[
                             self._auto_key(args, None)] = (
                             "auto: python (adaptive admission: "
-                            f"~{work:.0f} ops/call, {state[0]} "
-                            f"call(s), {state[1]*1e3:.2f}ms Python "
-                            f"time, payback ~{payback} calls; "
+                            f"~{work:.0f} ops/call"
+                            + (" (unknown bounds; measured "
+                               "admission)" if unknown else "")
+                            + f", {state[0]} call(s), "
+                            f"{state[1]*1e3:.2f}ms Python time, "
+                            f"payback ~{payback} calls; "
                             "compilation deferred until justified)")
             at = self._types_of(args)
             choice = self._auto_choice(args, at)
@@ -7344,15 +8220,25 @@ class JitFunction:
                 if ok:
                     return value
                 self._record_backend_decline("numba")
-                # Numba declined after being chosen: fall through to
-                # Rust, unless identity must be preserved.
-                if getattr(self, "_returns_param", None) is not None:
+                # Numba declined after being chosen: fall through
+                # to Rust, unless identity must be preserved or
+                # Rust is demoted.  The Rust choice is tentative:
+                # production failure below evicts it and records
+                # a Rust decline instead of caching it forever.
+                if getattr(self, "_returns_param", None) is not None \
+                        or "rust" in self._demoted_backends:
+                    self._engine_choice[
+                        self._auto_key(args, at)] = "python"
+                    self._auto_fast[desc_key] = "python"
                     self.python_calls += 1
                     return self._py(*args)
                 self._engine_choice[self._auto_key(args, at)] = "rust"
+                self._auto_fast[desc_key] = "rust"
+            auto_rust = True
         if at is None:
             at = self._types_of(args)
         spec = self._get_spec(at, sample=args) if at is not None else None
+        container_mismatch = False
         if spec is not None:
             # Mutation safety: the same container passed twice, or a
             # container that is not a plain list/dict (array/numpy), runs
@@ -7361,8 +8247,23 @@ class JitFunction:
             if len({id(c) for c in containers}) != len(containers) or \
                     any(not is_exact(type(c), (list, dict)) for c in containers):
                 spec = None
+                container_mismatch = True
+        if auto_rust and spec is None:
+            # Auto chose Rust but production has no spec to run
+            # (unsupported/build-declined specialisation) or the
+            # containers cannot take copy-back: record the
+            # decline and evict the cached choice.
+            self._rust_production_decline(
+                args, at,
+                "container mismatch" if container_mismatch
+                else "no production spec")
         if getattr(self, "_is_generator", False):
-            return self._generator_call(spec, args)
+            on_decline = None
+            if auto_rust and spec is not None:
+                def on_decline(reason, _args=args, _at=at):
+                    self._rust_production_decline(_args, _at, reason)
+            return self._generator_call(spec, args,
+                                        on_decline=on_decline)
         if spec is not None:
             snapshot = {}
             for i in spec.container_params:
@@ -7374,7 +8275,11 @@ class JitFunction:
                 r = spec.call(args)
             except (OverflowError, TypeError, ValueError, ctypes.ArgumentError):
                 r = _FALLBACK
-            if r is not _FALLBACK:
+            if r is _FALLBACK:
+                if auto_rust:
+                    self._rust_production_decline(
+                        args, at, "guard fallback")
+            else:
                 value, copybacks, err = r
                 if err:
                     # Restore containers, then re-run in Python for the
@@ -7387,6 +8292,9 @@ class JitFunction:
                         else:
                             a.clear()
                             a.update(snap)
+                    if auto_rust:
+                        self._rust_production_decline(
+                            args, at, f"native error {err}")
                 else:
                     for i, data in copybacks.items():
                         if i in spec.readonly_containers:

@@ -342,8 +342,9 @@ def _assignment_pairs(tree):
     """(target_name, value_node) for simple name assignments.
 
     Covers ``x = v``, ``x: T = v``, tuple unpacking of literals,
-    and chained ``x = y = v``.  AugAssign/for-targets rebind names
-    too; callers that care about rebinding scan those separately.
+    chained ``x = y = v`` and walrus ``(x := v)``.  AugAssign /
+    for-targets rebind names too; callers that care about
+    rebinding scan those separately (``alias_analysis`` does).
     """
     pairs = []
     for node in _ast.walk(tree):
@@ -362,7 +363,29 @@ def _assignment_pairs(tree):
                 node.value is not None and \
                 isinstance(node.target, _ast.Name):
             pairs.append((node.target.id, node.value))
+        elif isinstance(node, _ast.NamedExpr) and \
+                isinstance(node.target, _ast.Name):
+            pairs.append((node.target.id, node.value))
     return pairs
+
+
+def _target_names(target):
+    """Names bound by an assignment/for/delete target node.
+
+    Only names in binding position: ``del c[0]`` / ``c[0] = v``
+    mutate ``c``, they do not rebind it, so a subscript/attribute
+    base name is not collected.
+    """
+    if isinstance(target, _ast.Name):
+        return [target.id]
+    if isinstance(target, (_ast.Tuple, _ast.List)):
+        names = []
+        for elt in target.elts:
+            names.extend(_target_names(elt))
+        return names
+    if isinstance(target, _ast.Starred):
+        return _target_names(target.value)
+    return []
 
 
 def alias_analysis(tree, params):
@@ -393,6 +416,18 @@ def alias_analysis(tree, params):
     mutation: copy-back covered ``a`` only, so the caller's
     ``b`` kept its old value.  Consumers must union a
     parameter's own index with its ever-set.
+
+    Invalidation propagates transitively: a name bound by
+    anything other than a simple alias assignment -- augassign,
+    a for/comprehension/delete/tuple-unpack target, a branch
+    assignment of a non-alias value, ... -- is not an
+    unambiguous alias, and neither is any name assigned from it
+    (or from a rebound parameter), however long the chain.
+    ``c = a; c += 1; d = c`` makes ``d`` a value, not ``a``;
+    popping only ``c`` after elimination left ``d`` classified
+    as ``a`` and identity-return mapping handed back the stale
+    argument.  ``ever_aliases`` is *not* narrowed by this: ``c``
+    and ``d`` stay may-aliases for mutation purposes.
     """
     params = list(params)
     pairs = _assignment_pairs(tree)
@@ -411,27 +446,109 @@ def alias_analysis(tree, params):
             if idxs and not idxs <= ever.get(name, set()):
                 ever.setdefault(name, set()).update(idxs)
                 changed = True
-    rebound = set()
+    # Every binding form, split into simple-pair bindings (the
+    # pairs above, judged by elimination below) and unknown
+    # bindings: a name bound by an unknown form may hold anything,
+    # so it can never be an unambiguous alias nor a valid alias
+    # source.  ``bound`` additionally records simple bindings, to
+    # tell a never-rebound parameter (a pure root source) from a
+    # rebound one (``a += 1; c = a`` -- ``c`` is a value, not the
+    # argument).  Flow-insensitive: a binding on any branch, in
+    # any source order, counts.
+    bound = set()
+    unknown_bound = set()
+
+    def bind(names, unknown=False):
+        bound.update(names)
+        if unknown:
+            unknown_bound.update(names)
+
+    match_types = tuple(
+        t for t in (getattr(_ast, "MatchAs", None),
+                    getattr(_ast, "MatchStar", None),
+                    getattr(_ast, "MatchMapping", None))
+        if t is not None)
     for node in _ast.walk(tree):
-        if isinstance(node, _ast.AugAssign) and \
-                isinstance(node.target, _ast.Name):
-            rebound.add(node.target.id)
-        elif isinstance(node, (_ast.For, _ast.comprehension)):
-            for n in _ast.walk(node.target):
-                if isinstance(n, _ast.Name):
-                    rebound.add(n.id)
-        elif isinstance(node, _ast.Delete):
+        if isinstance(node, _ast.Assign):
             for t in node.targets:
                 if isinstance(t, _ast.Name):
-                    rebound.add(t.id)
-    # unambiguous: candidate elimination.  Start from names ever
-    # assigned from exactly one parameter; remove any name with
-    # an assignment whose source is not that parameter or a
-    # surviving alias of it.  Order-independent by construction.
+                    bind([t.id])
+                elif isinstance(t, (_ast.Tuple, _ast.List)):
+                    if isinstance(node.value,
+                                  (_ast.Tuple, _ast.List)) and \
+                            len(t.elts) == len(node.value.elts) and \
+                            len(node.targets) == 1:
+                        for te in t.elts:
+                            if isinstance(te, _ast.Name):
+                                bind([te.id])
+                            else:
+                                # Nested/starred element: its
+                                # names get unpacked pieces, not
+                                # the paired literal element.
+                                bind(_target_names(te), unknown=True)
+                    else:
+                        # Unpacking a non-literal (or a chained
+                        # tuple target): element sources unknown.
+                        bind(_target_names(t), unknown=True)
+        elif isinstance(node, _ast.AnnAssign):
+            if node.value is not None:
+                if isinstance(node.target, _ast.Name):
+                    bind([node.target.id])
+                else:
+                    bind(_target_names(node.target), unknown=True)
+        elif isinstance(node, _ast.NamedExpr):
+            bind(_target_names(node.target))
+        elif isinstance(node, _ast.AugAssign):
+            if isinstance(node.target, _ast.Name):
+                bind([node.target.id], unknown=True)
+        elif isinstance(node, (_ast.For, _ast.AsyncFor,
+                               _ast.comprehension)):
+            bind(_target_names(node.target), unknown=True)
+        elif isinstance(node, _ast.Delete):
+            for t in node.targets:
+                bind(_target_names(t), unknown=True)
+        elif isinstance(node, (_ast.With, _ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    bind(_target_names(item.optional_vars),
+                         unknown=True)
+        elif isinstance(node, _ast.ExceptHandler):
+            if node.name:
+                bind([node.name], unknown=True)
+        elif isinstance(node, (_ast.FunctionDef,
+                               _ast.AsyncFunctionDef,
+                               _ast.ClassDef)):
+            if node is not tree:
+                bind([node.name], unknown=True)
+        elif isinstance(node, _ast.Import):
+            for a in node.names:
+                bind([a.asname or a.name.split(".")[0]],
+                     unknown=True)
+        elif isinstance(node, _ast.ImportFrom):
+            for a in node.names:
+                if a.name != "*":
+                    bind([a.asname or a.name], unknown=True)
+        elif isinstance(node, (_ast.Global, _ast.Nonlocal)):
+            bind(list(node.names), unknown=True)
+        elif match_types and isinstance(node, match_types):
+            name = getattr(node, "name", None) or \
+                getattr(node, "rest", None)
+            if name:
+                bind([name], unknown=True)
+    # Unambiguous: candidate elimination.  Start from names ever
+    # assigned from exactly one parameter and never unknown-bound;
+    # remove any name with an assignment whose source is not a
+    # never-rebound parameter or a surviving alias of it.  Seeding
+    # elimination with the unknown-bound names already excluded
+    # (rather than popping them afterwards) is what propagates
+    # invalidation downstream: ``d = c`` drops in the fixed point
+    # once ``c`` is not a surviving alias, and so does every name
+    # assigned from ``d``.  Order-independent by construction.
     # Parameter names are roots, never unambiguous aliases: a
     # rebound parameter may hold its own argument or another's.
     aliases = {name: next(iter(idxs)) for name, idxs in ever.items()
-               if len(idxs) == 1 and name not in params}
+               if len(idxs) == 1 and name not in params
+               and name not in unknown_bound}
     changed = True
     while changed:
         changed = False
@@ -440,14 +557,12 @@ def alias_analysis(tree, params):
                 continue
             idx = aliases[name]
             ok = isinstance(value, _ast.Name) and (
-                (value.id in params
+                (value.id in params and value.id not in bound
                  and params.index(value.id) == idx)
                 or aliases.get(value.id) == idx)
             if not ok:
                 del aliases[name]
                 changed = True
-    for name in rebound:
-        aliases.pop(name, None)
     return aliases, ever
 
 

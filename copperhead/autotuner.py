@@ -14,17 +14,70 @@ code the real call may never run.  Only exact builtin scalars,
 exact list/tuple/dict containers of them (bounded nesting), and
 exact NumPy arrays/scalars are tournament-eligible; anything else
 runs the original function exactly once.
+
+Candidate protocol: a candidate may return a plain value (any
+value, including a legitimate ``(False, x)`` tuple -- that is a
+result, not a failure signal), or a :class:`CandidateOutcome`
+wrapper to report success/failure explicitly.  Only the wrapper
+type is interpreted; there is no tuple-shape heuristic.
 """
 import copy
+import itertools
+import math
 import statistics
+import time
+import warnings
+from typing import NamedTuple
 
 from .trust import (classify as _trust_classify,
                     element_types_subset,
-                    eligible_descriptor, is_exact)
-import time
-import warnings
+                    eligible_descriptor, is_exact, is_ndarray,
+                    is_numpy_scalar)
 
 _EXACT_SCALARS = (int, float, bool, str, bytes, type(None))
+# Bound on identity-graph comparison work: beyond this many
+# (expected, actual) pairs the outcome is treated as a mismatch
+# (fail closed -- the candidate is disqualified, never crowned on
+# an unverified outcome).  Cycles terminate via the identity maps
+# long before this bound; it caps pathological huge/deep results.
+_MAX_GRAPH_PAIRS = 1_000_000
+# Bound on pairwise ndarray buffer-sharing checks (quadratic).
+_MAX_SHARING_ARRAYS = 64
+
+
+class CandidateOutcome(NamedTuple):
+    """Explicit candidate success/failure report.
+
+    ``CandidateOutcome.success(value)`` / ``CandidateOutcome(True,
+    value)``: the candidate succeeded and produced ``value`` (which
+    may itself be ``(False, x)`` or even another CandidateOutcome).
+    ``CandidateOutcome.failure(reason)`` / ``CandidateOutcome(False,
+    reason=...)``: the candidate declined/failed and must not win,
+    however fast it returned.
+
+    Returning a CandidateOutcome always means this protocol; a
+    candidate whose genuine result *is* a CandidateOutcome must
+    wrap it: ``CandidateOutcome.success(that_outcome)``.
+    """
+
+    ok: bool
+    value: object = None
+    reason: object = None
+
+    @classmethod
+    def success(cls, value=None):
+        return cls(True, value)
+
+    @classmethod
+    def failure(cls, reason=None):
+        return cls(False, None, reason)
+
+
+def _unwrap_outcome(result):
+    """(ok, value) for a candidate return; plain values succeed."""
+    if isinstance(result, CandidateOutcome):
+        return bool(result.ok), result.value
+    return True, result
 
 
 def args_eligible(args, _depth=0, _budget=None):
@@ -90,27 +143,99 @@ def args_eligible(args, _depth=0, _budget=None):
     return True
 
 
-def safe_deepcopy_args(args):
+def _validate_readonly_indices(args, readonly_indices):
+    """Normalised frozenset of shared/readonly argument indices.
+
+    Negative indices count from the end, as usual.  Bools, non-ints
+    and out-of-range indices raise ValueError before any candidate
+    runs -- a silently mis-shared mutable argument would corrupt
+    every repetition.
+    """
+    if readonly_indices is None:
+        return frozenset()
+    n = len(args)
+    out = set()
+    try:
+        iterator = iter(readonly_indices)
+    except TypeError:
+        raise ValueError(
+            "readonly_indices must be an iterable of indices")
+    for i in iterator:
+        if type(i) is not int:  # bool is not an index here
+            raise ValueError(
+                "readonly_indices entries must be ints, got %r" % (i,))
+        j = i + n if i < 0 else i
+        if not 0 <= j < n:
+            raise ValueError(
+                "readonly index %r out of range for %d args" % (i, n))
+        out.add(j)
+    return frozenset(out)
+
+
+def _copy_args(args, readonly):
+    """Fresh argument list; readonly indices share the original.
+
+    Assumes eligibility and indices already validated.  The caller
+    promises no candidate (reference included) mutates a readonly
+    argument or anything reachable from it, and that readonly
+    arguments are not aliased into mutable ones; sharing then
+    cannot leak state between repetitions, and a large readonly
+    argument costs no deepcopy per rep.
+
+    Aliasing among the copied arguments is preserved (one deepcopy
+    memo), and a copied argument that contains a readonly argument
+    as a subobject keeps referencing the shared original (the memo
+    is seeded with it), so identity shape matches the real call.
+    One exception: if the *same object* sits at both a readonly
+    and a mutable index, it is copied like a mutable argument --
+    sharing it would let a candidate mutate the caller's object
+    through the mutable index.  Both indices then see the one
+    shared copy, preserving their aliasing.
+    """
+    shared = {i for i in readonly
+              if not any(j not in readonly and args[j] is args[i]
+                         for j in range(len(args)))}
+    memo = {id(args[i]): args[i] for i in shared}
+    return [args[i] if i in shared
+            else copy.deepcopy(args[i], memo)
+            for i in range(len(args))]
+
+
+def safe_deepcopy_args(args, readonly_indices=()):
     """Deep-copy eligible args; raise ValueError if ineligible.
 
     Eligibility is proven first, so the copy can never execute
-    user ``__deepcopy__``/``__reduce__`` code.
+    user ``__deepcopy__``/``__reduce__`` code.  Indices listed in
+    ``readonly_indices`` are shared, not copied (see _copy_args
+    for the contract); the default copies everything.
     """
+    readonly = _validate_readonly_indices(args, readonly_indices)
     if not args_eligible(args):
         raise ValueError("arguments are not tournament-eligible")
-    return copy.deepcopy(list(args))
+    return _copy_args(args, readonly)
 
 
-def benchmark(fn, args, reps=5):
+def benchmark(fn, args, reps=5, readonly_indices=()):
     """Median-of-reps seconds for fn(*copied args); None on failure.
+
+    ``fn`` receives the argument list, as in tournament().  A
+    CandidateOutcome.failure (or an exception) is a failure; any
+    plain return value -- including ``(False, x)`` -- is a success.
+    ``readonly_indices`` arguments are shared across reps instead
+    of deep-copied (default: everything copied, as before).
 
     Warnings are suppressed while timing: candidates run repeatedly
     on copies, and a warning the real call should emit once (e.g.
     NumPy overflow) must not be duplicated by the tournament.
     """
+    if reps <= 0:
+        return None
+    readonly = _validate_readonly_indices(args, readonly_indices)
+    if not args_eligible(args):
+        raise ValueError("arguments are not tournament-eligible")
     times = []
     for _ in range(reps):
-        a = safe_deepcopy_args(args)
+        a = _copy_args(args, readonly)
         t0 = time.perf_counter()
         try:
             with warnings.catch_warnings():
@@ -118,149 +243,337 @@ def benchmark(fn, args, reps=5):
                 result = fn(a)
         except Exception:
             return None
-        # A candidate reporting failure (ok, reason) is not timed as a
-        # success: only genuinely successful candidates can win.
-        if isinstance(result, tuple) and result and result[0] is False:
+        elapsed = time.perf_counter() - t0
+        ok, _value = _unwrap_outcome(result)
+        if not ok:
             return None
-        times.append(time.perf_counter() - t0)
+        times.append(elapsed)
     return statistics.median(times) if times else None
 
 
-def _state_match(expected, actual, _depth=0):
-    """Exact post-execution state comparison (types included).
-
-    ``2`` never matches ``2.0`` or ``True``; dict key order
-    matters; ndarray dtype/shape/values must match (NaN counts
-    as matching NaN in the same position).  Only eligible
-    argument shapes reach here, so no user code runs.
-    """
-    if _depth > 8:
-        return expected is actual
-    te, ta = type(expected), type(actual)
-    if te is not ta:
-        # NumPy scalars/arrays: exact type identity still required
-        # unless both are ndarrays of the same dtype.
-        try:
-            import numpy as _np
-        except Exception:
-            return False
-        if isinstance(expected, _np.ndarray) and \
-                isinstance(actual, _np.ndarray):
-            if expected.dtype != actual.dtype or \
-                    expected.shape != actual.shape:
-                return False
-            if expected.dtype.kind == "f":
-                return bool(((_np.isnan(expected) &
-                              _np.isnan(actual)) |
-                             (expected == actual)).all())
-            return bool((expected == actual).all())
+def _float_match(expected, actual):
+    """Float equality with NaN matching NaN and -0.0 != 0.0."""
+    if math.isnan(expected) or math.isnan(actual):
+        return math.isnan(expected) and math.isnan(actual)
+    if expected != actual:
         return False
-    if te is float:
-        return expected == actual or \
-            (expected != expected and actual != actual)
-    if te is list or te is tuple:
-        return len(expected) == len(actual) and all(
-            _state_match(e, a, _depth + 1)
-            for e, a in zip(expected, actual))
-    if te is dict:
-        if len(expected) != len(actual):
-            return False
-        return all(
-            type(ek) is type(ak) and ek == ak and
-            _state_match(ev, av, _depth + 1)
-            for (ek, ev), (ak, av) in zip(expected.items(),
-                                          actual.items()))
-    if te in _EXACT_SCALARS:
-        return expected == actual
+    # Equal and nonzero (or infinite): sign already agrees.
+    return expected != 0.0 or \
+        math.copysign(1.0, expected) == math.copysign(1.0, actual)
+
+
+def _complex_match(expected, actual):
+    return _float_match(expected.real, actual.real) and \
+        _float_match(expected.imag, actual.imag)
+
+
+def _numpy_scalar_match(expected, actual):
+    """Exact-dtype NumPy scalar equality; signed zero is strict."""
+    if expected.dtype != actual.dtype:
+        return False
+    kind = expected.dtype.kind
     try:
         import numpy as _np
+        if kind == "f":
+            if _np.isnan(expected) or _np.isnan(actual):
+                return bool(_np.isnan(expected)) and \
+                    bool(_np.isnan(actual))
+            return bool(expected == actual) and \
+                bool(_np.signbit(expected)) == \
+                bool(_np.signbit(actual))
+        if kind == "c":
+            return _complex_match(complex(expected), complex(actual))
+        if kind == "O":
+            return expected is actual
+        return bool(expected == actual)
     except Exception:
         return False
-    if isinstance(expected, _np.ndarray):
-        if expected.dtype != actual.dtype or \
-                expected.shape != actual.shape:
-            return False
-        if expected.dtype.kind == "f":
+
+
+def _ndarray_match(expected, actual):
+    """dtype/shape/value equality; NaN matches, -0.0 != 0.0."""
+    if expected.dtype != actual.dtype or \
+            expected.shape != actual.shape:
+        return False
+    kind = expected.dtype.kind
+    if kind == "O":
+        # Comparing object elements would run user __eq__.
+        return expected is actual
+    try:
+        import numpy as _np
+        if kind == "f":
             return bool(((_np.isnan(expected) &
                           _np.isnan(actual)) |
-                         (expected == actual)).all())
+                         ((expected == actual) &
+                          (_np.signbit(expected) ==
+                           _np.signbit(actual)))).all())
+        if kind == "c":
+            return bool(((_np.isnan(expected.real) &
+                          _np.isnan(actual.real)) |
+                         ((expected.real == actual.real) &
+                          (_np.signbit(expected.real) ==
+                           _np.signbit(actual.real)))).all()) and \
+                bool(((_np.isnan(expected.imag) &
+                       _np.isnan(actual.imag)) |
+                      ((expected.imag == actual.imag) &
+                       (_np.signbit(expected.imag) ==
+                        _np.signbit(actual.imag)))).all())
+        if kind == "V":
+            # Structured/void: byte equality keeps signed zero and
+            # NaN payloads strict (fail closed) without user code.
+            return expected.tobytes() == actual.tobytes()
         return bool((expected == actual).all())
-    if isinstance(expected, _np.generic):
-        return expected.dtype == actual.dtype and \
-            bool(expected == actual) or (
-                expected.dtype == actual.dtype and
-                expected.dtype.kind == "f" and
-                bool(_np.isnan(expected)) and
-                bool(_np.isnan(actual)))
+    except Exception:
+        return False
+
+
+def _leaf_match(expected, actual):
+    """Non-container equality; exact types, signed zero strict.
+
+    Unknown types (anything but exact scalars/complex/NumPy
+    scalars) match only by identity -- comparing them could run
+    user code, and distinct-but-equal unknowns fail closed.
+    """
+    if type(expected) is not type(actual):
+        return False
+    t = type(expected)
+    if t is float:
+        return _float_match(expected, actual)
+    if t is complex:
+        return _complex_match(expected, actual)
+    if is_exact(t, _EXACT_SCALARS):
+        return expected == actual
+    if is_numpy_scalar(expected):
+        return _numpy_scalar_match(expected, actual)
     return expected is actual
 
 
-def _outcome_match(exp_result, exp_args, act_result, act_args):
-    """Result + post-execution container state + identity shape.
+def _is_flat_leaf_container(node):
+    """Large container of plain leaves only (C-speed type scan).
 
-    Identity: if the reference result *is* one of its arguments,
-    the candidate result must be the corresponding argument;
-    argument aliasing (same object twice) must be preserved.
+    Such a node, when it is the identical object on both sides,
+    contains no subobject whose identity could be aliased
+    elsewhere, so recording the node mapping is enough -- a large
+    shared readonly list need not be walked element by element on
+    every rep.  Anything containing containers/ndarrays/unknown
+    objects is traversed, so nested identity is still recorded.
     """
-    exp_pairs = {(i, j) for i in range(len(exp_args))
-                 for j in range(len(exp_args))
-                 if exp_args[i] is exp_args[j]}
-    act_pairs = {(i, j) for i in range(len(act_args))
-                 for j in range(len(act_args))
-                 if act_args[i] is act_args[j]}
-    if exp_pairs != act_pairs:
+    if len(node) <= 64:
         return False
-    exp_alias = [exp_result is e for e in exp_args]
-    act_alias = [act_result is a for a in act_args]
-    if exp_alias != act_alias:
-        return False
-    if not any(exp_alias) and not _state_match(exp_result,
-                                               act_result):
-        return False
-    return all(_state_match(e, a)
-               for e, a in zip(exp_args, act_args))
+    leaf_types = _EXACT_SCALARS + (complex,)
+    if type(node) is dict:
+        return element_types_subset(node.keys(), leaf_types) and \
+            element_types_subset(node.values(), leaf_types)
+    return element_types_subset(node, leaf_types)
 
 
-def tournament(candidates, args, reps=7, reference="python"):
+def _graph_match(exp_roots, act_roots):
+    """Identity-graph isomorphism between expected/actual roots.
+
+    Containers (exact list/tuple/dict) and exact ndarrays are
+    graph nodes: the mapping expected-node -> actual-node must be
+    a bijection, so sharing is preserved exactly -- a subobject
+    shared twice (or shared with an argument, or cyclic) on one
+    side must be the corresponding shared node on the other, and
+    distinct-but-equal subobjects must stay distinct.  Dict key
+    order and key types/values (signed zero included) must match;
+    keys are graph nodes too, so a tuple key that *is* an argument
+    must be the corresponding argument on the other side.  Leaves
+    compare by _leaf_match.  Ndarray nodes additionally preserve
+    buffer sharing (a view of an argument must not become an
+    independent copy, or vice versa).
+
+    Iterative with a pair budget, so cycles and deep nesting
+    terminate; exceeding the budget is a mismatch (fail closed).
+    An identical large flat-leaf node on both sides (a shared
+    readonly argument) is recorded in the maps but not walked
+    element by element; identical nodes containing subobjects
+    are traversed so their nested identity is recorded too, and
+    any later occurrence must map to that same object.
+    """
+    exp_map = {}   # id(expected node) -> actual node
+    act_map = {}   # id(actual node) -> expected node
+    array_pairs = []
+    stack = [iter(zip(exp_roots, act_roots))]
+    pairs = 0
+    while stack:
+        try:
+            expected, actual = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        pairs += 1
+        if pairs > _MAX_GRAPH_PAIRS:
+            return False
+        te = type(expected)
+        if te is not type(actual):
+            return False
+        if te is list or te is tuple or te is dict or \
+                (not is_exact(te, _EXACT_SCALARS) and
+                 te is not complex and is_ndarray(expected)):
+            prev_actual = exp_map.get(id(expected))
+            if prev_actual is not None:
+                if prev_actual is not actual:
+                    return False
+                continue  # already matched (covers cycles)
+            if id(actual) in act_map:
+                return False  # actual node already claimed
+            exp_map[id(expected)] = actual
+            act_map[id(actual)] = expected
+            if te is list or te is tuple:
+                if len(expected) != len(actual):
+                    return False
+                if expected is not actual or \
+                        not _is_flat_leaf_container(expected):
+                    stack.append(iter(zip(expected, actual)))
+            elif te is dict:
+                if len(expected) != len(actual):
+                    return False
+                if expected is not actual or \
+                        not _is_flat_leaf_container(expected):
+                    stack.append(iter(itertools.chain(
+                        zip(expected.keys(), actual.keys()),
+                        zip(expected.values(), actual.values()))))
+            else:  # exact ndarray
+                array_pairs.append((expected, actual))
+                if expected is not actual and \
+                        not _ndarray_match(expected, actual):
+                    return False
+            continue
+        if not _leaf_match(expected, actual):
+            return False
+    if len(array_pairs) > _MAX_SHARING_ARRAYS:
+        return False
+    if len(array_pairs) > 1:
+        try:
+            import numpy as _np
+            for i in range(len(array_pairs)):
+                for j in range(i + 1, len(array_pairs)):
+                    exp_i, act_i = array_pairs[i]
+                    exp_j, act_j = array_pairs[j]
+                    exp_share = bool(_np.shares_memory(exp_i, exp_j))
+                    act_share = bool(_np.shares_memory(act_i, act_j))
+                    if exp_share != act_share:
+                        return False
+                    if exp_share and \
+                            exp_i.ctypes.data - exp_j.ctypes.data != \
+                            act_i.ctypes.data - act_j.ctypes.data:
+                        return False
+        except Exception:
+            return False
+    return True
+
+
+def _state_match(expected, actual, _depth=0):
+    """Exact state comparison (types and identity shape included).
+
+    ``2`` never matches ``2.0`` or ``True``; ``-0.0`` never matches
+    ``0.0`` (float, NumPy float scalar/array, dict keys, nested);
+    NaN matches NaN in the same position; dict key order matters;
+    ndarray dtype/shape/values must match; shared subobjects and
+    cycles must have the same identity shape on both sides.  Only
+    eligible argument shapes and candidate results reach here, and
+    unknown types match by identity only, so no user code runs.
+    ``_depth`` is accepted for compatibility and ignored -- the
+    comparison is iterative and pair-budgeted, not depth-capped.
+    """
+    return _graph_match([expected], [actual])
+
+
+def _outcome_match(exp_result, exp_args, act_result, act_args):
+    """Result + post-execution argument state, identity included.
+
+    Root aliasing is exact for every type: if the reference result
+    *is* one of its arguments, the candidate result must be the
+    corresponding argument, and argument/argument aliasing must be
+    preserved.  Below the roots, the whole result+args graph must
+    be identity-isomorphic (see _graph_match): nested containers
+    sharing subobjects with each other or with an argument, dict
+    order/types, and cycles all have to match.
+    """
+    if len(exp_args) != len(act_args):
+        return False
+    for i in range(len(exp_args)):
+        if (exp_result is exp_args[i]) != \
+                (act_result is act_args[i]):
+            return False
+        for j in range(len(exp_args)):
+            if (exp_args[i] is exp_args[j]) != \
+                    (act_args[i] is act_args[j]):
+                return False
+    return _graph_match([exp_result] + list(exp_args),
+                        [act_result] + list(act_args))
+
+
+def tournament(candidates, args, reps=7, reference="python",
+               readonly_indices=()):
     """candidates: {name: fn(list_of_args)}.  Returns (winner, table).
 
     Interleaved timing: each round runs every candidate once, in
     rotating order, on a fresh copy; the table holds medians.
-    Winner is the fastest median; ties/None resolve to the first
-    candidate listed (callers list the safe default first).  The
-    caller applies the native-vs-Python margin/startup policy.
+    Winner is the fastest median among candidates that succeeded
+    on every rep.  The caller applies the native-vs-Python
+    margin/startup policy.
+
+    Candidate returns: plain values are results (a legitimate
+    ``(False, x)`` tuple included); only an explicit
+    CandidateOutcome.failure -- or an exception, or an outcome
+    mismatch below -- disqualifies a candidate.
 
     Post-execution verification: when a reference candidate is
     present, its result and mutated-argument state are captured
-    first, and every candidate repetition must reproduce both
-    exactly (types, dict order, identity shape).  A candidate
-    whose return value matches but whose container mutation is
-    lost or double-applied is disqualified, however fast -- the
-    rebound-parameter bug (``a = b; a[0] = 7``) won a tournament
-    on return value alone while the caller's ``b`` never changed.
+    first, and every other candidate repetition must reproduce
+    both exactly (types, signed zero, dict order, identity graph).
+    A candidate whose return value matches but whose container
+    mutation is lost or double-applied is disqualified, however
+    fast -- the rebound-parameter bug (``a = b; a[0] = 7``) won a
+    tournament on return value alone while the caller's ``b``
+    never changed.
+
+    Fail closed on the reference: if the reference candidate is
+    present but raises (or returns CandidateOutcome.failure) on
+    the capture run, there is no verified expected outcome, so no
+    native candidate may win and none is even run.  The return is
+    ``(reference, {name: None for every candidate})`` -- winner
+    is the reference name and the all-None table is the explicit
+    failure signal; callers must not read it as "every native
+    declined".  The same reference fallback applies when no
+    candidate records a time (all failed, or reps <= 0).  With no
+    reference candidate present there is nothing to verify
+    against: candidates are timed unverified and the first listed
+    is the fallback winner, as before.
+
+    ``readonly_indices``: argument indices shared (not copied)
+    across the capture run and every rep; see _copy_args for the
+    no-mutation/no-aliasing contract.  Default copies everything.
     """
     names = list(candidates)
+    if not names:
+        return None, {}
+    readonly = _validate_readonly_indices(args, readonly_indices)
+    if not args_eligible(args):
+        raise ValueError("arguments are not tournament-eligible")
     times = {name: [] for name in names}
     failed = set()
     expected = None
     if reference in candidates:
-        ref_args = safe_deepcopy_args(args)
+        ref_args = _copy_args(args, readonly)
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 ref_result = candidates[reference](ref_args)
-            if not (isinstance(ref_result, tuple) and ref_result
-                    and ref_result[0] is False):
-                expected = (ref_result, ref_args)
         except Exception:
-            expected = None
+            return reference, {name: None for name in names}
+        ok, ref_value = _unwrap_outcome(ref_result)
+        if not ok:
+            return reference, {name: None for name in names}
+        expected = (ref_value, ref_args)
     for rep in range(reps):
-        order = names[rep % len(names):] + names[:rep % len(names)] \
-            if names else []
+        order = names[rep % len(names):] + names[:rep % len(names)]
         for name in order:
             if name in failed:
                 continue
-            a = safe_deepcopy_args(args)
+            a = _copy_args(args, readonly)
             t0 = time.perf_counter()
             try:
                 with warnings.catch_warnings():
@@ -270,13 +583,13 @@ def tournament(candidates, args, reps=7, reference="python"):
                 failed.add(name)
                 continue
             elapsed = time.perf_counter() - t0
-            if isinstance(result, tuple) and result and \
-                    result[0] is False:
+            ok, value = _unwrap_outcome(result)
+            if not ok:
                 failed.add(name)
                 continue
             if expected is not None and name != reference and \
                     not _outcome_match(expected[0], expected[1],
-                                       result, a):
+                                       value, a):
                 failed.add(name)
                 continue
             times[name].append(elapsed)
@@ -288,6 +601,6 @@ def tournament(candidates, args, reps=7, reference="python"):
         t = table[name]
         if t is not None and (best is None or t < best):
             winner, best = name, t
-    if winner is None and names:
-        winner = names[0]
+    if winner is None:
+        winner = reference if reference in candidates else names[0]
     return winner, table
