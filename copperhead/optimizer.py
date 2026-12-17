@@ -40,7 +40,7 @@ import types as _types
 from dataclasses import dataclass, field
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-OPTIMIZER_VERSION = "7"
+OPTIMIZER_VERSION = "8"
 
 # ---------------------------------------------------------------------------
 # Identity-based trust boundary
@@ -1537,6 +1537,15 @@ TRANSFORM_CATALOG: Dict[str, Tuple[str, str]] = {
     "readable_names": (
         "cp_<name>_<n> and generated temps renamed to meaningful names",
         "Renaming only, collision-checked per scope; runs last."),
+    "char_scalarize": (
+        "One-char string variable Vec<u32> -> i64 codepoint",
+        "Every assignment is a one-element vec/index and every use a "
+        "one-char literal comparison or ord(); one-char string "
+        "comparison is codepoint comparison. Removes a Vec allocation "
+        "per iteration. Any unaccounted use aborts the rewrite."),
+    "alloc_elision": (
+        "(vec![...]).to_vec() -> vec![...]",
+        "vec! already owns a Vec; the clone is unobservable."),
     "type_narrowing": (
         "Index loop variable i64 -> usize; 0/1 Vec<i64> -> Vec<bool>",
         "usize: variable only indexes the vec whose length bounds the "
@@ -2468,6 +2477,76 @@ def _bool_narrowing(src: str) -> Tuple[str, int]:
     return src, total
 
 
+def _t_char_scalarize(src: str) -> Tuple[str, int, str]:
+    """Single-char string variable Vec<u32> -> i64 codepoint.
+
+    ``c = s[i]`` allocates a one-element Vec every iteration and every
+    ``c == "a"`` / ``ord(c)`` allocates again.  When every assignment
+    to the variable is a one-element vec literal/index and every use
+    is a comparison against a one-char literal or the ord() pattern,
+    the variable is exactly a codepoint: comparisons of one-char
+    strings are codepoint comparisons.  Any unaccounted use in the
+    function body aborts the rewrite for that variable.
+    """
+    total = 0
+    for _ in range(16):
+        analysis = _analysis(src)
+        applied = False
+        for fn in analysis.fns:
+            body = src[fn.body_start:fn.body_end]
+            for decl in re.finditer(
+                    r"let mut (\w+): Vec<u32> = Vec::new\(\);", body):
+                var = decl.group(1)
+                work = body
+                work, _n = re.subn(
+                    r"\{ let (\w+) = \(" + var + r"\)\.to_vec\(\); if \1"
+                    r"\.len\(\) != 1 \{ return Err\(2\); \} \1\[0\]"
+                    r" as i64 \}", var, work)
+                work, _n = re.subn(
+                    r"\{ let (\w+) = vec!\[(\d+)u32\]; \(&" + var +
+                    r"\[\.\.\] (==|!=|>=|<=|>|<) &\1\[\.\.\]\) \}",
+                    lambda m: f"({var} {m.group(3)} {m.group(2)}i64)",
+                    work)
+                work, n_asn = re.subn(
+                    r"\b" + var + r" = vec!\[(\{.*?\})\];",
+                    lambda m: f"{var} = ({m.group(1)} as i64);", work,
+                    flags=re.S)
+                work, n_lit = re.subn(
+                    r"\b" + var + r" = vec!\[(\d+)u32\];",
+                    lambda m: f"{var} = {m.group(1)}i64;", work)
+                if not (n_asn or n_lit):
+                    continue
+                # No other assignment form may remain.
+                if re.search(r"\b" + var + r" = (?!\(|\d+i64;)", work):
+                    continue
+                work = work.replace(
+                    f"let mut {var}: Vec<u32> = Vec::new();",
+                    f"let mut {var}: i64 = 0;", 1)
+                # checked_* arithmetic on the codepoint is scalar-safe
+                # (ord(c) - 48 becomes c.checked_sub(48)).
+                masked = re.sub(r"\b" + var + r"\.checked_\w+", "0i64", work)
+                rest = re.findall(
+                    r"\b" + var + r"\b(\s*(?:\[|\.|\())?", masked)
+                if any(sfx.strip() in ("[", ".", "(") for sfx in rest):
+                    continue
+                src = src[:fn.body_start] + work + src[fn.body_end:]
+                total += 1
+                applied = True
+                break
+            if applied:
+                break
+        if not applied:
+            break
+    return src, total, ("one-char string vars scalarised to i64 "
+                        "codepoints (per-iteration Vec alloc removed)")
+
+
+def _t_alloc_elision(src: str) -> Tuple[str, int, str]:
+    """(vec![...]).to_vec() -> vec![...]: vec! already owns a Vec."""
+    src, n = re.subn(r"\(vec!\[([^\]]*)\]\)\.to_vec\(\)", r"vec![\1]", src)
+    return src, n, "redundant .to_vec() clone of vec! literal removed"
+
+
 _TRANSFORMS: Dict[str, Callable[[str], Tuple[str, int, str]]] = {
     "dead_prelude": _t_dead_prelude,
     "loop_idiom": _t_loop_idiom,
@@ -2480,6 +2559,8 @@ _TRANSFORMS: Dict[str, Callable[[str], Tuple[str, int, str]]] = {
     "depth_param_elision": _t_depth_param,
     "inline_helpers": _t_inline_helpers,
     "type_narrowing": _t_type_narrowing,
+    "char_scalarize": _t_char_scalarize,
+    "alloc_elision": _t_alloc_elision,
 }
 
 # Sensible default exploration order (beam search still tries subsets and
@@ -5396,7 +5477,8 @@ _TRANSFORMS.update({
     "readable_names": _t_readable_names,
 })
 _DEFAULT_ORDER = [
-    "dead_prelude", "loop_idiom", "algorithm_substitution",
+    "dead_prelude", "char_scalarize", "alloc_elision", "loop_idiom",
+    "algorithm_substitution",
     "iterator_zip", "bounds_elision", "floor_div_mod_native",
     "overflow_elision", "float_div_native", "type_narrowing",
     "readonly_slice", "cse_hoisting", "const_propagation", "dce",
@@ -5414,7 +5496,8 @@ LEVEL_TRANSFORMS: Dict[int, List[str]] = {
         "depth_param_elision", "inline_helpers", "readable_names"],
     3: ["dead_prelude", "loop_idiom", "iterator_zip", "bounds_elision",
         "floor_div_mod_native", "overflow_elision", "float_div_native",
-        "type_narrowing", "readonly_slice", "cse_hoisting",
+        "type_narrowing", "char_scalarize", "alloc_elision",
+        "readonly_slice", "cse_hoisting",
         "const_propagation", "dce", "depth_param_elision",
         "inline_helpers", "readable_names"],
     4: list(_DEFAULT_ORDER) + ["readable_names"],

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.1 — 2026-12-16
+
+### Added
+- **Benchmark regression harness** (`benchmarks/regression.py`):
+  showcase + extended/handwritten + optimizer + Numba workloads,
+  CPython/plain/forward/Numba engines, interleaved median-of-5,
+  correctness verified per engine, committed baseline JSON,
+  `--check` regression gate (25% + 0.5ms VM-variance guard).
+
+### Optimized
+- **Char scalarisation (optimizer v8).** A one-char string variable
+  (`c = s[i]`, compared to one-char literals / `ord(c)`) is now an
+  i64 codepoint instead of a fresh `Vec<u32>` allocation per
+  iteration. String checksum forward 83.97 -> 5.18 ms, parse-ints
+  forward 102.81 -> 4.36 ms in the regression harness (~16-24x);
+  any unaccounted use declines the rewrite.
+- **Alloc elision:** `(vec![...]).to_vec()` clone removed.
+
 ## 1.3.0 — 2026-12-16
 
 ### Added

@@ -695,3 +695,40 @@ def test_per_transform_rollback_isolates_bad_transform(monkeypatch):
     assert report.verified is True
     assert "const_propagation" in report.dropped
     assert "rolled back" in jf.explain(True)
+
+
+def test_char_scalarize_forward():
+    # One-char string var must scalarise to a codepoint: correct
+    # results incl. ord(), range compares, unicode char.
+    def checksum(n):
+        s = "aB3 éZ"
+        total = 0
+        for i in range(n):
+            c = s[i % len(s)]
+            if c == "a" or c == "é":
+                total += 10
+            elif c >= "0" and c <= "9":
+                total += ord(c) - 48
+            else:
+                total += ord(c) % 7
+        return total
+
+    jf = cp.jit(checksum, optimize="forward")
+    assert jf(1000) == checksum(1000)
+    assert "char_scalarize" in jf.explain(1000)
+
+
+def test_char_scalarize_declines_other_uses():
+    # c also used as a string (concatenation): must not scalarise,
+    # result still exact.
+    def build(n):
+        s = "ab"
+        out = ""
+        for i in range(n):
+            c = s[i % len(s)]
+            if c == "a":
+                out += c
+        return out
+
+    jf = cp.jit(build, optimize="forward")
+    assert jf(10) == build(10)
