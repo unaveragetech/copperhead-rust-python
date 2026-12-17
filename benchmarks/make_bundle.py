@@ -1,6 +1,6 @@
 """Build the Copperhead release bundle zip.
 
-Run:  python benchmarks/make_bundle.py [--version 1.3.2] [--output PATH]
+Run:  python benchmarks/make_bundle.py [--version 1.3.3] [--output PATH]
 
 The bundle is a single self-contained zip for people who want everything
 in one download instead of hunting across PyPI, GitHub and the docs:
@@ -385,7 +385,7 @@ def build(version, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--version", default="1.3.2",
+    parser.add_argument("--version", default="1.3.3",
                         help="released version to bundle (default 1.2.5)")
     parser.add_argument("--output", default=None,
                         help="zip path (default: "
