@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.3.4 — 2026-12-16
+
+### Fixed
+- **Numba container semantics** (independent-review reproducers).
+  Ndarray arguments that may share memory (overlapping views,
+  checked with `np.may_share_memory`) decline the Numba candidate
+  instead of silently losing aliased writes through independent
+  copies; self-overlapping strided arrays decline likewise.
+  Read-only ndarrays can be read natively (no copy-back), while
+  mutating one declines so the fallback raises CPython's genuine
+  `ValueError` exactly once. Dict copy-back now rebuilds in the
+  converted dict's actual insertion order, so delete+reinsert
+  moves the key to the end exactly as CPython does. A per-call
+  kind guard proves container stores, variables and returns keep
+  one exact type kind -- a float stored into an int list (even
+  conditionally, after a verified specialisation), type-unifying
+  returns/locals, and alias mutation all decline rather than
+  truncate/unify. Differential verification now compares types
+  as well as values (`2` never passes for `2.0` or `True`), and
+  copy-back only touches parameters the function can mutate.
+- **Bundle completeness.** `benchmarks/optimizer_showcase.py` and
+  `benchmarks/numba_benchmark.py` are included in the release
+  bundle, so `benchmarks/regression.py` starts from the zip.
+
 ## 1.3.3 — 2026-12-16
 
 ### Added

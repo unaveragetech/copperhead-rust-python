@@ -29,10 +29,18 @@ Copperhead can preserve the function's semantics:
 * **Transactional mutation.**  Numba always runs on copies.  The
   first call per specialisation is differentially verified against
   CPython (return value *and* mutated containers, on copies, plus
-  branch-aware probes).  Mutations are copied back to the caller's
-  containers only after a verified successful run, exactly once;
-  a decline or fallback never double-applies them.  Returning a
-  parameter returns the caller's original object (identity kept).
+  branch-aware probes; comparison is strict about types, so ``2``
+  never passes for ``2.0``).  Mutations are copied back to the
+  caller's containers only after a verified successful run, exactly
+  once, preserving dict insertion order; a decline or fallback
+  never double-applies them.  Returning a parameter returns the
+  caller's original object (identity kept).  Ndarray arguments that
+  may share memory (overlapping views), self-overlapping strided
+  arrays, and mutations of read-only arrays decline -- copies
+  cannot reproduce aliased writes, and the fallback raises the
+  genuine ``ValueError`` for read-only mutation.  A per-call kind
+  guard proves container stores, variables and returns keep one
+  exact type kind, since Numba would otherwise unify/truncate.
 * **Globals invalidation.**  Scalar globals the function reads are
   part of the specialisation key; when one changes, a fresh Numba
   dispatcher is compiled and re-verified instead of serving the
@@ -126,15 +134,47 @@ def _numba_type(kind):
             "str": types.unicode_type}[kind]
 
 
+def _homogeneous_kind(values):
+    """Exact scalar kind if every value shares it, else None.
+
+    Fast path for large containers: ``map(type, ...)`` runs at C
+    speed, unlike a per-element Python predicate -- this runs on
+    every call, so a 200k-element list must not cost milliseconds
+    of guard overhead.
+    """
+    types = set(map(type, values))
+    if len(types) != 1:
+        return None
+    t = types.pop()
+    if t is int:
+        return "int" if _I64_MIN <= min(values) and \
+            max(values) <= _I64_MAX else None
+    if t is float:
+        # Finiteness is checked vectorised at conversion time
+        # (np.isfinite), not with a per-element Python scan here.
+        return "float"
+    if t is str:
+        return "str"
+    return None
+
+
 def _dict_kinds(a):
     """(key_kind, value_kind) for a homogeneous dict, else None."""
     if not a:
         return None
-    kk = {_scalar_kind(k) for k in a}
-    vk = {_scalar_kind(v) for v in a.values()}
-    if len(kk) != 1 or len(vk) != 1 or None in kk or None in vk:
+    kk = _homogeneous_kind(list(a))
+    vk = _homogeneous_kind(list(a.values()))
+    if kk is None or vk is None:
         return None
-    return kk.pop(), vk.pop()
+    if "float" in (kk, vk):
+        # Non-finite dict keys/values decline (typed-Dict semantics
+        # for NaN keys are not CPython's); check vectorised.
+        import numpy as np
+        for kind, vals in ((kk, list(a)), (vk, list(a.values()))):
+            if kind == "float" and \
+                    not np.isfinite(np.array(vals)).all():
+                return None
+    return kk, vk
 
 
 def _to_numba_arg(a):
@@ -153,10 +193,9 @@ def _to_numba_arg(a):
     if t is list:
         if not a:
             return None, False
-        kinds = {_scalar_kind(x) for x in a}
-        if len(kinds) != 1 or None in kinds:
+        kind = _homogeneous_kind(a)
+        if kind is None:
             return None, False
-        kind = kinds.pop()
         if kind == "str":
             from numba import typed
             out = typed.List.empty_list(_numba_type("str"))
@@ -165,10 +204,13 @@ def _to_numba_arg(a):
             return out, True
         import numpy as np
         try:
-            return np.array(a, dtype=np.int64 if kind == "int"
-                            else np.float64), True
+            arr = np.array(a, dtype=np.int64 if kind == "int"
+                           else np.float64)
         except (TypeError, ValueError, OverflowError):
             return None, False
+        if kind == "float" and not np.isfinite(arr).all():
+            return None, False
+        return arr, True
     if t is dict:
         kinds = _dict_kinds(a)
         if kinds is None:
@@ -185,14 +227,30 @@ def _to_numba_arg(a):
 
 
 def _values_match(expected, got):
-    if type(expected) is float and type(got) is float:
-        if expected != expected and got != got:  # both NaN
-            return True
-        return expected == got
+    """Strict differential comparison: types *and* values.
+
+    ``2 == 2.0 == True`` in Python, but a Numba candidate that turns
+    a float store into an int (or a bool into an int) has changed
+    observable semantics, so leaf types must match exactly.  NumPy
+    scalars are normalised through ``.item()`` first -- that is the
+    conversion ``_plain_result`` already applies to results, and it
+    preserves the int/float/bool distinction.
+    """
+    for side in ("expected", "got"):
+        v = expected if side == "expected" else got
+        if type(v).__module__ == "numpy" and not _is_ndarray(v):
+            try:
+                v = v.item()
+            except Exception:
+                return False
+            if side == "expected":
+                expected = v
+            else:
+                got = v
     if _is_ndarray(expected) or _is_ndarray(got):
         try:
-            return (type(expected).__name__ == "ndarray"
-                    and type(got).__name__ == "ndarray"
+            return (_is_ndarray(expected) and _is_ndarray(got)
+                    and expected.dtype == got.dtype
                     and expected.shape == got.shape
                     and bool((expected == got).all()))
         except Exception:
@@ -203,21 +261,30 @@ def _values_match(expected, got):
             e, g = dict(expected), dict(got)
         except Exception:
             return False
-        return list(e) == list(g) and all(
-            _values_match(e[k], g[k]) for k in e)
+        # Key order and key types: 1, 1.0 and True are equal keys in
+        # Python but observably different objects in the dict.
+        if [(type(k), k) for k in e] != [(type(k), k) for k in g]:
+            return False
+        return all(_values_match(e[k], g[k]) for k in e)
     if _is_typed_list(expected) or _is_typed_list(got):
         try:
             return _values_match(list(expected), list(got))
         except Exception:
             return False
-    if type(expected) is list and type(got) is list:
-        return len(expected) == len(got) and all(
-            _values_match(e, g) for e, g in zip(expected, got))
-    if type(expected) is tuple and type(got) is tuple:
-        return len(expected) == len(got) and all(
-            _values_match(e, g) for e, g in zip(expected, got))
-    if type(expected) is bool or type(got) is bool:
-        return type(expected) is type(got) and expected == got
+    if type(expected) is list or type(got) is list:
+        return type(expected) is list and type(got) is list and \
+            len(expected) == len(got) and all(
+                _values_match(e, g) for e, g in zip(expected, got))
+    if type(expected) is tuple or type(got) is tuple:
+        return type(expected) is tuple and type(got) is tuple and \
+            len(expected) == len(got) and all(
+                _values_match(e, g) for e, g in zip(expected, got))
+    if type(expected) is not type(got):
+        return False
+    if type(expected) is float:
+        if expected != expected and got != got:  # both NaN
+            return True
+        return expected == got
     return expected == got
 
 
@@ -249,6 +316,68 @@ class _Analysis:
         self.globals_used = []        # scalar global names read
         self.returns_param = None     # param index returned directly
         self.mutates_params = set()   # param indices subscript-stored
+        self.augassign_params = set()  # param indices `x op= ...`
+
+
+def _alias_map(tree, params):
+    """Local name -> param index for unambiguous ``b = param`` aliases.
+
+    A local assigned anything else (or assigned a parameter and later
+    rebound) is not an alias.  Mutation through an alias is mutation
+    of the parameter, for copy-back, read-only and type guards.
+    """
+    aliases = {}
+    ambiguous = set()
+    for node in ast.walk(tree):
+        targets = values = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            targets, values = node.targets, [node.value]
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, values = [node.target], [node.value]
+        if targets is None:
+            continue
+        t, v = targets[0], values[0]
+        if isinstance(t, (ast.Tuple, ast.List)) and \
+                isinstance(v, (ast.Tuple, ast.List)) and \
+                len(t.elts) == len(v.elts):
+            pairs = list(zip(t.elts, v.elts))
+        else:
+            pairs = [(t, v)]
+        for t, v in pairs:
+            if not isinstance(t, ast.Name) or t.id in params:
+                continue
+            if isinstance(v, ast.Name) and v.id in params:
+                idx = params.index(v.id)
+                if t.id in aliases and aliases[t.id] != idx:
+                    ambiguous.add(t.id)
+                aliases[t.id] = idx
+            elif t.id in aliases:
+                ambiguous.add(t.id)
+    for name in ambiguous:
+        aliases.pop(name, None)
+    return aliases
+
+
+def _ever_alias_map(tree, params):
+    """Local name -> set of param indices it is ever assigned from.
+
+    Mutation through a sometimes-alias (``b = v`` on one path,
+    ``b = [0]`` on another) may or may not reach the parameter, so
+    copy-back/read-only handling must assume it can.
+    """
+    ever = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            t, v = node.targets[0], node.value
+            pairs = list(zip(t.elts, v.elts)) if \
+                isinstance(t, (ast.Tuple, ast.List)) and \
+                isinstance(v, (ast.Tuple, ast.List)) and \
+                len(t.elts) == len(v.elts) else [(t, v)]
+            for t, v in pairs:
+                if isinstance(t, ast.Name) and t.id not in params and \
+                        isinstance(v, ast.Name) and v.id in params:
+                    ever.setdefault(t.id, set()).add(params.index(v.id))
+    return ever
 
 
 def _analyze(func, tree, params):
@@ -272,6 +401,20 @@ def _analyze(func, tree, params):
         annotation_ids.update(id(n) for n in ast.walk(tree.returns))
     assigned = set(params)
     body_assigned = set()
+    aliases = _alias_map(tree, params)
+    ever_aliases = _ever_alias_map(tree, params)
+
+    def param_index(name):
+        if name in params:
+            return params.index(name)
+        return aliases.get(name)
+
+    def mark_mutated(name):
+        idx = param_index(name)
+        if idx is not None:
+            an.mutates_params.add(idx)
+        for idx in ever_aliases.get(name, ()):
+            an.mutates_params.add(idx)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             assigned.add(node.id)
@@ -318,13 +461,15 @@ def _analyze(func, tree, params):
                 base = t
                 while isinstance(base, ast.Subscript):
                     base = base.value
-                if isinstance(base, ast.Name) and base.id in params:
+                if isinstance(base, ast.Name) and \
+                        (param_index(base.id) is not None
+                         or base.id in ever_aliases):
                     if base is not t.value:
                         an.reason = ("numba engine declined: nested "
                                      "parameter mutation cannot be "
                                      "copied back")
                         return an
-                    an.mutates_params.add(params.index(base.id))
+                    mark_mutated(base.id)
         if isinstance(node, ast.Attribute):
             base = node.value.id if isinstance(node.value, ast.Name) else None
             ok = any(base == mod and (attr is None or node.attr == attr)
@@ -345,6 +490,10 @@ def _analyze(func, tree, params):
                     return an
             elif isinstance(f, ast.Attribute):
                 base = f.value.id if isinstance(f.value, ast.Name) else None
+                if f.attr in ("copyto", "putmask", "place"):
+                    an.reason = (f"numba engine declined: {f.attr}() "
+                                 "mutates through a call")
+                    return an
                 if base not in ("math", "numpy", "np", "numba") and \
                         f.attr not in _ALLOWED_METHODS:
                     an.reason = "numba engine declined: method call cannot be proven pure"
@@ -380,18 +529,31 @@ def _analyze(func, tree, params):
                 an.reason = ("numba engine declined: mutation of a "
                              "non-local container")
                 return an
-            if base.id in params:
+            if param_index(base.id) is not None or \
+                    base.id in ever_aliases:
                 if base is not node.value:
                     an.reason = ("numba engine declined: nested parameter "
                                  "mutation cannot be copied back")
                     return an
-                an.mutates_params.add(params.index(base.id))
+                mark_mutated(base.id)
             # Local containers created inside the function may be
             # mutated freely: no caller state is involved.
         if isinstance(node, ast.AugAssign) and \
                 isinstance(node.target, ast.Attribute):
             an.reason = "numba engine declined: attribute mutation"
             return an
+        if isinstance(node, ast.AugAssign) and \
+                isinstance(node.target, ast.Name):
+            idx = param_index(node.target.id)
+            if idx is not None or node.target.id in ever_aliases:
+                # `arr += x` mutates an ndarray in place; `lst += x`
+                # extends a list.  Recorded here, judged per call
+                # once argument types are known.
+                if idx is not None:
+                    an.augassign_params.add(idx)
+                for ever_idx in ever_aliases.get(node.target.id, ()):
+                    an.augassign_params.add(ever_idx)
+                mark_mutated(node.target.id)
         if isinstance(node, ast.Return) and node.value is not None:
             v = node.value
             if isinstance(v, ast.Name) and v.id in params and \
@@ -426,6 +588,438 @@ def _analyze(func, tree, params):
     # Aliasing: same container object passed for two params is checked
     # per call (identity), not here.
     return an
+
+
+# ---------------------------------------------------------------------------
+# Type-kind guard (element / variable / return type preservation)
+# ---------------------------------------------------------------------------
+# Numba unifies types: a variable assigned int on one path and float
+# on another becomes float64 everywhere, a float stored into an
+# int64-converted list truncates to int, and a conditional int/float
+# return comes back float on both paths.  CPython keeps the exact
+# type per execution.  Verification on one call cannot see a type
+# change on a later call with the same specialisation, so this guard
+# proves per call that every variable, container store and return
+# keeps one exact kind (bool/int/float/str/None/container).  Anything
+# unprovable declines the Numba candidate; Rust/CPython runs instead.
+
+_KIND_UNKNOWN = "unknown"
+
+
+def _arg_container(a):
+    """Container descriptor for an argument, or None for scalars."""
+    t = type(a)
+    if t is list:
+        return ("list", _homogeneous_kind(a) if a else None)
+    if t is dict:
+        kinds = _dict_kinds(a)
+        return ("dict", kinds[0], kinds[1]) if kinds else ("dict", None, None)
+    if t is tuple:
+        return ("tuple", _homogeneous_kind(a) if a else None)
+    if _is_ndarray(a):
+        kind = {"i": "int", "u": "int", "f": "float", "b": "bool",
+                "U": "str", "S": "str"}.get(a.dtype.kind, _KIND_UNKNOWN)
+        return ("ndarray", kind)
+    return None
+
+
+def _kind_guard(tree, params, args, globals_snapshot):
+    """Decline reason if type preservation cannot be proven, else None."""
+    aliases = _alias_map(tree, params)
+    scalar = {}       # name -> set of kinds
+    containers = {}   # name -> container descriptor
+
+    def add_kind(name, kind):
+        if kind is not None:
+            scalar.setdefault(name, set()).add(kind)
+
+    for name, a in zip(params, args):
+        if type(a) is str:
+            add_kind(name, "str")
+            containers[name] = ("str", "str")
+            continue
+        cont = _arg_container(a)
+        if cont is not None:
+            containers[name] = cont
+            add_kind(name, "container")
+        else:
+            add_kind(name, _scalar_kind(a) or
+                     ("bool" if type(a) is bool else _KIND_UNKNOWN))
+    for name, val in globals_snapshot.items():
+        add_kind(name, "bool" if type(val) is bool else
+                 "int" if type(val) is int else "float")
+
+    def join(kinds):
+        kinds = {k for k in kinds if k is not None}
+        if not kinds:
+            return _KIND_UNKNOWN
+        if len(kinds) == 1:
+            return kinds.pop()
+        if kinds <= {"int", "bool"}:
+            return "int"
+        return _KIND_UNKNOWN
+
+    def binop_kind(op, a, b):
+        if isinstance(op, ast.Div):
+            return "float" if a in ("int", "float", "bool") and \
+                b in ("int", "float", "bool") else _KIND_UNKNOWN
+        if isinstance(op, ast.Add) and a == "str" and b == "str":
+            return "str"
+        if isinstance(op, ast.Mod) and a == "str":
+            return "str"
+        if isinstance(op, ast.Mult) and {a, b} == {"str", "int"}:
+            return "str"
+        if a in ("int", "float", "bool") and b in ("int", "float", "bool"):
+            if isinstance(op, (ast.BitOr, ast.BitAnd, ast.BitXor,
+                               ast.LShift, ast.RShift)):
+                return "int"
+            return "float" if "float" in (a, b) else "int"
+        return _KIND_UNKNOWN
+
+    def expr_kind(node):
+        if isinstance(node, ast.Constant):
+            v = node.value
+            if type(v) is bool:
+                return "bool"
+            if type(v) is int:
+                return "int"
+            if type(v) is float:
+                return "float"
+            if type(v) is str:
+                return "str"
+            if v is None:
+                return "none"
+            return _KIND_UNKNOWN
+        if isinstance(node, ast.Name):
+            kinds = scalar.get(node.id)
+            if not kinds or len(kinds) != 1:
+                return _KIND_UNKNOWN
+            return next(iter(kinds))
+        if isinstance(node, ast.BinOp):
+            return binop_kind(node.op, expr_kind(node.left),
+                              expr_kind(node.right))
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                return "bool"
+            k = expr_kind(node.operand)
+            if isinstance(node.op, ast.Invert):
+                return "int"
+            return "int" if k == "bool" else k
+        if isinstance(node, ast.BoolOp):
+            return join([expr_kind(v) for v in node.values])
+        if isinstance(node, ast.Compare):
+            return "bool"
+        if isinstance(node, ast.IfExp):
+            return join([expr_kind(node.body), expr_kind(node.orelse)])
+        if isinstance(node, ast.Subscript):
+            base = node.value
+            if isinstance(base, ast.Name):
+                cont = containers.get(base.id)
+                if cont is not None:
+                    if cont[0] in ("list", "tuple", "ndarray", "str"):
+                        return cont[1] or _KIND_UNKNOWN
+                    if cont[0] == "dict":
+                        return cont[2] or _KIND_UNKNOWN
+            if isinstance(base, (ast.List, ast.Tuple)) and base.elts:
+                return join([expr_kind(e) for e in base.elts])
+            if isinstance(base, ast.Dict) and base.values:
+                return join([expr_kind(v) for v in base.values])
+            return _KIND_UNKNOWN
+        if isinstance(node, ast.Call):
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) else \
+                getattr(f, "attr", None)
+            base = f.value.id if isinstance(f, ast.Attribute) and \
+                isinstance(f.value, ast.Name) else None
+            if name in ("len", "ord"):
+                return "int"
+            if name == "int":
+                return "int"
+            if name == "float":
+                return "float"
+            if name == "bool":
+                return "bool"
+            if name == "abs" and node.args:
+                k = expr_kind(node.args[0])
+                return "int" if k == "bool" else k
+            if name in ("min", "max") and node.args:
+                return join([expr_kind(a) for a in node.args])
+            if name == "get" and base in containers and \
+                    containers[base][0] == "dict":
+                kinds = [containers[base][2] or _KIND_UNKNOWN]
+                if len(node.args) >= 2:
+                    kinds.append(expr_kind(node.args[1]))
+                else:
+                    kinds.append("none")
+                return join(kinds)
+            if name in ("startswith", "endswith"):
+                return "bool"
+            if base == "math":
+                return "int" if name in ("floor", "ceil", "trunc",
+                                         "gcd") else "float"
+            return _KIND_UNKNOWN
+        if isinstance(node, (ast.List, ast.Tuple, ast.Dict, ast.Set)):
+            return "container"
+        if isinstance(node, ast.JoinedStr):
+            return "str"
+        return _KIND_UNKNOWN
+
+    def container_of(node):
+        """Descriptor for an expression creating/holding a container."""
+        if isinstance(node, ast.Name):
+            return containers.get(node.id)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            kinds = {expr_kind(e) for e in node.elts}
+            elem = kinds.pop() if len(kinds) == 1 else None
+            return ("list" if isinstance(node, ast.List) else "tuple",
+                    elem)
+        if isinstance(node, ast.Dict):
+            kk = {expr_kind(k) for k in node.keys if k is not None}
+            vk = {expr_kind(v) for v in node.values}
+            return ("dict",
+                    kk.pop() if len(kk) == 1 else None,
+                    vk.pop() if len(vk) == 1 else None)
+        if isinstance(node, ast.Call):
+            f = node.func
+            base = f.value.id if isinstance(f, ast.Attribute) and \
+                isinstance(f.value, ast.Name) else None
+            if base in ("np", "numpy"):
+                return ("ndarray", "cast")
+        return None
+
+    def note_assignment(target, value_node, aug_op=None):
+        if isinstance(target, ast.Name):
+            if aug_op is not None:
+                cur = scalar.get(target.id, set())
+                cur_kind = next(iter(cur)) if len(cur) == 1 \
+                    else _KIND_UNKNOWN
+                result = binop_kind(aug_op, cur_kind,
+                                    expr_kind(value_node))
+                # Container augassign keeps the container kind.
+                if target.id not in containers:
+                    add_kind(target.id, result)
+                return
+            cont = container_of(value_node)
+            if cont is not None:
+                if target.id in containers and \
+                        containers[target.id] != cont:
+                    containers[target.id] = ("unknown", None)
+                else:
+                    containers[target.id] = cont
+                add_kind(target.id, "container")
+            else:
+                add_kind(target.id, expr_kind(value_node))
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value_node, (ast.Tuple, ast.List)) and \
+                    len(target.elts) == len(value_node.elts):
+                for t, v in zip(target.elts, value_node.elts):
+                    note_assignment(t, v)
+            else:
+                for t in target.elts:
+                    if isinstance(t, ast.Name):
+                        add_kind(t.id, _KIND_UNKNOWN)
+
+    # Flow-insensitive kind collection, iterated to a fixed point so
+    # locals defined from other locals resolve.
+    for _ in range(6):
+        before = {k: set(v) for k, v in scalar.items()}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    note_assignment(t, node.value)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                # Annotated empty dict: dict[int, int] = {}
+                ann = node.annotation
+                if isinstance(node.value, ast.Dict) and \
+                        not node.value.keys and \
+                        isinstance(ann, ast.Subscript) and \
+                        isinstance(ann.slice, ast.Tuple) and \
+                        len(ann.slice.elts) == 2 and \
+                        isinstance(node.target, ast.Name):
+                    names = [e.id if isinstance(e, ast.Name) else None
+                             for e in ann.slice.elts]
+                    if all(n in ("int", "float", "str") for n in names):
+                        containers[node.target.id] = \
+                            ("dict", names[0], names[1])
+                        add_kind(node.target.id, "container")
+                        continue
+                note_assignment(node.target, node.value)
+            elif isinstance(node, ast.AugAssign) and \
+                    isinstance(node.target, ast.Name):
+                note_assignment(node.target, node.value, aug_op=node.op)
+            elif isinstance(node, ast.For):
+                iter_kind = _KIND_UNKNOWN
+                it = node.iter
+                if isinstance(it, ast.Call) and \
+                        isinstance(it.func, ast.Name) and \
+                        it.func.id in ("range", "prange"):
+                    iter_kind = "int"
+                elif isinstance(it, ast.Name) and it.id in containers:
+                    cont = containers[it.id]
+                    iter_kind = cont[1] if cont[0] == "dict" else \
+                        cont[1] if len(cont) > 1 else _KIND_UNKNOWN
+                elif isinstance(it, ast.Call) and \
+                        isinstance(it.func, ast.Attribute) and \
+                        isinstance(it.func.value, ast.Name) and \
+                        it.func.value.id in containers:
+                    cont = containers[it.func.value.id]
+                    if cont[0] == "dict":
+                        iter_kind = {"keys": cont[1], "values": cont[2],
+                                     "items": "container"}.get(
+                                         it.func.attr, _KIND_UNKNOWN)
+                if isinstance(node.target, ast.Name):
+                    if iter_kind == "container":
+                        add_kind(node.target.id, "container")
+                    else:
+                        add_kind(node.target.id, iter_kind or _KIND_UNKNOWN)
+                elif isinstance(node.target, (ast.Tuple, ast.List)):
+                    elts = node.target.elts
+                    if isinstance(it, ast.Call) and \
+                            isinstance(it.func, ast.Name) and \
+                            it.func.id == "enumerate" and len(elts) == 2:
+                        if isinstance(elts[0], ast.Name):
+                            add_kind(elts[0].id, "int")
+                        inner = it.args[0] if it.args else None
+                        kind = _KIND_UNKNOWN
+                        if isinstance(inner, ast.Name) and \
+                                inner.id in containers:
+                            cont = containers[inner.id]
+                            kind = cont[1] if cont[0] != "dict" else cont[1]
+                        if isinstance(elts[1], ast.Name):
+                            add_kind(elts[1].id, kind or _KIND_UNKNOWN)
+                    elif isinstance(it, ast.Call) and \
+                            isinstance(it.func, ast.Attribute) and \
+                            it.func.attr == "items" and \
+                            isinstance(it.func.value, ast.Name) and \
+                            it.func.value.id in containers and \
+                            containers[it.func.value.id][0] == "dict" and \
+                            len(elts) == 2:
+                        cont = containers[it.func.value.id]
+                        if isinstance(elts[0], ast.Name):
+                            add_kind(elts[0].id, cont[1] or _KIND_UNKNOWN)
+                        if isinstance(elts[1], ast.Name):
+                            add_kind(elts[1].id, cont[2] or _KIND_UNKNOWN)
+                    else:
+                        for elt in elts:
+                            if isinstance(elt, ast.Name):
+                                add_kind(elt.id, _KIND_UNKNOWN)
+        if {k: set(v) for k, v in scalar.items()} == before:
+            break
+
+    # A variable holding two exact kinds across paths is unified by
+    # Numba to one of them; CPython keeps both.  Decline.
+    for name, kinds in scalar.items():
+        exact = kinds - {_KIND_UNKNOWN}
+        if len(exact) > 1:
+            return (f"numba engine declined: variable {name} changes "
+                    f"type ({'/'.join(sorted(exact))}); Numba would "
+                    "unify it")
+
+    # Returns must keep one exact kind on every path.
+    return_kinds = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Return) and node.value is not None:
+            if isinstance(node.value, ast.Name) and \
+                    node.value.id in containers and \
+                    containers[node.value.id][0] != "str":
+                return_kinds.add("container")
+            else:
+                return_kinds.add(expr_kind(node.value))
+    exact_returns = return_kinds - {_KIND_UNKNOWN}
+    if len(exact_returns) > 1 or \
+            (_KIND_UNKNOWN in return_kinds and exact_returns):
+        return ("numba engine declined: return type changes across "
+                "paths; Numba would unify it")
+
+    # Container stores must preserve element/key/value kinds exactly.
+    def store_reason(base_name, key_node, value_node, aug_op):
+        cont = containers.get(base_name)
+        if cont is None:
+            return (f"numba engine declined: store into {base_name} "
+                    "whose element type cannot be proven")
+        if cont[0] == "ndarray":
+            return None  # NumPy casting is identical in both engines
+        if cont[0] in ("tuple", "str"):
+            return (f"numba engine declined: store into immutable "
+                    f"{cont[0]} {base_name}")
+        if cont[0] == "list":
+            if expr_kind(key_node) not in ("int", "bool"):
+                return ("numba engine declined: list index type "
+                        "cannot be proven int")
+            elem = cont[1]
+            value_kind = expr_kind(value_node)
+            if aug_op is not None:
+                value_kind = binop_kind(aug_op, elem, value_kind)
+            if elem is None or value_kind != elem:
+                return ("numba engine declined: list element type "
+                        f"change ({elem} <- {value_kind}) cannot be "
+                        "preserved by Numba")
+            return None
+        if cont[0] == "dict":
+            if expr_kind(key_node) != cont[1]:
+                return ("numba engine declined: dict key type "
+                        f"change ({cont[1]} <- {expr_kind(key_node)}) "
+                        "cannot be preserved by Numba")
+            value_kind = expr_kind(value_node)
+            if aug_op is not None:
+                value_kind = binop_kind(aug_op, cont[2], value_kind)
+            if cont[2] is None or value_kind != cont[2]:
+                return ("numba engine declined: dict value type "
+                        f"change ({cont[2]} <- {value_kind}) cannot "
+                        "be preserved by Numba")
+            return None
+        return (f"numba engine declined: store into {base_name} "
+                "whose element type cannot be proven")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Subscript) and \
+                        isinstance(t.value, ast.Name):
+                    reason = store_reason(t.value.id, t.slice,
+                                          node.value, None)
+                    if reason:
+                        return reason
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            if isinstance(node.target, ast.Subscript) and \
+                    isinstance(node.target.value, ast.Name):
+                reason = store_reason(node.target.value.id,
+                                      node.target.slice, node.value, None)
+                if reason:
+                    return reason
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Subscript) and \
+                    isinstance(node.target.value, ast.Name):
+                reason = store_reason(node.target.value.id,
+                                      node.target.slice, node.value,
+                                      node.op)
+                if reason:
+                    return reason
+            elif isinstance(node.target, ast.Name):
+                idx = aliases.get(node.target.id,
+                                  params.index(node.target.id)
+                                  if node.target.id in params else None)
+                if idx is not None and type(args[idx]) in (list, dict):
+                    return ("numba engine declined: in-place "
+                            f"{type(args[idx]).__name__} augassign "
+                            "cannot be copied back transactionally")
+        elif isinstance(node, ast.Delete):
+            for t in node.targets:
+                if isinstance(t, ast.Subscript) and \
+                        isinstance(t.value, ast.Name):
+                    cont = containers.get(t.value.id)
+                    if cont is None or cont[0] in ("tuple", "str"):
+                        return ("numba engine declined: delete from "
+                                "immutable/unproven container")
+                    if cont[0] == "dict" and \
+                            expr_kind(t.slice) != cont[1]:
+                        return ("numba engine declined: dict delete "
+                                "key type cannot be proven")
+                    if cont[0] == "list" and \
+                            expr_kind(t.slice) not in ("int", "bool"):
+                        return ("numba engine declined: list delete "
+                                "index type cannot be proven int")
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1231,6 +1825,7 @@ class NumbaEngine:
         self._dispatchers = {}   # globals snapshot -> dispatcher
         self._verified = set()   # (spec key, globals snapshot)
         self._declined = {}      # spec key -> permanent reason
+        self._kind_cache = {}    # arg-kind signature -> guard verdict
 
     # -- keys / guards --------------------------------------------------
     def _globals_snapshot(self):
@@ -1265,7 +1860,8 @@ class NumbaEngine:
                 layout = ("C" if a.flags["C_CONTIGUOUS"] else
                           "F" if a.flags["F_CONTIGUOUS"] else "A")
                 parts.append(("ndarray", a.dtype.str, a.ndim, layout,
-                              tuple(s.bit_length() for s in a.shape)))
+                              tuple(s.bit_length() for s in a.shape),
+                              bool(a.flags["WRITEABLE"])))
             else:
                 parts.append((t.__name__,))
         return tuple(parts)
@@ -1358,6 +1954,63 @@ class NumbaEngine:
         if len({id(c) for c in containers}) != len(containers):
             return ("numba engine declined: same container passed twice "
                     "(aliasing)"), ()
+        # Distinct ndarray objects can share memory (views).  Copies
+        # would lose the aliasing relationship and copy-back would
+        # overwrite mutations made through the other view, so any
+        # pair that may share memory declines.  This also covers a
+        # returned parameter overlapping another argument.
+        arrays = [(i, a) for i, a in enumerate(args) if _is_ndarray(a)]
+        if arrays:
+            import numpy as np
+            for pos, (i, a) in enumerate(arrays):
+                if a.dtype.kind == "O":
+                    return ("numba engine declined: object-dtype "
+                            "ndarray semantics cannot be preserved"), ()
+                # Self-overlapping elements (stride 0 / sub-itemsize
+                # strides): a materialised copy cannot reproduce
+                # sequential aliased writes.
+                for dim, stride in zip(a.shape, a.strides):
+                    if dim > 1 and abs(stride) < a.itemsize:
+                        return ("numba engine declined: ndarray "
+                                "elements overlap themselves "
+                                "(strided aliasing)"), ()
+                if not a.flags["WRITEABLE"] and \
+                        i in self._analysis.mutates_params:
+                    return ("numba engine declined: function mutates "
+                            "a read-only ndarray; fallback raises "
+                            "the genuine ValueError"), ()
+                for _j, b in arrays[pos + 1:]:
+                    if np.may_share_memory(a, b):
+                        return ("numba engine declined: ndarray "
+                                "arguments may share memory "
+                                "(overlapping views)"), ()
+        # Type preservation: element/variable/return kinds.  The
+        # verdict depends only on argument kinds, so cache it --
+        # the AST walk must not tax every call.
+        def signature_part(a):
+            # Cheap first-element kinds: a mixed container declines
+            # at conversion regardless of the cached kind verdict.
+            if type(a) is list:
+                return ("list", _scalar_kind(a[0]) if a else None)
+            if type(a) is tuple:
+                return ("tuple", _scalar_kind(a[0]) if a else None)
+            if type(a) is dict:
+                if not a:
+                    return ("dict", None, None)
+                k, v = next(iter(a.items()))
+                return ("dict", _scalar_kind(k), _scalar_kind(v))
+            if _is_ndarray(a):
+                return _arg_container(a)
+            return ("scalar", type(a).__name__)
+
+        signature = tuple(signature_part(a) for a in args) + \
+            (tuple((n, type(v).__name__) for n, v in snap),)
+        if signature not in self._kind_cache:
+            self._kind_cache[signature] = _kind_guard(
+                self._tree, self._params, args, dict(snap))
+        reason = self._kind_cache[signature]
+        if reason:
+            return reason, ()
         # Integer overflow interval analysis on actual values.
         iv = _Interval(self._tree, self._params, args, dict(snap))
         if not iv.run():
@@ -1389,24 +2042,46 @@ class NumbaEngine:
         return _plain_result(result)
 
     def _copy_back(self, args, converted):
+        """Copy mutations back exactly once; decline reason or None.
+
+        Preflight first: if any read-only ndarray actually changed
+        (a mutation path the static screen could not see), decline
+        before touching any original, so the CPython fallback
+        applies the function -- including its genuine ValueError --
+        exactly once.  A read-only array that was only read needs
+        no copy-back at all.
+        """
         for a, c in zip(args, converted):
+            if _is_ndarray(a) and _is_ndarray(c) and \
+                    not a.flags["WRITEABLE"] and \
+                    not _values_match(a, c):
+                return ("numba engine declined: function mutates a "
+                        "read-only ndarray; fallback raises the "
+                        "genuine ValueError")
+        for i, (a, c) in enumerate(zip(args, converted)):
+            if i not in self._analysis.mutates_params:
+                # The function cannot mutate this parameter (directly
+                # or through an alias): no copy-back needed, which
+                # also keeps read-only arrays and large read-only
+                # lists free of pointless copying.
+                continue
             if type(a) is list and _is_ndarray(c):
                 a[:] = c.tolist()
             elif type(a) is list and _is_typed_list(c):
                 a[:] = list(c)
             elif type(a) is dict and _is_typed_dict(c):
-                # Preserve caller identity and key order: surviving
-                # keys keep original order, new keys append in the
-                # converted dict's order.
+                # Preserve caller identity and the converted dict's
+                # actual insertion order: delete+reinsert moves a
+                # key to the end in CPython, and the typed Dict
+                # records exactly that order.
                 new = dict(c)
-                merged = {k: new[k] for k in a if k in new}
-                for k, v in new.items():
-                    if k not in merged:
-                        merged[k] = v
                 a.clear()
-                a.update(merged)
+                a.update(new)
             elif _is_ndarray(a) and _is_ndarray(c):
-                a[:] = c
+                if a.flags["WRITEABLE"]:
+                    a[:] = c
+                # Read-only and unchanged (preflight): nothing to do.
+        return None
 
     def _mutated_match(self, expected_args, converted):
         for exp, c in zip(expected_args, converted):
@@ -1461,7 +2136,9 @@ class NumbaEngine:
                 self._declined[key] = verdict
                 return False, verdict
             self._verified.add(vkey)
-        self._copy_back(args, converted)
+        decline = self._copy_back(args, converted)
+        if decline:
+            return False, decline
         return True, self._map_result(result, args, converted)
 
     def _verify(self, dispatcher, args, converted, result, py_func,

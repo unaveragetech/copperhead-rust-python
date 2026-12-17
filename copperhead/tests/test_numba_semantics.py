@@ -396,3 +396,198 @@ def test_local_dict_counter_and_local_string():
     g = cp.jit(string_checksum, engine="numba", warn=False)
     assert g(10000) == string_checksum(10000)
     assert g.numba_calls == 1
+
+
+# -- 1.3.4: container semantics ----------------------------------------
+# Review reproducers: overlapping ndarray views, read-only arrays,
+# dict delete+reinsert key order, float stored into an int list.
+# Same-class audits: conditional type changes after a verified
+# specialisation, alias mutation, type-unifying returns/locals,
+# self-overlapping strides.  Declining Numba is acceptable;
+# silently wrong type/value/order is not.
+
+def _inc_view(a, b):
+    a[0] += 1
+    return b[0]
+
+
+@needs_numba
+@pytest.mark.parametrize("engine", ENGINES)
+def test_overlapping_ndarray_views(engine):
+    np = pytest.importorskip("numpy")
+    f = cp.jit(_inc_view, engine=engine, warn=False)
+    # Establish a valid native specialisation on disjoint arrays.
+    assert f(np.array([1]), np.array([1])) == 1
+    a = np.array([1])
+    b = a.view()
+    assert f(a, b) == 2
+    assert a.tolist() == [2]
+    # Overlapping slices of one buffer decline too.
+    base = np.array([1, 2, 3])
+    assert f(base[:2], base[1:3]) == 2
+    assert base.tolist() == [2, 2, 3]
+    # Disjoint slices still work exactly.
+    base = np.array([1, 2, 3, 4])
+    assert f(base[:2], base[2:]) == 3
+    assert base.tolist() == [2, 2, 3, 4]
+
+
+@needs_numba
+@pytest.mark.parametrize("engine", ENGINES)
+def test_readonly_ndarray_read_and_mutate(engine):
+    np = pytest.importorskip("numpy")
+
+    def read_first(a):
+        return a[0]
+    f = cp.jit(read_first, engine=engine, warn=False)
+    ro = np.array([7])
+    ro.flags.writeable = False
+    assert f(ro) == 7
+    if engine == "numba":
+        assert f.numba_calls == 1  # read-only read still native
+
+    def mut(a):
+        a[0] += 1
+        return a[0]
+    g = cp.jit(mut, engine=engine, warn=False)
+    assert g(np.array([1])) == 2  # warm the specialisation
+    ro2 = np.array([7])
+    ro2.flags.writeable = False
+    with pytest.raises(ValueError):
+        g(ro2)
+    assert ro2.tolist() == [7]  # untouched, applied zero times
+
+
+@needs_numba
+@pytest.mark.parametrize("engine", ENGINES)
+def test_dict_delete_reinsert_key_order(engine):
+    def reinsert(d):
+        del d[1]
+        d[1] = 10
+        return d[2]
+    f = cp.jit(reinsert, engine=engine, warn=False)
+    d = {1: 1, 2: 2}
+    assert f(d) == 2
+    assert list(d) == [2, 1]
+    assert d == {2: 2, 1: 10}
+    if engine == "numba":
+        assert f.numba_calls == 1
+
+
+@needs_numba
+@pytest.mark.parametrize("engine", ENGINES)
+def test_float_into_int_list_keeps_type(engine):
+    def set_float(v):
+        v[0] = 2.0
+        return v[0]
+    f = cp.jit(set_float, engine=engine, warn=False)
+    v = [1]
+    r = f(v)
+    assert r == 2.0 and type(r) is float
+    assert v == [2.0] and type(v[0]) is float
+
+    def set_maybe(v, flag):
+        if flag:
+            v[0] = 2.0
+        return v[0]
+    g = cp.jit(set_maybe, engine=engine, warn=False)
+    v = [1]
+    assert g(v, False) == 1 and type(v[0]) is int
+    v = [1]
+    r = g(v, True)  # type change after a verified specialisation
+    assert r == 2.0 and type(r) is float
+    assert v == [2.0] and type(v[0]) is float
+
+
+@needs_numba
+def test_container_type_change_same_class():
+    # Int into a float list, bool into an int list, float dict value,
+    # alias mutation, local list: exact types via decline/fallback.
+    def set_int(v):
+        v[0] = 2
+        return v[0]
+    f = cp.jit(set_int, engine="numba", warn=False)
+    v = [1.5]
+    r = f(v)
+    assert type(r) is int and type(v[0]) is int
+
+    def set_bool(v):
+        v[0] = True
+        return v[0]
+    g = cp.jit(set_bool, engine="numba", warn=False)
+    v = [1]
+    r = g(v)
+    assert r is True and v[0] is True
+
+    def alias_set(v):
+        b = v
+        b[0] = 2.0
+        return b[0]
+    h = cp.jit(alias_set, engine="numba", warn=False)
+    v = [1]
+    r = h(v)
+    assert type(r) is float and type(v[0]) is float
+
+    def local_list(flag):
+        v = [1]
+        if flag:
+            v[0] = 2.0
+        return v
+    k = cp.jit(local_list, engine="numba", warn=False)
+    assert k(False) == [1]
+    out = k(True)
+    assert out == [2.0] and type(out[0]) is float
+
+
+@needs_numba
+def test_type_unifying_return_and_local():
+    def ret_maybe(flag):
+        if flag:
+            return 2.0
+        return 2
+    f = cp.jit(ret_maybe, engine="numba", warn=False)
+    assert type(f(False)) is int
+    assert type(f(True)) is float
+
+    def local_maybe(flag):
+        x = 2
+        if flag:
+            x = 2.0
+        return x
+    g = cp.jit(local_maybe, engine="numba", warn=False)
+    assert type(g(False)) is int
+    assert type(g(True)) is float
+
+
+@needs_numba
+def test_self_overlapping_strided_array():
+    np = pytest.importorskip("numpy")
+    from numpy.lib.stride_tricks import as_strided
+
+    def bump(a):
+        a[0] += 1
+        return a[0]
+    f = cp.jit(bump, engine="numba", warn=False)
+    assert f(np.array([1])) == 2  # warm
+    base = np.array([1, 2])
+    ov = as_strided(base, shape=(3,), strides=(0,))
+    assert f(ov) == 2
+    assert base.tolist() == [2, 2]
+    assert ov.tolist() == [2, 2, 2]
+    # Ordinary strided view mutation still copies back through.
+    base = np.arange(6)
+    assert f(base[::2]) == 1
+    assert base.tolist() == [1, 1, 2, 3, 4, 5]
+
+
+@needs_numba
+def test_values_match_strict_types():
+    from copperhead.numba_backend import _values_match
+    assert _values_match(2, 2)
+    assert not _values_match(2, 2.0)
+    assert not _values_match(2.0, 2)
+    assert not _values_match(True, 1)
+    assert not _values_match([2.0], [2])
+    assert not _values_match({1: 2}, {1.0: 2})
+    assert not _values_match({1: 2, 2: 3}, {2: 3, 1: 2})
+    assert _values_match({2: 3, 1: 2}, {2: 3, 1: 2})
