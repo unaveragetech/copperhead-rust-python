@@ -33,9 +33,33 @@ collatz_total(300_000)       # 1st call: compiles (~1 s, cached on disk). Every 
 
 ## 📈 Growth
 
+![Copperhead](docs/copperhead-hero.webp)
+
+![Growth animation](docs/growth-animation.gif)
+
 ![Copperhead growth chart](docs/growth-chart.png)
 
-23 releases in two days (1.0.0 → 1.3.13), bundled suite 212 → 540 tests, independent verification accumulating to 816 prior-harness checks — every release proven against every earlier finding.
+### Two days, twenty-three releases, and a goal I'm still not sure of
+
+I'm Jesse. I build things, mostly by arguing with them until they work. Copperhead started as a simple enough idea — take a Python function, compile it to Rust, go fast — and for the first day that's honestly all it was. It worked, too. N-body 62×, Monte Carlo 60×, the kind of numbers that make you grin at your screen at 1am.
+
+Then I did something either very smart or very stupid: I handed the whole thing to an accredited external expert and asked them to break it.
+
+![The loop](docs/loop-illustration.webp)
+
+Not review it. Break it. Every release, I'd ship the full bundle — wheel, tests, benchmarks, a manifest with hashes so nothing could be quietly swapped — and back would come a breakdown. Not opinions. Counts. "538 of 538 passed. Also, here's a function where your compiler returns the wrong object." Minimal reproducers, root causes, the works. And every round, the expert reran every previous round's tests unchanged, so I couldn't fix one thing by quietly breaking another. The regression pile grew from 72 checks to 816, and by the end all of them passed, every time.
+
+What was the goal? Honestly, I'm still not sure. Faster Python? Sure, and we got that — string checksum ended up around 70–87× CPython and roughly 10× Numba, which still surprises me. But somewhere around release fifteen the goal quietly changed. It stopped being "compile Python to Rust" and became "never, ever return a wrong answer." Exact semantics or a loud decline. Mutations that survive the trip. Warnings that fire exactly once. Objects that are the *same object* when Python says they should be, down to the sign of a zero and the payload of a NaN. Nobody sane optimizes for that. We did it anyway, because the expert kept finding the places where we hadn't, and each time the fix wasn't a patch — it was new infrastructure. A unified numeric type system. A trust boundary that never executes your code to decide if it's safe. Alias analysis. An outcome verifier. A tournament where Python, Rust, and Numba compete per function and the fastest *correct* one wins — including, sometimes, plain Python, which beat us honestly on dot products and still does.
+
+Twenty-three releases in two days. The test suite went from 212 to 540, and every one of those tests exists because something, somewhere, was wrong first. That's the chart above. It looks like growth. It felt like being chased.
+
+Would I do it again? The loop — build, ship, get broken by someone smarter than my test suite, fix the class not the instance — is the most efficient correctness engine I've ever run. A full cycle took twenty to forty minutes. But it has diminishing returns, and we found them: the last findings were about object identity in corners most programs will never visit. At some point you have to decide the snake is long enough.
+
+Copperhead is, for now, done at 1.3.13. What's left is written down plainly in the docs — no dtype-aware lowering yet, tournament startup that takes seconds on big workloads, a hybrid mode that isn't yet what the name promises. If I come back to it, that's where it starts. And maybe, eventually, a fork of llama.cpp baked in and optimized the same way: handed to an expert, broken properly, fixed honestly.
+
+I never did figure out the goal. But the thing works, it never lies about what it can't do, and the chart is real. That'll do.
+
+— Jesse, with thanks to the accredited external expert who broke it eleven times
 
 ## ⚡ Benchmarks
 
