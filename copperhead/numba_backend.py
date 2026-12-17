@@ -1445,8 +1445,17 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
             return NumericType.python_bool()
         if isinstance(node, ast.IfExp):
             expr_type(node.test)
-            return join_types([expr_type(node.body),
-                               expr_type(node.orelse)])
+            bt, ot = expr_type(node.body), expr_type(node.orelse)
+            if bt is not None and ot is not None and bt != ot and \
+                    (bt.is_numpy or ot.is_numpy):
+                # Selection, not promotion: CPython returns one of
+                # the operands with its exact type (the first on a
+                # tie for min/max); a unified native type would
+                # silently change it on some paths.
+                reason("numba engine declined: mixed-type selection "
+                       "return type cannot be preserved")
+                return None
+            return join_types([bt, ot])
         if isinstance(node, ast.Call):
             return call_type(node)
         if isinstance(node, ast.Attribute):
@@ -1488,12 +1497,21 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
                             node.args[0].id in containers:
                         return containers[node.args[0].id][1]
                     return arg_types[0] if arg_types else None
-                result = arg_types[0] if arg_types else None
-                for t in arg_types[1:]:
-                    if result is None or t is None:
-                        return None
-                    result = result.promote(t)
-                return result
+                # min/max select an operand; they do not promote.
+                # CPython returns the winning operand with its exact
+                # type, and the first operand on a tie, so mixed
+                # exact types (int8 vs int64, NumPy vs Python) have
+                # a value-dependent return type a unified native
+                # result cannot reproduce.  Decline mixed selection;
+                # homogeneous selection keeps the operand type.
+                if not arg_types or any(t is None for t in arg_types):
+                    return None
+                if any(t != arg_types[0] for t in arg_types[1:]):
+                    reason("numba engine declined: mixed-dtype "
+                           f"{name}() selection return type cannot "
+                           "be preserved")
+                    return None
+                return arg_types[0]
             return None
         if isinstance(f, ast.Attribute):
             base = f.value.id if isinstance(f.value, ast.Name) else None
@@ -1529,7 +1547,14 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
                     f.value.id in containers:
                 elem = containers[f.value.id][1]
                 if len(node.args) >= 2:
-                    return join_types([elem, expr_type(node.args[1])])
+                    dt = expr_type(node.args[1])
+                    if elem is not None and dt is not None and \
+                            elem != dt and (elem.is_numpy or dt.is_numpy):
+                        reason("numba engine declined: mixed-type "
+                               "dict.get() selection return type "
+                               "cannot be preserved")
+                        return None
+                    return join_types([elem, dt])
                 return elem
             for a in node.args:
                 expr_type(a)
@@ -1710,7 +1735,7 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
     checking[0] = True
     for node in ast.walk(tree):
         if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Compare,
-                             ast.Call)):
+                             ast.Call, ast.IfExp)):
             expr_type(node)
         elif isinstance(node, ast.AugAssign):
             if isinstance(node.target, ast.Name):
@@ -2705,6 +2730,391 @@ class _Interval:
 
 
 # ---------------------------------------------------------------------------
+# Layout proof + float-warning guard
+# ---------------------------------------------------------------------------
+
+def _layout_provably_disjoint(a):
+    """True if no two elements of ndarray ``a`` share memory.
+
+    Sufficient condition: sort dimensions by |stride| ascending;
+    each dimension's |stride| must clear the whole span covered by
+    all previous dimensions plus one element.  C/F-contiguous,
+    transposed and regularly sliced arrays pass; a multidimensional
+    self-overlapping view (``as_strided`` with strides (8, 8) on a
+    2x2 int64 array, where a[0,1] and a[1,0] are the same cell)
+    fails, as do broadcast (stride 0) dimensions.  Anything this
+    cannot prove is treated as overlapping.
+    """
+    dims = sorted((abs(s), n) for n, s in zip(a.shape, a.strides)
+                  if n > 1)
+    span = 0
+    for stride, n in dims:
+        if stride < span + a.itemsize:
+            return False
+        span += (n - 1) * stride
+    return True
+
+
+def _float_warning_guard(tree, params, args, globals_snapshot):
+    """Decline reason if native float ops could swallow a warning.
+
+    NumPy scalar/array float arithmetic reports overflow, divide by
+    zero, invalid operations and underflow through the errstate
+    policy: 'warn' emits RuntimeWarning (which warning filters may
+    turn into an error), 'call'/'print'/'log' have side effects,
+    'raise' raises FloatingPointError.  Numba computes silently.
+    When the effective policy for a category is observable, a
+    NumPy-typed float operation may run natively only if float
+    interval bounds over the actual arguments prove no FP
+    exception can occur; otherwise decline so the CPython fallback
+    reproduces the warning/exception exactly once.  Pure Python
+    float arithmetic has no RuntimeWarning semantics and is not
+    gated here.
+    """
+    if tree is None:
+        return None
+    has_np_float = any(
+        (_is_ndarray(a) and a.dtype.kind == "f") or
+        (_is_numpy_scalar(a) and a.dtype.kind == "f")
+        for a in args)
+    has_np_cast = any(
+        isinstance(n, ast.Attribute) and n.attr in
+        ("float64", "float32", "float16")
+        and isinstance(n.value, ast.Name)
+        and n.value.id in ("np", "numpy")
+        for n in ast.walk(tree))
+    if not has_np_float and not has_np_cast:
+        return None
+    try:
+        import numpy as np
+        err = np.geterr()
+    except Exception:
+        return None
+    import warnings as _warnings
+    # Effective observability per category.  'warn' is observable
+    # unless the warnings filter ignores RuntimeWarning; a filter
+    # of 'error' makes it an exception, still observable.
+    warn_observable = True
+    for action, _msg, category, _mod, _line in _warnings.filters:
+        try:
+            if issubclass(RuntimeWarning, category):
+                warn_observable = action != "ignore"
+                break
+        except Exception:
+            continue
+    active = set()
+    for cat in ("over", "divide", "invalid", "under"):
+        policy = err.get(cat, "ignore")
+        if policy == "raise" or policy in ("call", "print", "log") or \
+                (policy == "warn" and warn_observable):
+            active.add(cat)
+    if not active:
+        return None
+
+    INF = float("inf")
+    # Float interval bounds (lo, hi); None = unknown/unbounded.
+    def arg_bounds(a):
+        if type(a) in (int, float, bool):
+            v = float(a)
+            return (v, v) if v == v and abs(v) != INF else None
+        if _is_numpy_scalar(a):
+            v = float(a.item())
+            return (v, v) if v == v and abs(v) != INF else None
+        if _is_ndarray(a) and a.dtype.kind in "fiu":
+            if not a.size:
+                return (0.0, 0.0)
+            lo, hi = float(a.min()), float(a.max())
+            return (lo, hi) if lo == lo and hi == hi and \
+                abs(lo) != INF and abs(hi) != INF else None
+        if type(a) in (list, tuple) and a and \
+                set(map(type, a)) <= {int, float}:
+            lo, hi = float(min(a)), float(max(a))
+            return (lo, hi) if abs(lo) != INF and abs(hi) != INF \
+                else None
+        if type(a) is dict and a and \
+                set(map(type, a.values())) <= {int, float}:
+            vals = list(a.values())
+            return (float(min(vals)), float(max(vals)))
+        return None
+
+    env = {}
+    for name, a in zip(params, args):
+        env[name] = arg_bounds(a)
+    for name, v in (globals_snapshot or {}).items():
+        if type(v) in (int, float):
+            env[name] = (float(v), float(v))
+
+    def mul_bounds(x, y):
+        if x is None or y is None:
+            return None
+        vals = [x[0] * y[0], x[0] * y[1], x[1] * y[0], x[1] * y[1]]
+        if any(v != v or abs(v) == INF for v in vals):
+            return None
+        return (min(vals), max(vals))
+
+    def bounds(node, depth=0):
+        if depth > 40:
+            return None
+        if isinstance(node, ast.Constant) and \
+                type(node.value) in (int, float):
+            v = float(node.value)
+            return (v, v)
+        if isinstance(node, ast.Name):
+            return env.get(node.id)
+        if isinstance(node, ast.Subscript):
+            # Element of a container argument: container bounds.
+            root = node.value
+            while isinstance(root, ast.Subscript):
+                root = root.value
+            if isinstance(root, ast.Name):
+                return env.get(root.id)
+            return None
+        if isinstance(node, ast.UnaryOp) and \
+                isinstance(node.op, (ast.USub, ast.UAdd)):
+            b = bounds(node.operand, depth + 1)
+            return (-b[1], -b[0]) if b else None
+        if isinstance(node, ast.BinOp):
+            x = bounds(node.left, depth + 1)
+            y = bounds(node.right, depth + 1)
+            if x is None or y is None:
+                return None
+            if isinstance(node.op, ast.Add):
+                return (x[0] + y[0], x[1] + y[1])
+            if isinstance(node.op, ast.Sub):
+                return (x[0] - y[1], x[1] - y[0])
+            if isinstance(node.op, ast.Mult):
+                return mul_bounds(x, y)
+            if isinstance(node.op, ast.Div):
+                if y[0] <= 0 <= y[1]:
+                    return None
+                return mul_bounds(x, (1.0 / y[1], 1.0 / y[0])
+                                  if y[0] > 0 else
+                                  (1.0 / y[1], 1.0 / y[0]))
+            if isinstance(node.op, ast.Pow):
+                if y[0] == y[1] and y[0] in (2.0, 3.0):
+                    return mul_bounds(x, x) if y[0] == 2.0 else \
+                        mul_bounds(mul_bounds(x, x), x)
+                return None
+            if isinstance(node.op, (ast.Mod, ast.FloorDiv)):
+                if y[0] <= 0 <= y[1]:
+                    return None
+                m = max(abs(y[0]), abs(y[1]))
+                return (-m, m)
+            return None
+        if isinstance(node, ast.Call) and \
+                isinstance(node.func, ast.Name):
+            name = node.func.id
+            if name == "abs" and node.args:
+                b = bounds(node.args[0], depth + 1)
+                if b is None:
+                    return None
+                return (0.0, max(abs(b[0]), abs(b[1]))) if \
+                    b[0] <= 0 <= b[1] else \
+                    (min(abs(b[0]), abs(b[1])),
+                     max(abs(b[0]), abs(b[1])))
+            if name in ("min", "max") and len(node.args) > 1:
+                bs = [bounds(a, depth + 1) for a in node.args]
+                if any(b is None for b in bs):
+                    return None
+                if name == "min":
+                    return (min(b[0] for b in bs),
+                            min(b[1] for b in bs))
+                return (max(b[0] for b in bs),
+                        max(b[1] for b in bs))
+            if name in ("float", "int") and node.args:
+                return bounds(node.args[0], depth + 1)
+            if name == "len":
+                return (0.0, 1e9)
+            return None
+        if isinstance(node, ast.IfExp):
+            x = bounds(node.body, depth + 1)
+            y = bounds(node.orelse, depth + 1)
+            if x is None or y is None:
+                return None
+            return (min(x[0], y[0]), max(x[1], y[1]))
+        return None
+
+    # Variable bounds to a fixed point; loop accumulators widen by
+    # trip count when known, else become unknown.
+    lengths = {name: (len(a) if type(a) in (list, tuple, dict, str)
+                      or _is_ndarray(a) else None)
+               for name, a in zip(params, args)}
+
+    def trips(node):
+        it = node.iter
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
+                and it.func.id in ("range", "prange"):
+            if len(it.args) == 1:
+                a0 = it.args[0]
+                if isinstance(a0, ast.Constant) and \
+                        type(a0.value) is int:
+                    return max(0, a0.value)
+                if isinstance(a0, ast.Call) and \
+                        isinstance(a0.func, ast.Name) and \
+                        a0.func.id == "len" and a0.args and \
+                        isinstance(a0.args[0], ast.Name):
+                    return lengths.get(a0.args[0].id)
+            if len(it.args) >= 2 and all(
+                    isinstance(a, ast.Constant) and
+                    type(a.value) is int for a in it.args[:2]):
+                return max(0, it.args[1].value - it.args[0].value)
+            return None
+        if isinstance(it, ast.Name):
+            return lengths.get(it.id)
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
+                and it.func.id in ("enumerate", "zip") and it.args:
+            inner = it.args[0]
+            return lengths.get(inner.id) if \
+                isinstance(inner, ast.Name) else None
+        return None
+
+    loop_mult = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.For, ast.While)):
+            t = trips(node) if isinstance(node, ast.For) else None
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.AugAssign) and \
+                        isinstance(sub.target, ast.Name):
+                    cur = loop_mult.get(sub.target.id, 1)
+                    loop_mult[sub.target.id] = \
+                        None if t is None or cur is None else cur * t
+    initial = {}
+    for _ in range(6):
+        changed = False
+        for node in ast.walk(tree):
+            targets = []
+            if isinstance(node, ast.Assign):
+                targets = [t.id for t in node.targets
+                           if isinstance(t, ast.Name)]
+                value = bounds(node.value)
+            elif isinstance(node, ast.AugAssign) and \
+                    isinstance(node.target, ast.Name):
+                targets = [node.target.id]
+                step = bounds(node.value)
+                cur = initial.get(node.target.id,
+                                  env.get(node.target.id))
+                mult = loop_mult.get(node.target.id, 1)
+                if step is None or cur is None or mult is None:
+                    value = None
+                elif isinstance(node.op, ast.Add):
+                    lo = cur[0] + mult * min(step[0], 0.0) + \
+                        (step[0] if step[0] > 0 else 0.0)
+                    hi = cur[1] + mult * max(step[1], 0.0) + \
+                        (step[1] if step[1] < 0 else 0.0)
+                    # First iteration is included in mult trips;
+                    # the expression above over-approximates safely
+                    # for the common accumulator shape.
+                    value = (min(cur[0], lo), max(cur[1], hi))
+                elif isinstance(node.op, ast.Sub):
+                    value = (cur[0] - mult * max(step[1], 0.0),
+                             cur[1] - mult * min(step[0], 0.0))
+                elif isinstance(node.op, ast.Mult):
+                    value = mul_bounds(cur, step) if mult == 1 else None
+                else:
+                    value = None
+            elif isinstance(node, ast.For) and \
+                    isinstance(node.target, ast.Name):
+                targets = [node.target.id]
+                root = node.iter
+                value = env.get(root.id) if isinstance(root, ast.Name) \
+                    else (0.0, float(trips(node) or 0)) \
+                    if trips(node) is not None else None
+            else:
+                continue
+            if isinstance(node, ast.Assign):
+                for name in targets:
+                    if value is not None:
+                        old_i = initial.get(name)
+                        initial[name] = value if old_i is None else (
+                            min(old_i[0], value[0]),
+                            max(old_i[1], value[1]))
+            for name in targets:
+                old = env.get(name, "unset")
+                if old == "unset":
+                    env[name] = value
+                    changed = True
+                elif old is not None and value is not None:
+                    joined = (min(old[0], value[0]),
+                              max(old[1], value[1]))
+                    if joined != old:
+                        # Widening beyond the initial bound more
+                        # than once means growth we cannot bound.
+                        env[name] = joined
+                        changed = True
+                elif old is not None and value is None and \
+                        name not in params:
+                    env[name] = None
+                    changed = True
+        if not changed:
+            break
+    else:
+        # No fixed point: bounds still growing, treat assigned
+        # variables as unknown rather than trusting a partial bound.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and t.id not in params:
+                        env[t.id] = None
+
+    LIMIT = 1e308
+    for node in ast.walk(tree):
+        op = None
+        left = right = None
+        if isinstance(node, ast.BinOp) and isinstance(
+                node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div,
+                          ast.FloorDiv, ast.Mod, ast.Pow)):
+            op, left, right = node.op, node.left, node.right
+        elif isinstance(node, ast.AugAssign) and isinstance(
+                node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div,
+                          ast.FloorDiv, ast.Mod, ast.Pow)):
+            op, left, right = node.op, node.target, node.value
+        elif isinstance(node, ast.Call) and \
+                isinstance(node.func, ast.Attribute) and \
+                isinstance(node.func.value, ast.Name) and \
+                node.func.value.id in ("math", "np", "numpy"):
+            # Transcendentals can raise invalid/overflow warnings
+            # on NumPy scalars; not proven here.
+            return ("numba engine declined: float warning semantics "
+                    f"({sorted(active)[0]} policy) cannot be "
+                    "preserved for this operation")
+        else:
+            continue
+        x, y = bounds(left), bounds(right)
+        result = bounds(ast.BinOp(left=left, op=op, right=right))
+        if isinstance(op, (ast.Div, ast.FloorDiv, ast.Mod)) and \
+                "divide" in active:
+            if y is None or y[0] <= 0 <= y[1]:
+                return ("numba engine declined: float divide-by-zero "
+                        "warning semantics cannot be preserved")
+        if "invalid" in active:
+            if x is None or y is None:
+                return ("numba engine declined: float invalid-"
+                        "operation warning semantics cannot be "
+                        "preserved")
+            if isinstance(op, ast.Pow) and x[0] < 0 and \
+                    not (y[0] == y[1] and y[0] == int(y[0])):
+                return ("numba engine declined: float invalid-"
+                        "operation warning semantics cannot be "
+                        "preserved")
+        if "over" in active:
+            if result is None or max(abs(result[0]),
+                                     abs(result[1])) > LIMIT:
+                return ("numba engine declined: float overflow "
+                        "warning semantics cannot be preserved")
+        if "under" in active and isinstance(
+                op, (ast.Mult, ast.Div, ast.Pow)):
+            exact_zero = (x is not None and x == (0.0, 0.0)) or \
+                (y is not None and y == (0.0, 0.0)
+                 and isinstance(op, ast.Mult))
+            if not exact_zero and (result is None or
+                                   min(abs(result[0]),
+                                       abs(result[1])) < 1e-300):
+                return ("numba engine declined: float underflow "
+                        "warning semantics cannot be preserved")
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Engine
 # ---------------------------------------------------------------------------
 
@@ -2897,6 +3307,13 @@ class NumbaEngine:
                 return ("numba engine declined: numpy errstate "
                         f"{raised[0]}='raise' semantics cannot be "
                         "preserved"), (), None
+            # warn/call/print/log policies are observable too:
+            # native float ops must be proven exception-free for
+            # these arguments or decline (see _float_warning_guard).
+            fw = _float_warning_guard(
+                self._tree, self._params, args, dict(snap))
+            if fw:
+                return fw, (), None
         containers = [a for a in args
                       if type(a) in (list, dict) or _is_ndarray(a)]
         if len({id(c) for c in containers}) != len(containers):
@@ -2922,6 +3339,16 @@ class NumbaEngine:
                         return ("numba engine declined: ndarray "
                                 "elements overlap themselves "
                                 "(strided aliasing)"), (), None
+                # Multidimensional self-overlap: strides (8, 8) on
+                # a 2x2 int64 view make a[0,1] and a[1,0] the same
+                # cell.  A materialised copy cannot reproduce
+                # sequential aliased writes, so a mutated parameter
+                # needs a provably disjoint layout.
+                if i in self._analysis.mutates_params and \
+                        not _layout_provably_disjoint(a):
+                    return ("numba engine declined: ndarray layout "
+                            "cannot be proven non-overlapping "
+                            "(self-overlapping strided view)"), (), None
                 if not a.flags["WRITEABLE"] and \
                         i in self._analysis.mutates_params:
                     return ("numba engine declined: function mutates "

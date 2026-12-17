@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.3.7 — 2026-12-16
+
+### Fixed
+- **Mixed-dtype min/max selection** (independent-review
+  reproducers). `min`/`max` select an operand; they do not promote.
+  The dtype guard modelled them as promotion, so after a first call
+  whose winner matched the promoted type, later calls returned the
+  promoted dtype instead of the winning operand's exact type (tie:
+  first operand). Mixed exact-type selection (including ternary and
+  `dict.get` defaults) now declines the Numba candidate;
+  homogeneous selection keeps the operand type.
+- **Multidimensional self-overlapping arrays.** An `as_strided`
+  view with strides (8, 8) on a 2x2 int64 array makes `a[0,1]` and
+  `a[1,0]` the same cell; the old stride check only caught
+  sub-itemsize strides, so native mutation on a materialised copy
+  silently diverged. A mutated ndarray parameter now needs a
+  provably disjoint layout (sorted-stride span proof; contiguous,
+  transposed and regularly sliced arrays pass), else it declines.
+- **Float warning semantics.** Under an observable errstate policy
+  (`warn` -- including warning-as-error filters -- `call`, `print`,
+  `log`, `raise`), NumPy float overflow/divide/invalid/underflow
+  must warn or raise exactly as CPython does; Numba computes
+  silently. A float interval guard over the actual arguments now
+  proves native float operations exception-free per call (safe
+  kernels, including float64 dot, still run natively) or declines
+  so the fallback reproduces the `RuntimeWarning`/exception once.
+- **Auto tournament executed user code.** Choosing an engine
+  deep-copied the arguments first, running `__deepcopy__` on
+  unsupported objects the real call might never copy. Eligibility
+  (exact builtin scalars/containers, bounded nesting, exact NumPy
+  arrays/scalars) is now proven before any copying; unsupported
+  arguments run the original function exactly once.
+
+### Changed
+- **Tournament honesty.** Candidates are the full production
+  dispatch path (classification, snapshot, guard/conversion,
+  copy-back), timed interleaved in rotating order with
+  median-of-7 instead of best-of-5 in blocks. Native must beat
+  CPython by a margin (median <= 85% of Python) and, for tiny
+  workloads where startup dominates (Python median under 20us),
+  be at least twice as fast, or CPython honestly wins.
+
 ## 1.3.6 — 2026-12-16
 
 ### Fixed

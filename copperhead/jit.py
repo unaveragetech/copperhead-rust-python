@@ -6711,6 +6711,15 @@ class JitFunction:
         timings include their full per-call conversion/guard cost.
         Any selection failure defaults to Rust.
         """
+        # Eligibility before copying: deep-copying an unsupported
+        # object would execute its __deepcopy__ -- user code the
+        # real call may never run.  Unsupported arguments run the
+        # original function exactly once, with no tournament.
+        from .autotuner import args_eligible, safe_deepcopy_args
+        if not args_eligible(args):
+            self._engine_notes[self._auto_key(args, at)] = \
+                "auto: python (unsupported argument type)"
+            return "python"
         if at is None:
             at = self._types_of(args)
         key = self._auto_key(args, at)
@@ -6718,20 +6727,36 @@ class JitFunction:
             return self._engine_choice[key]
         # Verification/tournament run on copies: a mutating function
         # must apply its effects exactly once, on the real call.
-        import copy as _copy
-        args = tuple(_copy.deepcopy(list(args)))
+        args = tuple(safe_deepcopy_args(args))
         choice, note = "rust", "auto: rust (default)"
         try:
             from .autotuner import tournament
 
             def run_tournament(candidates):
-                winner, table = tournament(candidates, args, reps=5)
+                winner, table = tournament(candidates, args, reps=7)
                 self._tournament_table = table
                 parts = " vs ".join(
                     f"{name} {table[name]*1e3:.3f}ms"
                     if table.get(name) is not None else f"{name} n/a"
                     for name in candidates)
-                return winner, f"auto: {winner} ({parts}, best of 5)"
+                # Margin + startup policy: native must beat CPython
+                # by a clear margin on median full-dispatch time,
+                # and for tiny workloads (Python median under
+                # 20us, where compile/startup dominates) native
+                # must be at least twice as fast.  Otherwise the
+                # honest choice is CPython.
+                py_t = table.get("python")
+                if winner != "python" and py_t is not None:
+                    win_t = table[winner]
+                    margin_ok = win_t <= 0.85 * py_t
+                    startup_ok = py_t >= 20e-6 or win_t <= 0.5 * py_t
+                    if not (margin_ok and startup_ok):
+                        return "python", (
+                            f"auto: python ({parts}, median of 7 "
+                            "interleaved; native margin/startup "
+                            "threshold not met)")
+                return winner, (f"auto: {winner} ({parts}, median "
+                                "of 7 interleaved)")
 
             def python_candidate(a):
                 return self._py(*a)
@@ -6757,13 +6782,38 @@ class JitFunction:
                 candidates = {}
                 if spec is not None:
                     def rust_candidate(a, spec=spec):
+                        # Full production dispatch: classification,
+                        # container snapshot, native call, copy-back.
+                        if self._types_of(a) is None:
+                            raise RuntimeError("rust candidate failed")
+                        snapshot = {}
+                        for i in spec.container_params:
+                            if i in spec.readonly_containers:
+                                continue
+                            c = a[i]
+                            snapshot[i] = list(c) if type(c) is list \
+                                else dict(c)
                         r = spec.call(a)
                         if r is _FALLBACK or r[2]:
                             raise RuntimeError("rust candidate failed")
-                        return r[0]
+                        value, copybacks, _err = r
+                        for i, data in copybacks.items():
+                            if i in spec.readonly_containers:
+                                continue
+                            c = a[i]
+                            if type(c) is list:
+                                c[:] = data
+                            else:
+                                c.clear()
+                                c.update(data)
+                        return value
                     candidates["rust"] = rust_candidate
                 if numba_ok:
                     def numba_candidate(a):
+                        # Full production dispatch: verification
+                        # check + guarded transactional try_call.
+                        if eng.needs_verification(a):
+                            self._probe_variants(a)
                         ok, val = eng.try_call(a, self._py)
                         if not ok:
                             raise RuntimeError(val)
