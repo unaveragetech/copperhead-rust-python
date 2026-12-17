@@ -61,6 +61,8 @@ I never did figure out the goal. But the thing works, it never lies about what i
 
 — Jesse, with thanks to the accredited external expert who broke it eleven times
 
+📄 **White paper:** [Copperhead: A Quest Without a Goal](docs/WHITEPAPER.md) — the full story of the research loop, all twenty-four releases, two robots, and one ouroboros.
+
 ## ⚡ Benchmarks
 
 Measured 2026-12-16, Python 3.12.3, Linux x86_64, best of 3, compile excluded, results verified equal (`python benchmarks/jit_bench.py`):
