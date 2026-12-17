@@ -50,6 +50,10 @@ import threading
 import warnings
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .trust import (classify as _trust_classify, element_type_ids,
+                    homogeneous_exact,
+                    is_exact, is_ndarray as _trust_is_ndarray)
+
 __all__ = [
     "jit", "JitFunction", "CopperheadWarning", "Unsupported", "BuildError",
     "rust_available", "clear_cache", "cache_dir",
@@ -5212,7 +5216,7 @@ def _classify(v) -> Optional[str]:
     if t is dict:
         if not v:
             return None  # key/value types unknowable; runs in Python
-        # Exact-type homogeneity via set(map(type, ...)): C-speed,
+        # Exact-type homogeneity via element type ids: C-speed,
         # unlike a per-element Python predicate -- classification
         # runs on every call, so a 200k-element container must not
         # cost milliseconds of guard overhead (it made dot product
@@ -5221,12 +5225,12 @@ def _classify(v) -> Optional[str]:
         # the common case never hashes a custom type object.
         k0 = type(next(iter(v)))
         if k0 is int:
-            if set(map(type, v)) != {int} or \
+            if not homogeneous_exact(v, int) or \
                     not (MIN_I64 <= min(v) and max(v) <= MAX_I64):
                 return None
             kt = INT
         elif k0 is str:
-            if set(map(type, v)) != {str}:
+            if not homogeneous_exact(v, str):
                 return None
             kt = STR
         else:
@@ -5234,13 +5238,13 @@ def _classify(v) -> Optional[str]:
         vals = v.values()
         v0 = type(next(iter(vals)))
         if v0 is int:
-            if set(map(type, vals)) != {int} or \
+            if not homogeneous_exact(vals, int) or \
                     not (MIN_I64 <= min(vals)
                          and max(vals) <= MAX_I64):
                 return None
             vt = INT
         elif v0 is float:
-            if set(map(type, vals)) != {float}:
+            if not homogeneous_exact(vals, float):
                 return None
             vt = FLOAT
         else:
@@ -5257,21 +5261,28 @@ def _classify(v) -> Optional[str]:
         # See dict branch: exact homogeneity at C speed.
         t0 = type(v[0])
         if t0 is int:
-            return LINT if set(map(type, v)) == {int} else None
+            return LINT if homogeneous_exact(v, int) else None
         if t0 is float:
-            return LFLT if set(map(type, v)) == {float} else None
+            return LFLT if homogeneous_exact(v, float) else None
         if t0 is str:
-            return LSTR if set(map(type, v)) == {str} else None
+            return LSTR if homogeneous_exact(v, str) else None
         return None
     if t is array.array:
         return LINT if v.typecode == "q" else LFLT if v.typecode == "d" else None
-    dt = getattr(v, "dtype", None)
-    if dt is not None and getattr(v, "ndim", 0) == 1 and getattr(v, "flags", None) is not None \
-            and v.flags["C_CONTIGUOUS"]:
-        if str(dt) == "int64":
-            return LINT
-        if str(dt) == "float64":
-            return LFLT
+    # Trusted classification: exact ndarray identity before any
+    # attribute access -- getattr(v, "dtype") on an arbitrary
+    # object executes its properties/descriptors, and a fake
+    # numpy.ndarray class must not be treated as an array.
+    if _trust_is_ndarray(v):
+        desc = _trust_classify(v)
+        # desc: ndarray, dtype_str, kind, ndim, shape, layout,
+        # writeable, hasobject.  Only plain 1-D int64/float64
+        # C-contiguous arrays map to a Rust buffer.
+        if desc[3] == 1 and desc[5] == "C" and not desc[7]:
+            if desc[1] in ("<i8", "=i8", "|i8"):
+                return LINT
+            if desc[1] in ("<f8", "=f8", "|f8"):
+                return LFLT
     return None
 
 
@@ -5958,6 +5969,16 @@ class JitFunction:
         self._engine_choice = {}   # (types, size bucket) -> engine
         self._engine_notes = {}    # (types, size bucket) -> note
         self._auto_fast = {}       # cheap descriptor -> choice
+        # Adaptive compilation admission (engine="auto"): a small,
+        # unfamiliar specialisation runs in Python first -- compiling
+        # two native engines + a tournament for a one-off tiny call
+        # costs seconds to save microseconds.  Calls are counted and
+        # timed per validated descriptor; admission (tournament +
+        # compile) happens when the work is large, repeated, or has
+        # already cost enough Python time to justify it.
+        self._admission = {}       # descriptor -> [count, seconds]
+        self._admitted = set()     # descriptors past admission
+        self._descriptor_cache = {}  # validated descriptor -> types
         self.numba_calls = 0
         self._tournament_table = {}
         self._specs: Dict[Tuple[str, ...], Any] = {}
@@ -6134,11 +6155,13 @@ class JitFunction:
             ann_type = _ann_to_type(annotations.get(name))
             value = None
             if name in defaults:
-                default = _copy.deepcopy(defaults[name])
-                default_type = _classify(default)
+                # Classify before copying: deepcopy of an
+                # unclassifiable default would execute its
+                # __deepcopy__ during validation.
+                default_type = _classify(defaults[name])
                 if default_type is not None and (
                         ann_type is None or default_type == ann_type):
-                    value = default
+                    value = _copy.deepcopy(defaults[name])
             if value is None and ann_type is not None:
                 value = _sample_for_type(ann_type)
             if value is None:
@@ -6296,7 +6319,114 @@ class JitFunction:
         return "runs in Python: " + self._reasons.get(at, self._reasons.get((), "unknown"))
 
     # -- machinery --
+    def _validated_descriptor(self, args):
+        """(descriptor key, classification) from trusted identity.
+
+        The descriptor captures everything _classify depends on --
+        exact types, element-type homogeneity (pointer-identity
+        scan, no user code), lengths, dtype, range facts -- and the
+        classification is derived from those same facts, so repeat
+        calls reuse the validated descriptor instead of re-walking
+        classification.  A descriptor differing in any fact is a
+        different descriptor and revalidates.
+        """
+        parts = []
+        types = []
+        for a in args:
+            desc = _trust_classify(a)
+            kind = desc[0]
+            t = None
+            if kind == "bool":
+                t = BOOL
+            elif kind == "int":
+                t = INT if MIN_I64 <= a <= MAX_I64 else None
+                desc = (desc, t is not None)
+            elif kind == "float":
+                t = FLOAT
+            elif kind == "str":
+                t = STR
+            elif kind == "bytes":
+                t = BYTES
+            elif kind == "list":
+                if a:
+                    t0 = type(a[0])
+                    if homogeneous_exact(a, t0):
+                        t = {id(int): LINT, id(float): LFLT,
+                             id(str): LSTR}.get(id(t0))
+                        desc = (desc, id(t0))
+                    else:
+                        desc = (desc,
+                                frozenset(element_type_ids(a)))
+            elif kind == "tuple":
+                elem_desc = tuple(
+                    (id(type(x)),
+                     MIN_I64 <= x <= MAX_I64
+                     if type(x) is int else None) for x in a)
+                desc = (desc, elem_desc)
+                scalar_map = {id(bool): BOOL, id(float): FLOAT,
+                              id(str): STR, id(bytes): BYTES}
+                elems = []
+                for x, (tid, in_range) in zip(a, elem_desc):
+                    et = INT if tid == id(int) and in_range else \
+                        scalar_map.get(tid)
+                    elems.append(et)
+                if elems and all(e in SCALARS or e in (STR, BYTES)
+                                 for e in elems):
+                    t = _tuple_type(elems)
+            elif kind == "dict":
+                if a:
+                    k0 = type(next(iter(a)))
+                    v0 = type(next(iter(a.values())))
+                    k_homog = homogeneous_exact(a, k0)
+                    v_homog = homogeneous_exact(a.values(), v0)
+                    k_range = (MIN_I64 <= min(a) and
+                               max(a) <= MAX_I64) \
+                        if k_homog and k0 is int else None
+                    v_range = (MIN_I64 <= min(a.values()) and
+                               max(a.values()) <= MAX_I64) \
+                        if v_homog and v0 is int else None
+                    desc = (desc, id(k0) if k_homog else
+                            frozenset(element_type_ids(a)),
+                            id(v0) if v_homog else
+                            frozenset(element_type_ids(a.values())),
+                            k_range, v_range)
+                    kt = INT if k_homog and k0 is int and k_range \
+                        else STR if k_homog and k0 is str else None
+                    vt = INT if v_homog and v0 is int and v_range \
+                        else FLOAT if v_homog and v0 is float \
+                        else None
+                    if kt is not None and vt is not None:
+                        t = _dict_type(kt, vt)
+            elif kind == "ndarray":
+                if desc[3] == 1 and desc[5] == "C" and not desc[7]:
+                    if desc[1] in ("<i8", "=i8", "|i8"):
+                        t = LINT
+                    elif desc[1] in ("<f8", "=f8", "|f8"):
+                        t = LFLT
+            elif type(a) is array.array:
+                desc = (desc, a.typecode)
+                t = LINT if a.typecode == "q" else \
+                    LFLT if a.typecode == "d" else None
+            parts.append(desc)
+            types.append(t)
+        result = tuple(types) if all(t is not None for t in types) \
+            and types else (tuple(types) if not types else None)
+        return tuple(parts), result
+
     def _types_of(self, args) -> Optional[Tuple[str, ...]]:
+        cache = getattr(self, "_descriptor_cache", None)
+        if cache is not None:
+            try:
+                key, result = self._validated_descriptor(args)
+            except Exception:
+                key, result = None, None
+            if key is not None:
+                if key in cache:
+                    return cache[key]
+                if len(cache) > 512:
+                    cache.clear()
+                cache[key] = result
+                return result
         out = []
         for a in args:
             t = _classify(a)
@@ -6514,7 +6644,7 @@ class JitFunction:
             return py(*args)
         containers = [args[i] for i in spec.container_params]
         if len({id(c) for c in containers}) != len(containers) or \
-                any(type(c) not in (list, dict) for c in containers):
+                any(not is_exact(type(c), (list, dict)) for c in containers):
             self.python_calls += 1
             return py(*args)
 
@@ -6639,9 +6769,11 @@ class JitFunction:
         eng = self._get_numba_engine()
         if eng is None:
             return False, "numba engine requested but numba is not installed"
+        pre = eng.precheck(args)
         probes = (self._probe_variants(args)
-                  if eng.needs_verification(args) else ())
-        ok, value = eng.try_call(args, self._py, probe_variants=probes)
+                  if pre["needs_verification"] else ())
+        ok, value = eng.try_call(args, self._py,
+                                 probe_variants=probes, precheck=pre)
         if ok:
             self.numba_calls += 1
             self.native_calls += 1
@@ -6651,15 +6783,13 @@ class JitFunction:
     def _size_bucket(args):
         size = 0
         for a in args:
-            if type(a) in (list, dict, str, tuple):
+            t = type(a)
+            if is_exact(t, (list, dict, str, tuple)):
                 size = max(size, len(a))
-            elif type(a) is int:
+            elif t is int:
                 size = max(size, abs(a))
-            elif getattr(a, "shape", None) is not None:
-                try:
-                    size = max(size, int(a.size))
-                except Exception:
-                    pass
+            elif _trust_is_ndarray(a):
+                size = max(size, int(a.size))
         return size.bit_length()
 
     @classmethod
@@ -6680,22 +6810,22 @@ class JitFunction:
         Full classification scans every container element; when a
         previous tournament at this size bucket chose CPython,
         running CPython is exact regardless of element homogeneity,
-        so the scan can be skipped entirely.
+        so the scan can be skipped entirely.  The descriptor comes
+        from the trusted classifier (exact type identity first):
+        ``type(a) in (list, tuple)`` / ``getattr(a, "dtype")`` on
+        an untrusted object would run metaclass/property hooks.
         """
         parts = []
         for a in args:
-            t = type(a)
-            if t in (list, tuple):
-                parts.append((t.__name__,
-                              type(a[0]).__name__ if a else None))
-            elif t is dict:
-                parts.append(("dict",
-                              type(next(iter(a))).__name__ if a
-                              else None))
-            elif getattr(a, "dtype", None) is not None:
-                parts.append(("ndarray", str(a.dtype)))
+            desc = _trust_classify(a)
+            if desc[0] in ("list", "tuple", "dict"):
+                parts.append((desc[0], desc[1]))
+            elif desc[0] == "ndarray":
+                parts.append(("ndarray", desc[1], desc[3], desc[7]))
+            elif desc[0] == "numpy_scalar":
+                parts.append(("numpy_scalar", desc[1], desc[3]))
             else:
-                parts.append((t.__name__,))
+                parts.append((desc[0],))
         return (tuple(parts), cls._size_bucket(args))
 
     def _auto_choice(self, args, at=None):
@@ -6848,10 +6978,36 @@ class JitFunction:
             return self._py(*args)
         at = None
         if self._engine == "auto":
-            if self._auto_fast.get(self._auto_fast_key(args)) == \
-                    "python":
+            desc_key = self._auto_fast_key(args)
+            if self._auto_fast.get(desc_key) == "python":
                 self.python_calls += 1
                 return self._py(*args)
+            # Admission counts collapse small size buckets: tiny(1)
+            # and tiny(9) are the same unfamiliar small workload.
+            adm_key = (desc_key[0], 0 if desc_key[1] < 13 else desc_key[1])
+            if adm_key not in self._admitted:
+                state = self._admission.setdefault(adm_key,
+                                                   [0, 0.0])
+                # Large work admits immediately; small work must
+                # repeat (>=8 calls) or accumulate >=10ms of Python
+                # time before compilation is justified.
+                if desc_key[1] >= 13 or state[0] >= 8 or \
+                        state[1] >= 0.010:
+                    self._admitted.add(adm_key)
+                else:
+                    self.python_calls += 1
+                    t0 = time.perf_counter()
+                    try:
+                        return self._py(*args)
+                    finally:
+                        state[0] += 1
+                        state[1] += time.perf_counter() - t0
+                        self._engine_notes[
+                            self._auto_key(args, None)] = (
+                            "auto: python (adaptive admission: "
+                            f"{state[0]} small call(s), "
+                            f"{state[1]*1e3:.2f}ms Python time; "
+                            "compilation deferred until justified)")
             at = self._types_of(args)
             choice = self._auto_choice(args, at)
             if choice == "python":
@@ -6876,7 +7032,7 @@ class JitFunction:
             # in Python so aliasing/identity semantics stay exact.
             containers = [args[i] for i in spec.container_params]
             if len({id(c) for c in containers}) != len(containers) or \
-                    any(type(c) not in (list, dict) for c in containers):
+                    any(not is_exact(type(c), (list, dict)) for c in containers):
                 spec = None
         if getattr(self, "_is_generator", False):
             return self._generator_call(spec, args)

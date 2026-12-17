@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.3.8 — 2026-12-16
+
+### Fixed
+- **Float interval stale after array writes.** The float-warning
+  guard bounded subscript reads by the argument's entry element
+  bounds, so `a[0] = 1e308; return a[0] * a[0]` proved itself safe
+  from the small entry value and Numba swallowed the overflow
+  warning. The guard now runs an abstract memory: every store
+  (subscript/augassign, through aliases, in loops) joins its value
+  bounds into the container root's element bounds, subscript reads
+  consult memory, and iteration to a fixed point widens to unknown
+  when growth cannot be bounded. Declines fall back to CPython, so
+  partial mutation before a warning-as-error stays visible exactly
+  as CPython leaves it.
+- **Warning-filter matching too broad.** `warn` observability was
+  decided by the first warnings filter matching RuntimeWarning,
+  but filter matching is per message-regex/module/line/category --
+  a filter ignoring some other warning hid real overflow warnings.
+  `warn` is now always treated as observable; only errstate
+  `ignore` makes a category unobservable.
+- **Trust boundary (unified classifier).** Argument classification
+  inspected attributes (`getattr(a, "dtype")`, `hasattr(a, "item")`),
+  matched module/name strings (a fake `numpy.ndarray` class was
+  treated as an array), and compared/hashed type objects
+  (`type(a) in (list, tuple)`, `set(map(type, xs))`), executing
+  properties and metaclass `__eq__`/`__hash__` hooks before
+  eligibility. All backends now share `copperhead.trust`: exact
+  type identity against captured NumPy/Numba classes before any
+  attribute access, element homogeneity by type-pointer identity,
+  and plain-tuple descriptors safe as cache keys. Structured
+  dtypes with object fields (`dtype.hasobject`, kind not `O`) and
+  object-bearing NumPy scalars decline everywhere, including the
+  tournament copy path.
+- **Zero-dim ndarray crash.** `len()`-based analyses raised
+  `TypeError` on 0-d arrays. Rank is checked in the trusted
+  descriptor; zero-dim ndarrays decline the Numba candidate
+  rank-aware and run exactly in CPython/Rust fallback.
+
+### Changed
+- **Adaptive compilation admission (engine="auto").** A small,
+  unfamiliar specialisation now runs in Python first, counted and
+  timed per descriptor; the tournament + native compilation happen
+  only when the work is large (size bucket >= 13), repeated
+  (>= 8 calls), or has accumulated >= 10ms of Python time. A
+  one-off tiny auto call no longer pays seconds of compilation.
+- **Validated descriptor reuse.** Classification is derived from
+  the trusted descriptor (homogeneity, dtype, rank, range facts)
+  and cached by it; the Numba guard/spec-key/conversion share one
+  validated descriptor + precheck per call instead of re-scanning
+  containers per subsystem (200k dot: Numba dispatch 15.3ms vs
+  16.8ms baseline in the regression harness).
+
 ## 1.3.7 — 2026-12-16
 
 ### Fixed

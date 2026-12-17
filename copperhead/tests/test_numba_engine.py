@@ -86,7 +86,10 @@ def test_unified_ir_and_selector():
 @needs_numba
 def test_reports_and_bridge():
     f = cp.jit(dot, backend="hybrid", autotune=True)
-    assert f([1.0, 2.0], [3.0, 4.0]) == 11.0
+    # Adaptive admission: small calls run Python until repeated
+    # enough to justify compilation, then the tournament runs.
+    for _ in range(12):
+        assert f([1.0, 2.0], [3.0, 4.0]) == 11.0
     rep = f.optimization_report([1.0], [2.0])
     assert rep["engine"] == "auto"
     assert rep["ir"]["numba"]["available"] is True
@@ -101,7 +104,8 @@ def test_auto_tournament_includes_cpython():
     # for a tiny dot product; CPython must be able to win, and the
     # choice is cached per size bucket.
     f = cp.jit(dot, engine="auto", warn=False)
-    assert f([1.0, 2.0], [3.0, 4.0]) == 11.0
+    for _ in range(12):     # past adaptive admission
+        assert f([1.0, 2.0], [3.0, 4.0]) == 11.0
     table = f.backend_comparison()["timings_s"]
     assert "python" in table
     assert f.python_calls >= 1

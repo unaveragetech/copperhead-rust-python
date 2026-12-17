@@ -74,6 +74,13 @@ import copy
 import inspect
 import textwrap
 
+from .trust import (classify as _trust_classify, dtype_hasobject,
+                    element_types_subset, homogeneous_exact,
+                    is_exact,
+                    is_ndarray as _trust_is_ndarray,
+                    is_numpy_scalar as _trust_is_numpy_scalar,
+                    is_typed_dict as _trust_is_typed_dict,
+                    is_typed_list as _trust_is_typed_list)
 from .unified_ir import NumericType
 
 _NUMBA = None
@@ -119,30 +126,41 @@ def _load_numba():
 # ---------------------------------------------------------------------------
 
 def _is_ndarray(a):
-    return type(a).__module__ == "numpy" and type(a).__name__ == "ndarray"
+    """Exact numpy.ndarray by type identity (see copperhead.trust).
+
+    Module/name matching and hasattr() inspection execute user code
+    on fake classes; a spoofed ``numpy.ndarray`` is unsupported."""
+    return _trust_is_ndarray(a)
 
 
 def _is_numpy_scalar(a):
-    """NumPy scalar (np.int8, np.float32, np.bool_, ...), not ndarray."""
-    return type(a).__module__ == "numpy" and not _is_ndarray(a) \
-        and hasattr(a, "dtype") and hasattr(a, "item")
+    """Exact NumPy scalar type (np.int8, np.float32, np.bool_, ...)."""
+    return _trust_is_numpy_scalar(a)
 
 
 def _numpy_scalar_type(a):
     """NumericType of a NumPy scalar argument, else None."""
-    if _is_numpy_scalar(a):
+    if _is_numpy_scalar(a) and not dtype_hasobject(a.dtype):
         return NumericType.from_numpy_dtype(a.dtype)
     return None
 
 
 def _is_typed_dict(a):
-    return type(a).__module__.startswith("numba") and \
-        type(a).__name__ == "Dict"
+    return _trust_is_typed_dict(a)
 
 
 def _is_typed_list(a):
-    return type(a).__module__.startswith("numba") and \
-        type(a).__name__ == "List"
+    return _trust_is_typed_list(a)
+
+
+def _safe_len(a):
+    """len() for trusted containers; None for zero-dim ndarrays
+    (len() raises TypeError there -- rank must be checked first)."""
+    if _is_ndarray(a):
+        return a.shape[0] if a.ndim else None
+    if is_exact(type(a), (list, tuple, dict, str)):
+        return len(a)
+    return None
 
 
 def _scalar_kind(v):
@@ -171,10 +189,9 @@ def _homogeneous_kind(values):
     every call, so a 200k-element list must not cost milliseconds
     of guard overhead.
     """
-    types = set(map(type, values))
-    if len(types) != 1:
+    t = type(values[0])
+    if not homogeneous_exact(values, t):
         return None
-    t = types.pop()
     if t is int:
         return "int" if _I64_MIN <= min(values) and \
             max(values) <= _I64_MAX else None
@@ -206,7 +223,7 @@ def _dict_kinds(a):
     return kk, vk
 
 
-def _to_numba_arg(a):
+def _to_numba_arg(a, homog_id=None):
     """Copy-convert an argument for Numba.  Returns (converted, ok).
 
     Containers are always copies, so a Numba run can never mutate the
@@ -229,7 +246,8 @@ def _to_numba_arg(a):
         # array('q', ...) itself range-checks int64.
         t0 = type(a[0])
         if t0 is str:
-            if set(map(type, a)) != {str}:
+            if homog_id != id(str) and \
+                    not homogeneous_exact(a, str):
                 return None, False
             from numba import typed
             out = typed.List.empty_list(_numba_type("str"))
@@ -242,7 +260,7 @@ def _to_numba_arg(a):
             code, kind = "d", "float"
         else:
             return None, False
-        if set(map(type, a)) != {t0}:
+        if homog_id != id(t0) and not homogeneous_exact(a, t0):
             return None, False
         import array as _array
         import numpy as np
@@ -345,7 +363,7 @@ def _plain_result(r):
         return [_plain_result(x) for x in r]
     if _is_ndarray(r):
         return r.tolist()
-    if type(r).__module__ == "numpy":
+    if _is_numpy_scalar(r):
         try:
             return r.item()
         except Exception:
@@ -594,7 +612,7 @@ def _analyze(func, tree, params):
             val = globs[name]
             if type(val).__name__ == "module":
                 continue
-            if type(val) in (int, float, bool):
+            if is_exact(type(val), (int, float, bool)):
                 if name not in an.globals_used:
                     an.globals_used.append(name)
                 continue
@@ -1083,7 +1101,7 @@ def _kind_guard(tree, params, args, globals_snapshot):
                 idx = aliases.get(node.target.id,
                                   params.index(node.target.id)
                                   if node.target.id in params else None)
-                if idx is not None and type(args[idx]) in (list, dict):
+                if idx is not None and is_exact(type(args[idx]), (list, dict)):
                     return ("numba engine declined: in-place "
                             f"{type(args[idx]).__name__} augassign "
                             "cannot be copied back transactionally")
@@ -1196,7 +1214,7 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
             containers[name] = ("ndarray", elem, a.ndim)
             env[name] = None
             has_numpy = True
-        elif type(a) in (list, tuple):
+        elif is_exact(type(a), (list, tuple)):
             kind = _homogeneous_kind(a) if a else None
             elem = {"int": NumericType.python_int(),
                     "float": NumericType.python_float()}.get(kind)
@@ -1599,8 +1617,9 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
                 assigns.setdefault(node.target.id, []).append(
                     ("aug", node))
         out = set()
-        lengths = {name: len(a) for name, a in zip(params, args)
-                   if type(a) in (list, tuple, dict, str)
+        lengths = {name: (_safe_len(a) or 0)
+                   for name, a in zip(params, args)
+                   if is_exact(type(a), (list, tuple, dict, str))
                    or _is_ndarray(a)}
 
         def nonempty(it):
@@ -1871,7 +1890,7 @@ def _dtype_guard(tree, params, args, globals_snapshot, node_intervals,
                 return ("dict_value", vt.dtype_name), True
             return None, True
         if isinstance(node, ast.Constant) and \
-                type(node.value) in (str, type(None), bytes):
+                is_exact(type(node.value), (str, type(None), bytes)):
             return None, True
         if isinstance(node, ast.JoinedStr):
             return None, True
@@ -1960,9 +1979,9 @@ class _Interval:
         self.node_intervals = {}
         for name, a in zip(params, args):
             self.env[name] = self._arg_interval(a)
-            if type(a) in (list, dict, str) or _is_ndarray(a):
-                self._lengths[name] = len(a)
-                self._max_lengths[name] = len(a)
+            if is_exact(type(a), (list, dict, str)) or _is_ndarray(a):
+                self._lengths[name] = _safe_len(a) or 0
+                self._max_lengths[name] = _safe_len(a) or 0
             if type(a) is dict and a and \
                     all(type(k) is int for k in a):
                 self.key_env[name] = (min(a), max(a))
@@ -1974,7 +1993,7 @@ class _Interval:
         # bound, not a scalar): never overflow-guard compared.
         self._container_names = {
             name for name, a in zip(params, args)
-            if type(a) in (list, dict, str) or _is_ndarray(a)}
+            if is_exact(type(a), (list, dict, str)) or _is_ndarray(a)}
         self._dict_names = {name for name, a in zip(params, args)
                             if type(a) is dict}
         for sub in ast.walk(tree):
@@ -2790,23 +2809,17 @@ def _float_warning_guard(tree, params, args, globals_snapshot):
         err = np.geterr()
     except Exception:
         return None
-    import warnings as _warnings
-    # Effective observability per category.  'warn' is observable
-    # unless the warnings filter ignores RuntimeWarning; a filter
-    # of 'error' makes it an exception, still observable.
-    warn_observable = True
-    for action, _msg, category, _mod, _line in _warnings.filters:
-        try:
-            if issubclass(RuntimeWarning, category):
-                warn_observable = action != "ignore"
-                break
-        except Exception:
-            continue
+    # 'warn' is treated as observable regardless of warnings
+    # filters: filter matching is per message-regex/module/line/
+    # category, so a filter ignoring some *other* RuntimeWarning
+    # does not make this one unobservable, and filters can change
+    # between guard and call.  Matching them here was too broad
+    # and swallowed real warnings; only errstate 'ignore' (the
+    # NumPy-level policy) makes a category unobservable.
     active = set()
     for cat in ("over", "divide", "invalid", "under"):
         policy = err.get(cat, "ignore")
-        if policy == "raise" or policy in ("call", "print", "log") or \
-                (policy == "warn" and warn_observable):
+        if policy in ("raise", "call", "print", "log", "warn"):
             active.add(cat)
     if not active:
         return None
@@ -2814,7 +2827,7 @@ def _float_warning_guard(tree, params, args, globals_snapshot):
     INF = float("inf")
     # Float interval bounds (lo, hi); None = unknown/unbounded.
     def arg_bounds(a):
-        if type(a) in (int, float, bool):
+        if is_exact(type(a), (int, float, bool)):
             v = float(a)
             return (v, v) if v == v and abs(v) != INF else None
         if _is_numpy_scalar(a):
@@ -2826,13 +2839,13 @@ def _float_warning_guard(tree, params, args, globals_snapshot):
             lo, hi = float(a.min()), float(a.max())
             return (lo, hi) if lo == lo and hi == hi and \
                 abs(lo) != INF and abs(hi) != INF else None
-        if type(a) in (list, tuple) and a and \
-                set(map(type, a)) <= {int, float}:
+        if is_exact(type(a), (list, tuple)) and a and \
+                element_types_subset(a, (int, float)):
             lo, hi = float(min(a)), float(max(a))
             return (lo, hi) if abs(lo) != INF and abs(hi) != INF \
                 else None
         if type(a) is dict and a and \
-                set(map(type, a.values())) <= {int, float}:
+                element_types_subset(a.values(), (int, float)):
             vals = list(a.values())
             return (float(min(vals)), float(max(vals)))
         return None
@@ -2841,8 +2854,47 @@ def _float_warning_guard(tree, params, args, globals_snapshot):
     for name, a in zip(params, args):
         env[name] = arg_bounds(a)
     for name, v in (globals_snapshot or {}).items():
-        if type(v) in (int, float):
+        if is_exact(type(v), (int, float)):
             env[name] = (float(v), float(v))
+    # Abstract memory: element bounds per container root.  The
+    # initial argument bounds go stale the moment the function
+    # writes an element (``a[0] = 1e308; return a[0] * a[0]``), so
+    # every store joins its value bounds into the root's element
+    # bounds (weak update: other elements keep their bounds), and
+    # subscript reads consult memory, not the entry snapshot.
+    # Aliases (``b = a``) share a root set; a store through any
+    # alias invalidates/joins every aliased root.  Iteration to a
+    # fixed point with widening-to-unknown covers stores in loops
+    # whose values depend on the container itself.
+    mem = {}
+    for name, a in zip(params, args):
+        if is_exact(type(a), (list, tuple, dict)) or _is_ndarray(a):
+            mem[name] = arg_bounds(a)
+    aliases = {name: {name} for name in mem}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and \
+                isinstance(node.value, ast.Name):
+            src = node.value.id
+            for t in node.targets:
+                if isinstance(t, ast.Name) and src in aliases:
+                    aliases.setdefault(t.id, set()).update(
+                        aliases[src])
+                    for root in list(aliases[t.id]):
+                        aliases.setdefault(root, set()).add(t.id)
+                        aliases[root].update(aliases[t.id])
+
+    def join_bounds(x, y):
+        if x is None or y is None:
+            return None
+        return (min(x[0], y[0]), max(x[1], y[1]))
+
+    def root_names(node):
+        root = node
+        while isinstance(root, ast.Subscript):
+            root = root.value
+        if isinstance(root, ast.Name):
+            return aliases.get(root.id, {root.id})
+        return set()
 
     def mul_bounds(x, y):
         if x is None or y is None:
@@ -2856,19 +2908,44 @@ def _float_warning_guard(tree, params, args, globals_snapshot):
         if depth > 40:
             return None
         if isinstance(node, ast.Constant) and \
-                type(node.value) in (int, float):
+                is_exact(type(node.value), (int, float)):
             v = float(node.value)
             return (v, v)
         if isinstance(node, ast.Name):
+            # Container names carry element bounds in abstract
+            # memory (entry bounds joined with stores); scalar
+            # names carry env bounds.
+            if node.id in mem:
+                return mem[node.id]
             return env.get(node.id)
         if isinstance(node, ast.Subscript):
-            # Element of a container argument: container bounds.
-            root = node.value
-            while isinstance(root, ast.Subscript):
-                root = root.value
-            if isinstance(root, ast.Name):
-                return env.get(root.id)
-            return None
+            # Element read: abstract-memory bounds for the root
+            # (entry bounds joined with every stored value), never
+            # the stale entry snapshot alone.
+            roots = root_names(node)
+            if not roots:
+                return None
+            out = None
+            for root in roots:
+                b = mem.get(root, env.get(root))
+                out = b if out is None else join_bounds(out, b)
+                if out is None:
+                    return None
+            return out
+        if isinstance(node, (ast.List, ast.Tuple)):
+            out = (0.0, 0.0)
+            for elt in node.elts:
+                out = join_bounds(out, bounds(elt, depth + 1))
+                if out is None:
+                    return None
+            return out
+        if isinstance(node, ast.Dict):
+            out = (0.0, 0.0)
+            for val in node.values:
+                out = join_bounds(out, bounds(val, depth + 1))
+                if out is None:
+                    return None
+            return out
         if isinstance(node, ast.UnaryOp) and \
                 isinstance(node.op, (ast.USub, ast.UAdd)):
             b = bounds(node.operand, depth + 1)
@@ -2936,9 +3013,7 @@ def _float_warning_guard(tree, params, args, globals_snapshot):
 
     # Variable bounds to a fixed point; loop accumulators widen by
     # trip count when known, else become unknown.
-    lengths = {name: (len(a) if type(a) in (list, tuple, dict, str)
-                      or _is_ndarray(a) else None)
-               for name, a in zip(params, args)}
+    lengths = {name: _safe_len(a) for name, a in zip(params, args)}
 
     def trips(node):
         it = node.iter
@@ -2978,83 +3053,223 @@ def _float_warning_guard(tree, params, args, globals_snapshot):
                     cur = loop_mult.get(sub.target.id, 1)
                     loop_mult[sub.target.id] = \
                         None if t is None or cur is None else cur * t
-    initial = {}
-    for _ in range(6):
-        changed = False
-        for node in ast.walk(tree):
-            targets = []
-            if isinstance(node, ast.Assign):
-                targets = [t.id for t in node.targets
-                           if isinstance(t, ast.Name)]
-                value = bounds(node.value)
-            elif isinstance(node, ast.AugAssign) and \
-                    isinstance(node.target, ast.Name):
-                targets = [node.target.id]
-                step = bounds(node.value)
-                cur = initial.get(node.target.id,
-                                  env.get(node.target.id))
-                mult = loop_mult.get(node.target.id, 1)
-                if step is None or cur is None or mult is None:
-                    value = None
-                elif isinstance(node.op, ast.Add):
-                    lo = cur[0] + mult * min(step[0], 0.0) + \
-                        (step[0] if step[0] > 0 else 0.0)
-                    hi = cur[1] + mult * max(step[1], 0.0) + \
-                        (step[1] if step[1] < 0 else 0.0)
-                    # First iteration is included in mult trips;
-                    # the expression above over-approximates safely
-                    # for the common accumulator shape.
-                    value = (min(cur[0], lo), max(cur[1], hi))
-                elif isinstance(node.op, ast.Sub):
-                    value = (cur[0] - mult * max(step[1], 0.0),
-                             cur[1] - mult * min(step[0], 0.0))
-                elif isinstance(node.op, ast.Mult):
-                    value = mul_bounds(cur, step) if mult == 1 else None
+    env_base = dict(env)
+    for _outer in range(5):
+        env.clear()
+        env.update(env_base)
+        initial = {}
+        for _ in range(6):
+            changed = False
+            for node in ast.walk(tree):
+                targets = []
+                if isinstance(node, ast.Assign):
+                    targets = [t.id for t in node.targets
+                               if isinstance(t, ast.Name)]
+                    value = bounds(node.value)
+                elif isinstance(node, ast.AugAssign) and \
+                        isinstance(node.target, ast.Name):
+                    targets = [node.target.id]
+                    step = bounds(node.value)
+                    cur = initial.get(node.target.id,
+                                      env.get(node.target.id))
+                    mult = loop_mult.get(node.target.id, 1)
+                    if step is None or cur is None or mult is None:
+                        value = None
+                    elif isinstance(node.op, ast.Add):
+                        lo = cur[0] + mult * min(step[0], 0.0) + \
+                            (step[0] if step[0] > 0 else 0.0)
+                        hi = cur[1] + mult * max(step[1], 0.0) + \
+                            (step[1] if step[1] < 0 else 0.0)
+                        # First iteration is included in mult trips;
+                        # the expression above over-approximates safely
+                        # for the common accumulator shape.
+                        value = (min(cur[0], lo), max(cur[1], hi))
+                    elif isinstance(node.op, ast.Sub):
+                        value = (cur[0] - mult * max(step[1], 0.0),
+                                 cur[1] - mult * min(step[0], 0.0))
+                    elif isinstance(node.op, ast.Mult):
+                        value = mul_bounds(cur, step) if mult == 1 else None
+                    else:
+                        value = None
+                elif isinstance(node, ast.For) and \
+                        isinstance(node.target, ast.Name):
+                    targets = [node.target.id]
+                    root = node.iter
+                    value = (mem.get(root.id, env.get(root.id))
+                             if isinstance(root, ast.Name) else None)
+                    value = value if isinstance(root, ast.Name) \
+                        else (0.0, float(trips(node) or 0)) \
+                        if trips(node) is not None else None
                 else:
-                    value = None
-            elif isinstance(node, ast.For) and \
-                    isinstance(node.target, ast.Name):
-                targets = [node.target.id]
-                root = node.iter
-                value = env.get(root.id) if isinstance(root, ast.Name) \
-                    else (0.0, float(trips(node) or 0)) \
-                    if trips(node) is not None else None
-            else:
-                continue
-            if isinstance(node, ast.Assign):
+                    continue
+                if isinstance(node, ast.Assign):
+                    for name in targets:
+                        if value is not None:
+                            old_i = initial.get(name)
+                            initial[name] = value if old_i is None else (
+                                min(old_i[0], value[0]),
+                                max(old_i[1], value[1]))
                 for name in targets:
-                    if value is not None:
-                        old_i = initial.get(name)
-                        initial[name] = value if old_i is None else (
-                            min(old_i[0], value[0]),
-                            max(old_i[1], value[1]))
-            for name in targets:
-                old = env.get(name, "unset")
-                if old == "unset":
-                    env[name] = value
-                    changed = True
-                elif old is not None and value is not None:
-                    joined = (min(old[0], value[0]),
-                              max(old[1], value[1]))
-                    if joined != old:
-                        # Widening beyond the initial bound more
-                        # than once means growth we cannot bound.
-                        env[name] = joined
+                    old = env.get(name, "unset")
+                    if old == "unset":
+                        env[name] = value
                         changed = True
-                elif old is not None and value is None and \
-                        name not in params:
-                    env[name] = None
-                    changed = True
-        if not changed:
-            break
-    else:
-        # No fixed point: bounds still growing, treat assigned
-        # variables as unknown rather than trusting a partial bound.
+                    elif old is not None and value is not None:
+                        joined = (min(old[0], value[0]),
+                                  max(old[1], value[1]))
+                        if joined != old:
+                            # Widening beyond the initial bound more
+                            # than once means growth we cannot bound.
+                            env[name] = joined
+                            changed = True
+                    elif old is not None and value is None:
+                        # Reassignment to an unboundable value: the
+                        # entry bound is stale, params included.
+                        env[name] = None
+                        changed = True
+            if not changed:
+                break
+        else:
+            # No fixed point: bounds still growing, treat assigned
+            # variables as unknown rather than trusting a partial bound.
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name) and t.id not in params:
+                            env[t.id] = None
+
+        # Abstract-memory update: join every stored value into
+        # its root's element bounds (weak update), through
+        # aliases.  Stores whose value depends on the container
+        # itself iterate to a fixed point; still growing after
+        # the iteration cap widens to unknown.
+        mem_before = dict(mem)
         for node in ast.walk(tree):
+            stores = []
             if isinstance(node, ast.Assign):
                 for t in node.targets:
-                    if isinstance(t, ast.Name) and t.id not in params:
-                        env[t.id] = None
+                    if isinstance(t, ast.Subscript):
+                        stores.append((root_names(t),
+                                       bounds(node.value)))
+                    elif isinstance(t, ast.Name) and isinstance(
+                            node.value, (ast.List, ast.Tuple,
+                                         ast.Dict)):
+                        stores.append(({t.id}, bounds(node.value)))
+            elif isinstance(node, ast.AnnAssign) and node.value:
+                if isinstance(node.target, ast.Subscript):
+                    stores.append((root_names(node.target),
+                                   bounds(node.value)))
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Subscript):
+                    stores.append((root_names(node.target), bounds(
+                        ast.BinOp(left=node.target, op=node.op,
+                                  right=node.value))))
+                elif isinstance(node.target, ast.Name) and \
+                        node.target.id in mem:
+                    stores.append(({node.target.id},
+                                   bounds(node.value)))
+            elif isinstance(node, ast.Call) and \
+                    isinstance(node.func, ast.Attribute) and \
+                    node.func.attr in _MUTATING_ATTRS:
+                roots = root_names(node.func.value) \
+                    if isinstance(node.func.value,
+                                  (ast.Name, ast.Subscript)) else set()
+                for arg in node.args:
+                    stores.append((roots, bounds(arg)))
+            for roots, stored in stores:
+                for root in roots:
+                    if root in mem or root in aliases:
+                        mem[root] = join_bounds(
+                            mem.get(root, (0.0, 0.0)), stored)
+        if mem == mem_before:
+            break
+    else:
+        for root in mem:
+            if mem[root] != mem_before.get(root):
+                mem[root] = None
+        # Final env pass against widened memory.
+        env.clear()
+        env.update(env_base)
+        initial = {}
+        for _ in range(6):
+            changed = False
+            for node in ast.walk(tree):
+                targets = []
+                if isinstance(node, ast.Assign):
+                    targets = [t.id for t in node.targets
+                               if isinstance(t, ast.Name)]
+                    value = bounds(node.value)
+                elif isinstance(node, ast.AugAssign) and \
+                        isinstance(node.target, ast.Name):
+                    targets = [node.target.id]
+                    step = bounds(node.value)
+                    cur = initial.get(node.target.id,
+                                      env.get(node.target.id))
+                    mult = loop_mult.get(node.target.id, 1)
+                    if step is None or cur is None or mult is None:
+                        value = None
+                    elif isinstance(node.op, ast.Add):
+                        lo = cur[0] + mult * min(step[0], 0.0) + \
+                            (step[0] if step[0] > 0 else 0.0)
+                        hi = cur[1] + mult * max(step[1], 0.0) + \
+                            (step[1] if step[1] < 0 else 0.0)
+                        # First iteration is included in mult trips;
+                        # the expression above over-approximates safely
+                        # for the common accumulator shape.
+                        value = (min(cur[0], lo), max(cur[1], hi))
+                    elif isinstance(node.op, ast.Sub):
+                        value = (cur[0] - mult * max(step[1], 0.0),
+                                 cur[1] - mult * min(step[0], 0.0))
+                    elif isinstance(node.op, ast.Mult):
+                        value = mul_bounds(cur, step) if mult == 1 else None
+                    else:
+                        value = None
+                elif isinstance(node, ast.For) and \
+                        isinstance(node.target, ast.Name):
+                    targets = [node.target.id]
+                    root = node.iter
+                    value = (mem.get(root.id, env.get(root.id))
+                             if isinstance(root, ast.Name) else None)
+                    value = value if isinstance(root, ast.Name) \
+                        else (0.0, float(trips(node) or 0)) \
+                        if trips(node) is not None else None
+                else:
+                    continue
+                if isinstance(node, ast.Assign):
+                    for name in targets:
+                        if value is not None:
+                            old_i = initial.get(name)
+                            initial[name] = value if old_i is None else (
+                                min(old_i[0], value[0]),
+                                max(old_i[1], value[1]))
+                for name in targets:
+                    old = env.get(name, "unset")
+                    if old == "unset":
+                        env[name] = value
+                        changed = True
+                    elif old is not None and value is not None:
+                        joined = (min(old[0], value[0]),
+                                  max(old[1], value[1]))
+                        if joined != old:
+                            # Widening beyond the initial bound more
+                            # than once means growth we cannot bound.
+                            env[name] = joined
+                            changed = True
+                    elif old is not None and value is None:
+                        # Reassignment to an unboundable value: the
+                        # entry bound is stale, params included.
+                        env[name] = None
+                        changed = True
+            if not changed:
+                break
+        else:
+            # No fixed point: bounds still growing, treat assigned
+            # variables as unknown rather than trusting a partial bound.
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name) and t.id not in params:
+                            env[t.id] = None
 
     LIMIT = 1e308
     for node in ast.walk(tree):
@@ -3165,14 +3380,19 @@ class NumbaEngine:
         snap = []
         for name in self._analysis.globals_used:
             val = globs.get(name)
-            if type(val) not in (int, float, bool):
+            if not is_exact(type(val), (int, float, bool)):
                 return None
             snap.append((name, val))
         return tuple(snap)
 
-    def _spec_key(self, args):
+    def _spec_key(self, args, descriptors=None):
+        # Validated descriptors (trusted classifier) are computed
+        # once per call and reused by the guard and spec key, so
+        # classification/attribute inspection never repeats.
+        if descriptors is None:
+            descriptors = tuple(_trust_classify(a) for a in args)
         parts = []
-        for a in args:
+        for a, desc in zip(args, descriptors):
             t = type(a)
             if t is bool:
                 parts.append(("bool",))
@@ -3188,24 +3408,54 @@ class NumbaEngine:
             elif t is dict:
                 kinds = _dict_kinds(a)
                 parts.append(("dict", kinds, len(a).bit_length()))
-            elif _is_numpy_scalar(a):
-                parts.append(("numpy_scalar", a.dtype.str))
-            elif _is_ndarray(a):
-                layout = ("C" if a.flags["C_CONTIGUOUS"] else
-                          "F" if a.flags["F_CONTIGUOUS"] else "A")
-                parts.append(("ndarray", a.dtype.str, a.ndim, layout,
-                              tuple(s.bit_length() for s in a.shape),
-                              bool(a.flags["WRITEABLE"])))
+            elif desc[0] == "numpy_scalar":
+                parts.append(("numpy_scalar", desc[1]))
+            elif desc[0] == "ndarray":
+                parts.append(("ndarray", desc[1], desc[3], desc[5],
+                              tuple(n.bit_length() for n in desc[4]),
+                              desc[6]))
             else:
                 parts.append((t.__name__,))
         return tuple(parts)
 
-    def needs_verification(self, args):
+    def _validated_descriptors(self, args):
+        """Trusted descriptors + validated homogeneity facts.
+
+        Computed once per call and reused by the spec key, guard
+        eligibility and conversion, so a 200k-element list is
+        identity-scanned once, not once per subsystem.
+        Returns tuple of (descriptor, homog_type_id|None).
+        """
+        out = []
+        for a in args:
+            desc = _trust_classify(a)
+            homog = None
+            if desc[0] in ("list", "tuple") and a:
+                t0 = type(a[0])
+                if homogeneous_exact(a, t0):
+                    homog = id(t0)
+            out.append((desc, homog))
+        return tuple(out)
+
+    def precheck(self, args):
+        """Guard + spec key once; try_call reuses the verdict
+        instead of re-running every guard (needs_verification and
+        try_call previously each ran the full guard)."""
         snap = self._globals_snapshot()
-        reason, plan, _spec = self._guard(args, snap)
-        if reason:
-            return False
-        return (self._spec_key(args), snap, plan) not in self._verified
+        validated = self._validated_descriptors(args)
+        descriptors = tuple(d for d, _h in validated)
+        reason, plan, return_spec = self._guard(
+            args, snap, descriptors, validated)
+        key = self._spec_key(args, descriptors)
+        return {"snap": snap, "validated": validated,
+                "descriptors": descriptors, "reason": reason,
+                "plan": plan, "return_spec": return_spec,
+                "key": key,
+                "needs_verification": not reason and
+                (key, snap, plan) not in self._verified}
+
+    def needs_verification(self, args):
+        return self.precheck(args)["needs_verification"]
 
     def _dispatcher(self, snap, plan=()):
         key = (snap, plan)
@@ -3277,7 +3527,7 @@ class NumbaEngine:
                                       None)
         return func
 
-    def _guard(self, args, snap):
+    def _guard(self, args, snap, descriptors=None, validated=None):
         """Per-call semantic guard.
 
         Returns (decline reason, guard plan, return spec): the plan
@@ -3288,6 +3538,46 @@ class NumbaEngine:
             return self._analysis.reason, (), None
         if snap is None:
             return "numba engine declined: guarded global changed type", (), None
+        # Trusted classification first: exact type identity before
+        # any attribute access.  Object-bearing dtypes (structured
+        # hasobject included, not just kind 'O') and zero-dim
+        # ndarrays decline rank-/dtype-aware instead of crashing
+        # len()-based analyses or copying Python objects.
+        if descriptors is None:
+            descriptors = tuple(_trust_classify(a) for a in args)
+        for desc in descriptors:
+            if desc[0] == "ndarray" and desc[7]:
+                return ("numba engine declined: object-bearing dtype "
+                        "(hasobject) semantics cannot be preserved"), (), None
+            if desc[0] == "ndarray" and desc[3] == 0:
+                return ("numba engine declined: zero-dim ndarray "
+                        "rank semantics cannot be preserved"), (), None
+            if desc[0] == "numpy_scalar" and desc[3]:
+                return ("numba engine declined: object-bearing NumPy "
+                        "scalar semantics cannot be preserved"), (), None
+        # Eligibility gate before analyses that assume homogeneous
+        # exact containers: unsupported objects and containers
+        # holding them decline here, so interval/kind/dtype
+        # analysis never compares, hashes or inspects user objects.
+        _scalar_types = (bool, int, float, str, bytes, type(None))
+        for idx, (a, desc) in enumerate(zip(args, descriptors)):
+            kind = desc[0]
+            homog = validated[idx][1] if validated else None
+            if homog is not None and homog in \
+                    {id(t) for t in _scalar_types}:
+                continue
+            if kind in ("bool", "int", "float", "str", "bytes",
+                        "none", "ndarray", "numpy_scalar"):
+                continue
+            if kind in ("list", "tuple") and \
+                    element_types_subset(a, _scalar_types):
+                continue
+            if kind == "dict" and \
+                    element_types_subset(a, _scalar_types) and \
+                    element_types_subset(a.values(), _scalar_types):
+                continue
+            return ("numba engine declined: unsupported argument "
+                    f"type {type(a).__name__}"), (), None
         # NumPy errstate: under over/divide/invalid/under='raise',
         # CPython raises FloatingPointError where Numba would
         # silently produce the wrapped/inf/NaN result.  Decline so
@@ -3315,7 +3605,7 @@ class NumbaEngine:
             if fw:
                 return fw, (), None
         containers = [a for a in args
-                      if type(a) in (list, dict) or _is_ndarray(a)]
+                      if is_exact(type(a), (list, dict)) or _is_ndarray(a)]
         if len({id(c) for c in containers}) != len(containers):
             return ("numba engine declined: same container passed twice "
                     "(aliasing)"), (), None
@@ -3328,9 +3618,10 @@ class NumbaEngine:
         if arrays:
             import numpy as np
             for pos, (i, a) in enumerate(arrays):
-                if a.dtype.kind == "O":
-                    return ("numba engine declined: object-dtype "
-                            "ndarray semantics cannot be preserved"), (), None
+                if dtype_hasobject(a.dtype):
+                    return ("numba engine declined: object-bearing "
+                            "dtype (hasobject) semantics cannot be "
+                            "preserved"), (), None
                 # Self-overlapping elements (stride 0 / sub-itemsize
                 # strides): a materialised copy cannot reproduce
                 # sequential aliased writes.
@@ -3401,11 +3692,12 @@ class NumbaEngine:
         return None, tuple(iv.guards), return_spec
 
     # -- transactional call ---------------------------------------------
-    def _run_converted(self, dispatcher, args):
+    def _run_converted(self, dispatcher, args, validated=None):
         """Run Numba on copies. Returns (result, converted_copies)."""
         converted = []
-        for a in args:
-            c, ok = _to_numba_arg(a)
+        for idx, a in enumerate(args):
+            homog = validated[idx][1] if validated else None
+            c, ok = _to_numba_arg(a, homog)
             if not ok:
                 raise _Decline(
                     f"numba engine: unsupported argument type "
@@ -3488,7 +3780,8 @@ class NumbaEngine:
                     return False
         return True
 
-    def try_call(self, args, py_func, probe_variants=()):
+    def try_call(self, args, py_func, probe_variants=(),
+                 precheck=None):
         """Call via Numba transactionally; return (ok, value_or_reason).
 
         Originals are mutated (copy-back) only after a verified
@@ -3496,17 +3789,23 @@ class NumbaEngine:
         untouched so the caller's CPython/Rust fallback applies the
         function's effects exactly once.
         """
-        snap = self._globals_snapshot()
-        key = self._spec_key(args)
+        if precheck is None:
+            precheck = self.precheck(args)
+        snap = precheck["snap"]
+        validated = precheck["validated"]
+        key = precheck["key"]
         if key in self._declined:
             return False, self._declined[key]
-        reason, plan, return_spec = self._guard(args, snap)
+        reason = precheck["reason"]
+        plan = precheck["plan"]
+        return_spec = precheck["return_spec"]
         if reason:
             return False, reason
         dispatcher = self._dispatcher(snap, plan)
         vkey = (key, snap, plan)
         try:
-            result, converted = self._run_converted(dispatcher, args)
+            result, converted = self._run_converted(
+                dispatcher, args, validated)
         except _Decline as e:
             return False, str(e)
         except Exception as e:

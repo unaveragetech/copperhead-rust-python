@@ -17,6 +17,10 @@ runs the original function exactly once.
 """
 import copy
 import statistics
+
+from .trust import (classify as _trust_classify,
+                    element_types_subset,
+                    eligible_descriptor, is_exact)
 import time
 import warnings
 
@@ -27,30 +31,34 @@ def args_eligible(args, _depth=0, _budget=None):
     """True if args may be copied/tournamented without user code.
 
     Bounded: nesting depth and total container count are capped;
-    large flat containers are checked at C speed via
-    ``set(map(type, ...))`` so a 200k-element list stays cheap.
+    large flat containers are checked at C speed via element type
+    *ids* (hashing/comparing type objects would run metaclass
+    hooks) so a 200k-element list stays cheap.  Classification is
+    the shared trusted classifier: exact type identity before any
+    attribute access, structured dtypes with object fields
+    (``dtype.hasobject``) rejected like plain object dtype.
     """
     if _budget is None:
         _budget = [1000]
     if _depth > 6:
         return False
+    container_types = _EXACT_SCALARS + (list, tuple, dict)
     for a in args:
         t = type(a)
-        if t in _EXACT_SCALARS:
+        if is_exact(t, _EXACT_SCALARS):
             continue
-        if t in (list, tuple):
+        if t is list or t is tuple:
             if _budget[0] <= 0:
                 return False
             _budget[0] -= 1
             if not a:
                 continue
-            types = set(map(type, a))
-            if types <= set(_EXACT_SCALARS):
+            if element_types_subset(a, _EXACT_SCALARS):
                 continue
-            if types <= set(_EXACT_SCALARS) | {list, tuple, dict}:
+            if element_types_subset(a, container_types):
                 if not args_eligible(
                         [x for x in a
-                         if type(x) in (list, tuple, dict)],
+                         if is_exact(type(x), (list, tuple, dict))],
                         _depth + 1, _budget):
                     return False
                 continue
@@ -61,27 +69,22 @@ def args_eligible(args, _depth=0, _budget=None):
             _budget[0] -= 1
             if not a:
                 continue
-            ktypes = set(map(type, a))
-            vtypes = set(map(type, a.values()))
-            if not ktypes <= set(_EXACT_SCALARS):
+            if not element_types_subset(a, _EXACT_SCALARS):
                 return False
-            if vtypes <= set(_EXACT_SCALARS):
+            if element_types_subset(a.values(), _EXACT_SCALARS):
                 continue
-            if vtypes <= set(_EXACT_SCALARS) | {list, tuple, dict}:
+            if element_types_subset(a.values(), container_types):
                 if not args_eligible(
                         [x for x in a.values()
-                         if type(x) in (list, tuple, dict)],
+                         if is_exact(type(x), (list, tuple, dict))],
                         _depth + 1, _budget):
                     return False
                 continue
             return False
-        if t.__module__ == "numpy" and t.__name__ == "ndarray":
-            # Object-dtype elements could run __deepcopy__.
-            if a.dtype.kind == "O":
-                return False
-            continue
-        if t.__module__ == "numpy" and hasattr(a, "dtype") and \
-                hasattr(a, "item"):
+        # Exact ndarray / NumPy scalar via the trusted classifier;
+        # object-bearing dtypes (incl. structured hasobject) are
+        # ineligible because deepcopy would execute element code.
+        if eligible_descriptor(_trust_classify(a)):
             continue
         return False
     return True
