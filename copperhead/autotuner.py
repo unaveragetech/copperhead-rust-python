@@ -25,6 +25,7 @@ import copy
 import itertools
 import math
 import statistics
+import struct
 import time
 import warnings
 from typing import NamedTuple
@@ -254,31 +255,52 @@ def _copy_args(args, readonly):
             copied_arrays.extend(arrs)
     if copied_arrays:
         import numpy as _np
-        roots = {}
+        # Reconstruct the full base chain, not just a view over
+        # the root: intermediate bases have their own shape /
+        # strides / writeability / hidden contents, and
+        # view.base identity is observable.  The ultimate root
+        # copy preserves hidden contents outside every view;
+        # its writeability is restored too (a readonly root
+        # behind a view must not come back writeable).
+        all_nodes = {}
         for arr in copied_arrays:
-            if id(arr) in memo:
-                continue
+            node = arr
+            while is_ndarray(node):
+                all_nodes[id(node)] = node
+                node = node.base
             ultimate = arr
             while is_ndarray(ultimate.base):
                 ultimate = ultimate.base
             if ultimate.base is not None:
                 raise ValueError(
                     "ndarray buffer graph cannot be preserved")
-            if id(ultimate) not in roots:
-                roots[id(ultimate)] = _np.array(
-                    ultimate, copy=True, order="K")
-            root_copy = roots[id(ultimate)]
-            if arr is ultimate:
-                view = root_copy
-            else:
-                view = _np.ndarray(
-                    arr.shape, dtype=arr.dtype, buffer=root_copy,
-                    offset=arr.ctypes.data - ultimate.ctypes.data,
-                    strides=arr.strides)
-            memo[id(arr)] = view
+        # Roots first, then views in chain order (a view's
+        # buffer is its immediate base copy, so .base matches).
+        pending = [a for a in all_nodes.values()
+                   if id(a) not in memo]
+        while pending:
+            progressed = False
+            for arr in list(pending):
+                if arr.base is None:
+                    memo[id(arr)] = _np.array(
+                        arr, copy=True, order="K")
+                elif id(arr.base) in memo:
+                    memo[id(arr)] = _np.ndarray(
+                        arr.shape, dtype=arr.dtype,
+                        buffer=memo[id(arr.base)],
+                        offset=arr.ctypes.data -
+                        arr.base.ctypes.data,
+                        strides=arr.strides)
+                else:
+                    continue
+                pending = [x for x in pending if x is not arr]
+                progressed = True
+            if not progressed:
+                raise ValueError(
+                    "ndarray buffer graph cannot be preserved")
         # Writeability after all views exist (a readonly root
         # must not block constructing its views).
-        for arr in copied_arrays:
+        for arr in all_nodes.values():
             view = memo[id(arr)]
             if not arr.flags["WRITEABLE"]:
                 view.flags.writeable = False
@@ -338,11 +360,15 @@ def benchmark(fn, args, reps=5, readonly_indices=()):
 
 
 def _float_match(expected, actual):
-    """Float equality; NaN sign and signed zero are strict."""
+    """Float equality; NaN payload/sign and signed zero strict.
+
+    NaN payloads are observable (struct.pack / numpy view), so
+    two NaNs match only with identical bit patterns -- sign
+    alone let a candidate rewrite the payload and still verify.
+    """
     if math.isnan(expected) or math.isnan(actual):
-        return math.isnan(expected) and math.isnan(actual) and \
-            math.copysign(1.0, expected) == \
-            math.copysign(1.0, actual)
+        return struct.pack(">d", expected) == \
+            struct.pack(">d", actual)
     if expected != actual:
         return False
     # Equal and nonzero (or infinite): sign already agrees.
@@ -364,20 +390,32 @@ def _numpy_scalar_match(expected, actual):
         import numpy as _np
         if kind == "f":
             if _np.isnan(expected) or _np.isnan(actual):
-                return bool(_np.isnan(expected)) and \
-                    bool(_np.isnan(actual)) and \
-                    bool(_np.signbit(expected)) == \
-                    bool(_np.signbit(actual))
+                # Payload-exact: raw bytes of the scalar.
+                return expected.tobytes() == actual.tobytes()
             return bool(expected == actual) and \
                 bool(_np.signbit(expected)) == \
                 bool(_np.signbit(actual))
         if kind == "c":
+            if _np.isnan(expected.real) or _np.isnan(actual.real) \
+                    or _np.isnan(expected.imag) or \
+                    _np.isnan(actual.imag):
+                return expected.tobytes() == actual.tobytes()
             return _complex_match(complex(expected), complex(actual))
         if kind == "O":
             return expected is actual
         return bool(expected == actual)
     except Exception:
         return False
+
+
+def _array_chain(arr):
+    """[arr, base, ..., ultimate root] for exact ndarrays."""
+    chain = []
+    node = arr
+    while is_ndarray(node):
+        chain.append(node)
+        node = node.base
+    return chain
 
 
 def _ndarray_match(expected, actual, metadata=True):
@@ -394,21 +432,36 @@ def _ndarray_match(expected, actual, metadata=True):
             expected.shape != actual.shape:
         return False
     if metadata:
-        if expected.strides != actual.strides or \
-                bool(expected.flags["WRITEABLE"]) != \
-                bool(actual.flags["WRITEABLE"]) or \
-                (expected.base is None) != (actual.base is None):
+        # Full base chain + ultimate root: shape/strides/
+        # writeability/offset at every level, and the root's
+        # hidden contents (elements outside the view are
+        # caller-visible through the base and through later
+        # mutation).  Comparing only the immediate base let a
+        # candidate return a view over a different root buffer
+        # with different hidden data / root writeability.
+        echain, achain = _array_chain(expected), _array_chain(actual)
+        if len(echain) != len(achain):
             return False
-        eb, ab = expected.base, actual.base
-        if is_ndarray(eb) and is_ndarray(ab):
-            if eb.dtype != ab.dtype or eb.shape != ab.shape or \
-                    eb.strides != ab.strides or \
-                    bool(eb.flags["WRITEABLE"]) != \
-                    bool(ab.flags["WRITEABLE"]) or \
-                    expected.ctypes.data - eb.ctypes.data != \
-                    actual.ctypes.data - ab.ctypes.data:
+        if (expected.base is None) != (actual.base is None):
+            return False
+        if expected.base is not None and \
+                not is_ndarray(expected.base) and \
+                type(expected.base) is not type(actual.base):
+            return False
+        for e_node, a_node in zip(echain, achain):
+            if e_node.dtype != a_node.dtype or \
+                    e_node.shape != a_node.shape or \
+                    e_node.strides != a_node.strides or \
+                    bool(e_node.flags["WRITEABLE"]) != \
+                    bool(a_node.flags["WRITEABLE"]):
                 return False
-        elif eb is not None and type(eb) is not type(ab):
+            if is_ndarray(e_node.base) and is_ndarray(a_node.base):
+                if e_node.ctypes.data - e_node.base.ctypes.data != \
+                        a_node.ctypes.data - a_node.base.ctypes.data:
+                    return False
+        eroot, aroot = echain[-1], achain[-1]
+        if eroot is not expected and \
+                not _ndarray_match(eroot, aroot, metadata=False):
             return False
     kind = expected.dtype.kind
     if kind == "O":
@@ -416,29 +469,25 @@ def _ndarray_match(expected, actual, metadata=True):
         return expected is actual
     try:
         import numpy as _np
-        if kind == "f":
-            return bool(((_np.isnan(expected) &
-                          _np.isnan(actual) &
-                          (_np.signbit(expected) ==
-                           _np.signbit(actual))) |
-                         ((expected == actual) &
-                          (_np.signbit(expected) ==
-                           _np.signbit(actual)))).all())
-        if kind == "c":
-            return bool(((_np.isnan(expected.real) &
-                          _np.isnan(actual.real) &
-                          (_np.signbit(expected.real) ==
-                           _np.signbit(actual.real))) |
-                         ((expected.real == actual.real) &
-                          (_np.signbit(expected.real) ==
-                           _np.signbit(actual.real)))).all()) and \
-                bool(((_np.isnan(expected.imag) &
-                       _np.isnan(actual.imag) &
-                       (_np.signbit(expected.imag) ==
-                        _np.signbit(actual.imag))) |
-                      ((expected.imag == actual.imag) &
-                       (_np.signbit(expected.imag) ==
-                        _np.signbit(actual.imag)))).all())
+        if kind in ("f", "c"):
+            # Byte equality: signed zero and NaN payloads strict.
+            # (Long-double padding bytes are not value bits, so
+            # oversized dtypes fall back to sign comparison.)
+            if expected.dtype.itemsize <= (8 if kind == "f" else 16):
+                return expected.tobytes() == actual.tobytes()
+            if kind == "f":
+                return bool(((_np.isnan(expected) &
+                              _np.isnan(actual) &
+                              (_np.signbit(expected) ==
+                               _np.signbit(actual))) |
+                             ((expected == actual) &
+                              (_np.signbit(expected) ==
+                               _np.signbit(actual)))).all())
+            return _complex_match(
+                complex(expected.flat[0]) if expected.size else 0j,
+                complex(actual.flat[0]) if actual.size else 0j) \
+                if expected.size <= 1 else bool(
+                    (expected == actual).all())
         if kind == "V":
             # Structured/void: byte equality keeps signed zero and
             # NaN payloads strict (fail closed) without user code.
@@ -613,6 +662,27 @@ def _graph_match(exp_roots, act_roots, ndarray_metadata=True,
             if ab is not None and id(ab) in act_map and \
                     act_map[id(ab)] is not eb:
                 return False
+            # Ultimate root identity: a view whose root *is* an
+            # argument (or another result array) must map to the
+            # corresponding root, not a detached buffer with
+            # equal visible contents.
+            eroot = _array_chain(exp_arr)[-1]
+            aroot = _array_chain(act_arr)[-1]
+            if id(eroot) in exp_map and \
+                    exp_map[id(eroot)] is not aroot:
+                return False
+            if id(aroot) in act_map and \
+                    act_map[id(aroot)] is not eroot:
+                return False
+        for i in range(len(array_pairs)):
+            for j in range(i + 1, len(array_pairs)):
+                exp_root_i = _array_chain(array_pairs[i][0])[-1]
+                exp_root_j = _array_chain(array_pairs[j][0])[-1]
+                act_root_i = _array_chain(array_pairs[i][1])[-1]
+                act_root_j = _array_chain(array_pairs[j][1])[-1]
+                if (exp_root_i is exp_root_j) != \
+                        (act_root_i is act_root_j):
+                    return False
     if len(array_pairs) > _MAX_SHARING_ARRAYS:
         return False
     if len(array_pairs) > 1:
@@ -680,6 +750,25 @@ def _outcome_match(exp_result, exp_args, act_result, act_args,
                         scalar_identity=scalar_identity)
 
 
+def _warnings_match(expected, actual):
+    """Warning outcomes match by category *identity*.
+
+    Comparing category.__name__ let a candidate warn with a
+    distinct same-named class (or a subclass) and still verify;
+    warning filters and except clauses dispatch on the class
+    object, so identity is the semantics.  Message type identity
+    and text must match too.
+    """
+    if len(expected) != len(actual):
+        return False
+    for (ecat, emsg_type, emsg), (acat, amsg_type, amsg) in \
+            zip(expected, actual):
+        if ecat is not acat or emsg_type is not amsg_type or \
+                emsg != amsg:
+            return False
+    return True
+
+
 def tournament(candidates, args, reps=7, reference="python",
                readonly_indices=()):
     """candidates: {name: fn(list_of_args)}.  Returns (winner, table).
@@ -743,7 +832,8 @@ def tournament(candidates, args, reps=7, reference="python",
             warnings.simplefilter("always")
             result = fn(a)
         return result, tuple(
-            (w.category.__name__, str(w.message)) for w in caught)
+            (w.category, type(w.message), str(w.message))
+            for w in caught)
 
     if reference in candidates:
         ref_args = _copy_args(args, readonly)
@@ -780,7 +870,7 @@ def tournament(candidates, args, reps=7, reference="python",
                 failed.add(name)
                 continue
             if expected is not None:
-                if caught != expected_warnings or \
+                if not _warnings_match(expected_warnings, caught) or \
                         not _outcome_match(expected[0], expected[1],
                                            value, a):
                     if name == reference:

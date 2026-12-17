@@ -55,7 +55,7 @@ from .trust import (alias_analysis as _alias_analysis,
                     homogeneous_exact,
                     identity_risk_for_args as _identity_risk,
                     is_exact, is_ndarray as _trust_is_ndarray,
-                    return_provenance as _return_provenance,
+                    object_provenance as _return_provenance,
                     type_tag as _type_tag)
 
 __all__ = [
@@ -7849,8 +7849,25 @@ class JitFunction:
             desc = _trust_classify(a)
             kind = desc[0]
             if kind == "ndarray":
+                # Strides + full base chain + root shape/
+                # writeability/offset: a warmed choice for a
+                # contiguous owning array must not be reused
+                # for a strided view over a readonly root with
+                # hidden contents, or vice versa.
+                chain = []
+                node = a
+                while _trust_is_ndarray(node):
+                    chain.append((
+                        node.dtype.str, tuple(node.shape),
+                        tuple(node.strides),
+                        bool(node.flags["WRITEABLE"]),
+                        node.ctypes.data -
+                        node.base.ctypes.data
+                        if _trust_is_ndarray(node.base) else 0))
+                    node = node.base
                 parts.append(("ndarray", desc[1], desc[4],
-                              desc[5], desc[6], desc[7]))
+                              desc[5], desc[6], desc[7],
+                              tuple(chain)))
             elif kind == "numpy_scalar":
                 parts.append(("numpy_scalar", desc[1], desc[3]))
             elif kind in ("list", "tuple"):
@@ -7861,7 +7878,13 @@ class JitFunction:
                 parts.append(("dict", desc[1], value_tag))
             else:
                 parts.append((kind,))
-        return tuple(parts)
+        # Argument sharing pattern: a choice warmed with
+        # distinct containers must not be reused when the same
+        # object is passed twice (aliasing semantics differ).
+        sharing = tuple(
+            next(j for j in range(len(args)) if args[j] is args[i])
+            for i in range(len(args)))
+        return (tuple(parts), sharing)
 
     def _identity_decline(self, args):
         """Reason Rust reconstruction would lose return identity.
@@ -7995,6 +8018,16 @@ class JitFunction:
         key = self._auto_key(args, at)
         scope = key[:2]
         identity_decline = self._identity_decline(args)
+        if identity_decline:
+            # Per-call revalidation: a choice warmed on
+            # identity-safe values (small ints, unequal stored
+            # assignment, abs of a negative) must not bless this
+            # call.  Python for this call only; the cached
+            # choice stays valid for identity-safe calls.
+            self._engine_notes[key] = (
+                "auto: python (identity revalidation: "
+                f"{identity_decline})")
+            return "python"
         if key in self._engine_choice:
             return self._engine_choice[key]
         # Fast-path key from the ORIGINAL arguments: deepcopy of a

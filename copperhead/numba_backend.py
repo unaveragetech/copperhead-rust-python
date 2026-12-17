@@ -79,7 +79,7 @@ from .trust import (alias_analysis as _alias_analysis,
                     classify as _trust_classify, dtype_hasobject,
                     element_types_subset, homogeneous_exact,
                     identity_risk_for_args as _identity_risk,
-                    is_exact, return_provenance as _return_provenance,
+                    is_exact, object_provenance as _return_provenance,
                     type_tag as _type_tag,
                     is_ndarray as _trust_is_ndarray,
                     is_numpy_scalar as _trust_is_numpy_scalar,
@@ -4171,9 +4171,13 @@ class NumbaEngine:
                             record=True) as caught:
                         _warnings.simplefilter("always")
                         outcome["value"] = py_func(*py_args)
+                    # Category identity, not __name__: distinct
+                    # same-named warning classes are different
+                    # semantics, and reading __name__ off a user
+                    # warning class can run metaclass code.
                     outcome["warnings"] = tuple(
-                        (w.category.__name__, str(w.message))
-                        for w in caught)
+                        (w.category, type(w.message),
+                         str(w.message)) for w in caught)
                 except Exception as e:
                     outcome["error"] = e
 

@@ -616,10 +616,9 @@ def alias_sets(tree, roots):
 
 def _nested_tag(tag):
     kind = tag[0]
-    if kind in ("param", "element", "local", "local_value",
-                "unknown"):
-        return ("nested_" + kind,) + tag[1:]
-    return tag
+    if kind.startswith("nested_"):
+        return tag
+    return ("nested_" + kind,) + tag[1:]
 
 
 def _element_tag(tag):
@@ -630,7 +629,31 @@ def _element_tag(tag):
         return tag if kind == "element" else ("element", tag[1])
     if kind in ("local", "local_value"):
         return ("element_local", tag[1])
+    if kind in ("builtin", "concat_element"):
+        return ("element_unknown",)
     return ("element_unknown",)
+
+
+def _concat_tags(tags):
+    """Element provenance of a container concatenation/repetition.
+
+    ``a + b`` / ``a * 3`` build a fresh container holding the
+    *same* element objects.  Provenance alone does not know
+    whether a parameter is a container or a scalar (``a + b``
+    on floats is arithmetic), so the descriptor keeps the
+    operand tag and identity_risk_for_args decides from the
+    actual argument type.  Nested tags (elements of a local
+    literal) already describe element identity and pass through.
+    """
+    out = set()
+    for t in tags:
+        if t[0].startswith("nested_") or t[0] == "concat_element":
+            out.add(t)
+        elif t[0] in ("param", "element", "local"):
+            out.add(("concat_element", t))
+        # Unknown (global / unknown-call result): no provenance
+        # to track; x * GLOBAL_K is arithmetic, not repetition.
+    return out
 
 
 def return_provenance(tree, params):
@@ -694,14 +717,33 @@ def return_provenance(tree, params):
             if isinstance(func, _ast.Name):
                 name = func.id
                 if name in ("min", "max"):
-                    if len(node.args) == 1 and not node.keywords:
-                        # Selection from a container: an element.
-                        return {_element_tag(t) for t in
-                                expr_tags(node.args[0], depth + 1)}
+                    if len(node.args) == 1:
+                        # Selection from a container: an element,
+                        # or the default= object when empty.
+                        out = {_element_tag(t) for t in
+                               expr_tags(node.args[0], depth + 1)}
+                        for kw in node.keywords:
+                            if kw.arg == "default":
+                                out |= expr_tags(kw.value, depth + 1)
+                        return out
                     out = set()
                     for a in node.args:
                         out |= expr_tags(a, depth + 1)
                     return out
+                if name in ("int", "float", "abs", "str", "bytes",
+                            "round") and node.args:
+                    # Identity-preserving builtins, conditionally:
+                    # int(x) is x for exact int, float(x) is x for
+                    # exact float, abs/round(x) is x for exact int
+                    # (abs only when non-negative; abs(float) is a
+                    # fresh float), str/bytes(x) is x for exact
+                    # str/bytes.  The descriptor carries the inner
+                    # provenance; risk evaluation checks the actual
+                    # argument type/value per call, so a warmed
+                    # conversion call cannot bless a later identity
+                    # call of the same specialisation.
+                    return {("builtin", name, t) for t in
+                            expr_tags(node.args[0], depth + 1)}
                 if name in ("list", "tuple", "set", "frozenset",
                             "sorted", "reversed", "dict"):
                     out = set()
@@ -709,8 +751,8 @@ def return_provenance(tree, params):
                         out |= {_nested_tag(_element_tag(t))
                                 for t in expr_tags(a, depth + 1)}
                     return out
-                if name in ("len", "abs", "int", "float", "bool",
-                            "round", "ord", "sum", "str", "bytes",
+                if name in ("len", "bool",
+                            "ord", "sum",
                             "range", "enumerate", "zip", "type",
                             "isinstance", "repr", "hash", "id",
                             "format", "ascii", "chr", "hex", "oct",
@@ -725,9 +767,18 @@ def return_provenance(tree, params):
             if isinstance(func, _ast.Attribute):
                 base = expr_tags(func.value, depth + 1)
                 if func.attr in ("get", "pop", "setdefault"):
-                    return {_element_tag(t) for t in base}
-                if func.attr in ("keys", "values", "items",
-                                 "copy", "tolist"):
+                    # Stored element, or the default object.
+                    out = {_element_tag(t) for t in base}
+                    if len(node.args) > 1:
+                        out |= expr_tags(node.args[1], depth + 1)
+                    return out
+                if func.attr in ("keys", "items"):
+                    # Key objects themselves are stored identity.
+                    return {("nested_key_element", t[1])
+                            if t[0] == "param" else
+                            _nested_tag(_element_tag(t))
+                            for t in base}
+                if func.attr in ("values", "copy", "tolist"):
                     return {_nested_tag(_element_tag(t))
                             for t in base}
                 if func.attr in ("item",):
@@ -735,13 +786,14 @@ def return_provenance(tree, params):
                 return set()
             return {("unknown",)}
         if isinstance(node, _ast.BinOp):
-            # Container concatenation keeps element identity.
-            if isinstance(node.op, _ast.Add):
-                left = expr_tags(node.left, depth + 1)
-                right = expr_tags(node.right, depth + 1)
-                if any(t[0].startswith("nested_")
-                       for t in left | right):
-                    return left | right
+            # Container concatenation / repetition keeps element
+            # identity: a+b and a*3 hold the same element objects
+            # (repeatedly, for repetition).  Scalar +/* is
+            # arithmetic; the concat_element descriptor lets risk
+            # evaluation distinguish by actual argument type.
+            if isinstance(node.op, (_ast.Add, _ast.Mult)):
+                return (_concat_tags(expr_tags(node.left, depth + 1)) |
+                        _concat_tags(expr_tags(node.right, depth + 1)))
             return set()
         if isinstance(node, (_ast.ListComp, _ast.SetComp,
                              _ast.GeneratorExp)):
@@ -831,7 +883,19 @@ def return_provenance(tree, params):
                 cur = prov.get(nm, set())
                 new = {t for t in cur
                        if t[0] in ("local", "nested_param",
-                                   "nested_element")}
+                                   "nested_element",
+                                   "concat_element")}
+                # Container augassign (x += y / x *= n) keeps the
+                # container and gains the other side's elements.
+                if isinstance(node.op, (_ast.Add, _ast.Mult)) and \
+                        any(t[0] in ("local", "param",
+                                     "nested_param",
+                                     "nested_element",
+                                     "concat_element")
+                            for t in cur):
+                    # Only a container target gains elements;
+                    # scalar accumulation (s += x) is arithmetic.
+                    new |= _concat_tags(expr_tags(node.value))
                 new.add(("local_value", nm))
                 if new != cur:
                     prov[nm] = new
@@ -882,7 +946,115 @@ def return_provenance(tree, params):
             for (kind, name), count in seen.items():
                 if count > 1:
                     descriptors.add(("shared", name))
+            # Shared local provenance through alias names:
+            # x = a + 1.0; y = x; return (x, y) -- the two
+            # elements carry the same local_value tag even though
+            # the names differ, and native reconstruction would
+            # make two distinct floats.  Count provenance tags
+            # with multiplicity over the returned structure.
+            counts = {}
+
+            def count_visit(node):
+                if isinstance(node, (_ast.Tuple, _ast.List,
+                                     _ast.Set)):
+                    for elt in node.elts:
+                        count_visit(elt)
+                elif isinstance(node, _ast.Dict):
+                    for k in node.keys:
+                        if k is not None:
+                            count_visit(k)
+                    for v in node.values:
+                        count_visit(v)
+                else:
+                    for t in expr_tags(node):
+                        counts[t] = counts.get(t, 0) + 1
+
+            count_visit(value)
+            for t, count in counts.items():
+                if count > 1 and t[0] in (
+                        "nested_local_value", "nested_local",
+                        "local_value", "local",
+                        # x = a + 1.0; y = x; return (x, y):
+                        # both elements carry the same computed-
+                        # value provenance tag.  Two separate
+                        # computations with the same tag decline
+                        # conservatively -- sharing cannot be
+                        # disproven flow-insensitively.
+                        "nested_concat_element", "concat_element",
+                        "nested_builtin", "builtin"):
+                    descriptors.add(("shared_local", t[-1]))
+    # Mutation provenance: storing an identity-bearing object
+    # into a container (a[0] = b, a.append(b), a['x'] = b[0])
+    # makes that object's identity caller-visible through the
+    # container.  By-value copy-back reconstructs an equal but
+    # distinct object -- or worse, reuses the equal-valued object
+    # already stored there (a[0] = b where a[0] == b but
+    # a[0] is not b).  Descriptors record container + value
+    # provenance for every store; risk evaluation declines when
+    # the stored object has observable identity.
+    def store_descriptors(container_node, value_node,
+                          elements=False):
+        out = set()
+        for ct in expr_tags(container_node):
+            vtags = expr_tags(value_node)
+            if elements:
+                vtags = {_element_tag(t) for t in vtags} | \
+                    {t for t in vtags
+                     if t[0].startswith("nested_")}
+            for vt in vtags:
+                out.add(("store", ct, vt))
+        return out
+
+    for node in _ast.walk(tree):
+        if isinstance(node, (_ast.Assign, _ast.AnnAssign)):
+            value = node.value
+            if value is None:
+                continue
+            targets = node.targets if isinstance(
+                node, _ast.Assign) else [node.target]
+            for t in targets:
+                for sub in _ast.walk(t):
+                    if isinstance(sub, _ast.Subscript):
+                        descriptors |= store_descriptors(
+                            sub.value, value)
+                        # The key object itself is stored too
+                        # (dict keys; list indices are not stored).
+                        if not isinstance(sub.slice, _ast.Slice):
+                            for ct in expr_tags(sub.value):
+                                for vt in expr_tags(sub.slice):
+                                    descriptors.add(
+                                        ("store_key", ct, vt))
+                    elif isinstance(sub, _ast.Attribute):
+                        descriptors.add(("store_unknown",))
+        elif isinstance(node, _ast.Call) and \
+                isinstance(node.func, _ast.Attribute):
+            attr = node.func.attr
+            base = node.func.value
+            if attr in ("append", "insert", "add") and node.args:
+                descriptors |= store_descriptors(
+                    base, node.args[-1])
+            elif attr in ("extend", "update") and node.args:
+                descriptors |= store_descriptors(
+                    base, node.args[0], elements=True)
+            elif attr == "setdefault" and len(node.args) > 1:
+                descriptors |= store_descriptors(
+                    base, node.args[1])
+                descriptors |= store_descriptors(
+                    base, node.args[0])
     return frozenset(descriptors)
+
+
+def object_provenance(tree, params):
+    """Shared object-provenance IR for every engine.
+
+    One analysis, consumed identically by the Rust guard, the
+    Numba guard and the auto tournament/revalidation path, so a
+    form one engine declines cannot slip through another (or
+    through a cached auto choice warmed on identity-safe
+    values).  Currently the return+mutation provenance
+    descriptors of return_provenance().
+    """
+    return return_provenance(tree, params)
 
 
 def _scalar_identity_observable(v):
@@ -890,7 +1062,8 @@ def _scalar_identity_observable(v):
     if t is float or t is str or t is bytes or t is complex:
         return True
     if t is int:
-        return abs(v) > 256
+        # CPython caches -5..256 only; -6 is a fresh object.
+        return not -5 <= v <= 256
     if is_exact(t, (list, dict, tuple, set, frozenset)) or \
             is_ndarray(v) or is_numpy_scalar(v):
         return True
@@ -917,7 +1090,7 @@ def _element_identity_observable(a):
     # element would expose.
     if element_types_subset(vals, (int,)):
         try:
-            return max(vals) > 256 or min(vals) < -256
+            return max(vals) > 256 or min(vals) < -5
         except Exception:
             return True
     if element_types_subset(vals, (bool, type(None))):
@@ -925,43 +1098,159 @@ def _element_identity_observable(a):
     return True
 
 
+def _builtin_identity_observable(name, v):
+    """True if builtin ``name(v)`` is ``v`` itself, observably."""
+    t = type(v)
+    if name in ("int", "round"):
+        return t is int and _scalar_identity_observable(v)
+    if name == "abs":
+        return t is int and v >= 0 and \
+            _scalar_identity_observable(v)
+    if name == "float":
+        return t is float
+    if name == "str":
+        return t is str
+    if name == "bytes":
+        return t is bytes
+    return False
+
+
+def _tag_identity_observable(tag, args):
+    """True if provenance ``tag`` denotes an object whose identity
+    native by-value reconstruction would lose for these args."""
+    kind = tag[0]
+    if kind.startswith("nested_"):
+        return _tag_identity_observable(
+            (kind[len("nested_"):],) + tag[1:], args)
+    if kind == "param":
+        i = tag[1]
+        return i < len(args) and \
+            _scalar_identity_observable(args[i])
+    if kind == "element":
+        i = tag[1]
+        return i < len(args) and \
+            _element_identity_observable(args[i])
+    if kind == "key_element":
+        i = tag[1]
+        if i >= len(args) or type(args[i]) is not dict:
+            return True
+        keys = list(args[i].keys())
+        if not keys:
+            return False
+        if element_types_subset(keys, (int,)):
+            return max(keys) > 256 or min(keys) < -5
+        if element_types_subset(keys, (bool, type(None))):
+            return False
+        return True
+    if kind == "builtin":
+        name, inner = tag[1], tag[2]
+        if inner[0] == "param" and inner[1] < len(args):
+            return _builtin_identity_observable(
+                name, args[inner[1]])
+        if inner[0] == "element" and inner[1] < len(args):
+            a = args[inner[1]]
+            if is_ndarray(a) or type(a) in (str, bytes):
+                return False
+            vals = (list(a.keys()) + list(a.values())
+                    if type(a) is dict else
+                    list(a) if is_exact(
+                        type(a), (list, tuple, set, frozenset))
+                    else [])
+            return any(_builtin_identity_observable(name, v)
+                       for v in vals)
+        # Local/unknown inner: identity vs the local is only
+        # observable if also shared/returned, which the shared
+        # descriptors cover; unknown fails closed.
+        return inner[0] in ("unknown", "element_unknown")
+    if kind == "concat_element":
+        inner = tag[1]
+        if inner[0] == "param" and inner[1] < len(args):
+            a = args[inner[1]]
+            return type(a) in (list, tuple) and \
+                _element_identity_observable(a)
+        if inner[0] == "element":
+            # a[0] + b[0]: concatenation only if the elements
+            # are themselves containers; scalar element
+            # arithmetic carries no element identity.
+            i = inner[1]
+            if i >= len(args):
+                return True
+            a = args[i]
+            vals = (list(a.values()) if type(a) is dict else
+                    list(a) if is_exact(
+                        type(a), (list, tuple, set, frozenset))
+                    else [])
+            return any(type(v) in (list, tuple) and
+                       _element_identity_observable(v)
+                       for v in vals)
+        if inner[0] == "unknown":
+            return True
+        return False    # local container: nested tags cover it
+    if kind in ("unknown", "element_unknown"):
+        return True
+    return False        # local / local_value / element_local
+
+
 def identity_risk_for_args(descriptors, args,
                            allow_direct_param=False):
     """Decline reason if native reconstruction would lose identity.
+
+    Evaluated per call against the actual arguments: a cached
+    specialisation / auto choice warmed on identity-safe values
+    (small ints, unequal assignment, abs of a negative) must not
+    bless a later call whose identity is observable.
 
     ``allow_direct_param``: the engine identity-maps a sole direct
     parameter return (Numba), so ``("param", i)`` alone is safe.
     """
     for desc in descriptors:
         kind = desc[0]
-        if kind == "param":
-            if allow_direct_param:
-                continue
-            i = desc[1]
-            if i < len(args) and \
-                    _scalar_identity_observable(args[i]):
-                return ("identity return of a parameter cannot be "
-                        "reconstructed by value")
-        elif kind in ("element", "nested_element"):
-            i = desc[1]
-            if i < len(args) and \
-                    _element_identity_observable(args[i]):
-                return ("identity of a stored element (subscript / "
-                        "unpack / min-max selection) cannot be "
-                        "reconstructed by value")
-        elif kind == "nested_param":
-            i = desc[1]
-            if i < len(args) and \
-                    _scalar_identity_observable(args[i]):
-                return ("nested mutable/scalar parameter identity "
-                        "inside a returned container cannot be "
-                        "reconstructed by value")
-        elif kind in ("shared", "element_unknown",
-                      "nested_unknown", "unknown"):
+        if kind == "param" and allow_direct_param:
+            continue
+        if kind in ("shared", "shared_local", "store_unknown"):
             return ("shared/local object identity inside a "
                     "returned structure cannot be reconstructed "
                     "by value")
-        elif kind in ("local_value", "nested_local_value",
-                      "local", "nested_local", "element_local"):
+        if kind in ("store", "store_key"):
+            _k, container_tag, value_tag = desc
+            # Ndarray stores convert to the dtype scalar: the
+            # stored object's identity is not retained.
+            if container_tag[0] == "param" and \
+                    container_tag[1] < len(args) and \
+                    is_ndarray(args[container_tag[1]]):
+                continue
+            if kind == "store_key":
+                # Only dict keys are stored objects.  Str/bytes/
+                # small-int keys reconstruct to the interned/
+                # cached object; other key objects (float,
+                # tuple, big int) keep identity observably.
+                if container_tag[0] == "param" and \
+                        container_tag[1] < len(args) and \
+                        type(args[container_tag[1]]) is not dict:
+                    continue
+                if value_tag[0] == "param" and \
+                        value_tag[1] < len(args) and \
+                        type(args[value_tag[1]]) in (str, bytes):
+                    continue
+            # Storing a computed local into a container exposes
+            # no second reference; storing a parameter / stored
+            # element / identity-builtin result does -- copy-back
+            # would substitute an equal-but-distinct object (or
+            # reuse the equal object already there).
+            if value_tag[0] in ("local", "local_value",
+                                "element_local",
+                                "nested_local",
+                                "nested_local_value"):
+                continue
+            if _tag_identity_observable(value_tag, args):
+                return ("identity of an object stored into a "
+                        "container (assignment / append / "
+                        "setdefault) cannot be reconstructed "
+                        "by value")
             continue
+        if _tag_identity_observable(desc, args):
+            return ("object identity (parameter / stored element "
+                    "/ selection / identity builtin / container "
+                    "concatenation) cannot be reconstructed "
+                    "by value")
     return None

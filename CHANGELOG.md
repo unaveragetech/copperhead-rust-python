@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.3.13 — 2026-12-17
+
+### Fixed
+- **Object provenance IR (shared).** One provenance analysis
+  (`object_provenance`) now feeds the Rust guard, the Numba
+  guard and auto revalidation, covering return *and* mutation
+  identity: small-int cache bound corrected to -5..256 (``-6``
+  is a fresh object), equal-valued assignment provenance
+  (``a[0] = b`` where ``a[0] == b`` but ``a[0] is not b`` no
+  longer reuses the stored object), identity builtins
+  (``int``/``float``/``abs``/``round``/``str``/``bytes``,
+  ``min``/``max``, ``dict.get`` defaults), shared local scalars
+  through alias names (``x = a + 1.0; y = x; return (x, y)``),
+  and list/tuple concatenation + repetition element identity.
+  Identity risk is evaluated per call against the actual
+  arguments, and a warmed auto choice is revalidated before
+  reuse, so identity-safe warm-up values cannot bless a later
+  identity-observable call.
+- **Ndarray root buffer identity.** Tournament state comparison
+  checks the full base chain and the ultimate root's hidden
+  contents and writeability; argument copying reconstructs the
+  base chain over one copied root, preserving root identity
+  relations, offsets, strides and writeability at every level.
+- **Warning class identity + NaN payload.** Warning outcomes
+  compare category/message type by identity, not ``__name__``;
+  NaN comparison is payload-exact (float, complex, NumPy
+  scalars and arrays), not sign-only.
+
 ## 1.3.12 — 2026-12-17
 
 ### Fixed
