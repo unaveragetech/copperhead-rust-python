@@ -9,7 +9,7 @@
 </div>
 
 Every number on this page was measured in one run of
-[`benchmarks/showcase.py`](benchmarks/showcase.py) on 2026-12-16:
+[`benchmarks/showcase.py`](benchmarks/showcase.py) on 2026-12-16 with Copperhead 1.2.7:
 Python 3.12.3, Linux x86_64, 4 cores, rustc 1.100.1. Each case ran in pure
 Python and under `@cp.jit`, **results verified equal**, best of 3, compile
 time excluded from the speed-up (and reported separately below).
@@ -26,14 +26,14 @@ python benchmarks/showcase.py --charts
 
 | workload | CPython | `@cp.jit` | speed-up |
 |---|---:|---:|---:|
-| N-body gravity, 20,000 steps | 227 ms | 3.7 ms | **60.5×** |
-| Monte Carlo π, 2M samples | 1,274 ms | 21.0 ms | **60.5×** |
-| Matrix multiply 90×90×90 | 78 ms | 1.3 ms | **59.4×** |
-| Collatz up to 300,000 | 3,765 ms | 99.7 ms | **37.8×** |
-| Mandelbrot 400×400 | 1,612 ms | 49.0 ms | **32.9×** |
-| fib(30), plain recursion | 184 ms | 9.1 ms | **20.3×** |
-| Sieve of Eratosthenes, n = 5M | 907 ms | 88.1 ms | **10.3×** |
-| Raytrace grid 400×400 | 118 ms | 15.0 ms | **7.9×** |
+| N-body gravity, 20,000 steps | 223 ms | 3.7 ms | **60.4×** |
+| Monte Carlo π, 2M samples | 1,300 ms | 21.0 ms | **62.0×** |
+| Matrix multiply 90×90×90 | 87 ms | 1.3 ms | **68.3×** |
+| Collatz up to 300,000 | 3,719 ms | 101.1 ms | **36.8×** |
+| Mandelbrot 400×400 | 1,566 ms | 48.6 ms | **32.2×** |
+| fib(30), plain recursion | 179 ms | 8.5 ms | **21.0×** |
+| Sieve of Eratosthenes, n = 5M | 904 ms | 87.1 ms | **10.4×** |
+| Raytrace grid 400×400 | 114 ms | 14.8 ms | **7.7×** |
 
 ![The race: Collatz, Python vs Copperhead](docs/assets/race.gif)
 
@@ -45,7 +45,7 @@ with live counters, then read the Python next to the actual generated Rust.
 Works as a local file too: [`docs/viewer.html`](docs/viewer.html). Regenerate
 everything with `python benchmarks/animated.py`.
 
-## 🎬 Real-time animation: 1 fps vs 40 fps
+## 🎬 Real-time animation: 1 fps vs 38 fps
 
 Benchmarks are numbers. This is a movie. One Python function draws a
 morphing Mandelbrot zoom through Seahorse Valley — orbit-trap glow, a
@@ -58,11 +58,11 @@ pre-rendered in the measurement: every frame is the function running.
 
 | | CPython | `@cp.jit` |
 |---|---:|---:|
-| ms per frame | 992 ms | 25.2 ms |
-| frames per second | **1.0 fps** | **39.7 fps** |
+| ms per frame | 982 ms | 26.1 ms |
+| frames per second | **1.0 fps** | **38.3 fps** |
 | frames measured | 48 | 120 |
 
-**39× faster** — the difference between a slideshow and an animation.
+**37.6× faster** — the difference between a slideshow and an animation.
 Sampled frames from both sides were verified **exactly equal**, pixel for
 pixel: same function, same output, one decorator.
 
@@ -97,7 +97,7 @@ def render_frame(w, h, t):
             out[py * w + px] = shade
     return out
 
-jitted = cp.jit(render_frame)   # 1.0 fps -> 39.7 fps
+jitted = cp.jit(render_frame)   # 1.0 fps -> 38.3 fps
 ```
 
 Full function, measurement, GIF and viewer generation:
@@ -371,6 +371,38 @@ access can only receive an index `ix()` already validated.
   and the FFI entry point. Everything else is checked arithmetic returning
   error codes; a wrong answer is treated as a bug, not a trade-off.
 
+## 🚀 Forward optimizer (1.2.7): plain vs `optimize="forward"`
+
+Opt-in level-4 forward optimization, strict semantics, differential
+verification with per-transform rollback. Measured 2026-12-16,
+Copperhead 1.2.7, Python 3.12.3, Linux x86_64, rustc 1.100.1,
+median of 5, results verified equal
+(`python benchmarks/optimizer_showcase.py`):
+
+| workload | plain `@cp.jit` | forward L4 | forward vs plain |
+|---|---:|---:|---:|
+| N-body gravity (20k steps) | 3.81 ms | 3.97 ms | **0.96×** |
+| Raytrace grid 400x400 | 15.39 ms | 20.03 ms | **0.77×** |
+| Matrix multiply 90x90x90 | 1.28 ms | 1.25 ms | **1.02×** |
+| Monte Carlo pi (2M samples) | 21.94 ms | 7.53 ms | **2.91×** |
+| Mandelbrot 400x400 | 80.44 ms | 51.82 ms | **1.55×** |
+| Collatz up to 300,000 | 100.39 ms | 119.38 ms | **0.84×** |
+| Sieve n=5,000,000 | 91.54 ms | 91.68 ms | **1.00×** |
+| fib(30) recursion | 8.63 ms | 8.64 ms | **1.00×** |
+| Arithmetic series n=10M | 5.47 ms | 0.01 ms | **700.49×** |
+| Dot product 200k | 128.76 ms | 42.99 ms | **3.00×** |
+
+![Forward optimizer speed-up by workload](docs/assets/optimizer.png)
+
+Biggest wins are algorithmic: arithmetic series collapses O(n) to
+O(1) (**700×**), dot product **3.00×**, Monte Carlo **2.91×**,
+Mandelbrot **1.55×**. Honest regressions are shown, not hidden:
+raytrace 0.77×, Collatz 0.84×, N-body 0.96× at level 4 — where
+rustc already optimizes the plain form well, extra transforms can
+hurt code layout. Sieve and fib are unchanged (1.00×). Full
+optimizer design, levels 0–5 and standalone Rust export:
+[`docs/OPTIMIZER.md`](docs/OPTIMIZER.md).
+
 ## 🦀 vs hand-written Rust: median 60% plain, 62% forward, exact semantics included
 
 Faster than CPython is the easy claim. The harder question: how close
@@ -508,7 +540,7 @@ Sampled frames verified exactly equal; fps measured over
 | [Raytracer — spheres, shadows, reflections](https://unaveragetech.github.io/copperhead-rust-python/compare-raytrace.html) | 127 ms (7.9 fps) | 8.0 ms (124 fps) | **16×** |
 | [Caustics — iterated domain folding](https://unaveragetech.github.io/copperhead-rust-python/compare-plasma.html) | 169 ms (5.9 fps) | 19.5 ms (51 fps) | **9×** |
 | [Reaction–diffusion — Gray–Scott](https://unaveragetech.github.io/copperhead-rust-python/compare-grayscott.html) | 219 ms (4.6 fps) | 7.4 ms (136 fps) | **30×** |
-| [Mandelbrot zoom](https://unaveragetech.github.io/copperhead-rust-python/realtime.html) | 992 ms (1.0 fps) | 25.2 ms (40 fps) | **39×** |
+| [Mandelbrot zoom](https://unaveragetech.github.io/copperhead-rust-python/realtime.html) | 982 ms (1.0 fps) | 26.1 ms (38 fps) | **37.6×** |
 
 ### Galaxy — 1,100-body gravity
 

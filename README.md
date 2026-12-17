@@ -9,7 +9,7 @@
 [![PyPI](https://img.shields.io/pypi/v/copperhead-rust-python?color=orange&logo=pypi&logoColor=white)](https://pypi.org/project/copperhead-rust-python/)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue?logo=python&logoColor=white)](https://python.org)
 [![Rust](https://img.shields.io/badge/compiled%20with-rustc-dea584?logo=rust&logoColor=white)](https://rustup.rs)
-[![Tests](https://img.shields.io/badge/tests-124%20passing-brightgreen)](https://github.com/unaveragetech/copperhead-rust-python/tree/main/copperhead/tests)
+[![Tests](https://img.shields.io/badge/tests-258%20passing-brightgreen)](https://github.com/unaveragetech/copperhead-rust-python/tree/main/copperhead/tests)
 [![License](https://img.shields.io/badge/license-SDUC%201.1-green)](https://github.com/unaveragetech/copperhead-rust-python/blob/main/LICENSE)
 
 </div>
@@ -44,7 +44,7 @@ Measured 2026-12-16, Python 3.12.3, Linux x86_64, best of 3, compile excluded, r
 
 Speed-ups depend on the workload; code dominated by calls into other libraries will not speed up.
 
-**[📊 Full showcase](SHOWCASE.md)** — N-body at 60×, Monte Carlo π at 60×, raytracing, thread scaling, and a tour of every feature, all measured with results verified equal. Also measured there: against **hand-written Rust** on identical algorithms, generated code runs at a median **51% of hand-written speed** (32–79% across seven cases) — the itemised price of exact CPython semantics ([full analysis](benchmarks/handwritten/RESULTS.md)). Below: a real-time Mandelbrot animation computed frame by frame by one Python function — **CPython 1.0 fps, Copperhead 39.7 fps**:
+**[📊 Full showcase](SHOWCASE.md)** — N-body at 60×, Monte Carlo π at 62×, forward optimizer up to 700× on algorithmic shapes, raytracing, thread scaling, and a tour of every feature, all measured with results verified equal. Also measured there: against **hand-written Rust** on identical algorithms, generated code runs at a median **60% of hand-written speed plain, 62% with the forward optimizer** (17 workloads) — the itemised price of exact CPython semantics ([full analysis](benchmarks/handwritten/RESULTS.md)). Below: a real-time Mandelbrot animation computed frame by frame by one Python function — **CPython 1.0 fps, Copperhead 38.3 fps**:
 
 ![Real-time race: CPython vs Copperhead](https://raw.githubusercontent.com/unaveragetech/copperhead-rust-python/main/docs/assets/realtime-race.gif)
 

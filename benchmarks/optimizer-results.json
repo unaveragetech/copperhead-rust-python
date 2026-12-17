@@ -1,0 +1,108 @@
+{
+ "copperhead": "1.2.7",
+ "python": "3.12.3",
+ "platform": "Linux x86_64",
+ "cores": 4,
+ "rows": [
+  {
+   "case": "N-body gravity (20k steps)",
+   "plain_ms": 3.8126660001580603,
+   "forward_ms": 3.971202999309753,
+   "forward_speedup": 0.9600783442248486,
+   "equal": true,
+   "explain_tail": [
+    "compiled to Rust (int); optimizer v7: 867->62 lines, helpers 70->4, checked 7->0, helper calls 33->2 [dead_preludex105, loop_idiomx4, bounds_elisionx21, const_propagationx40, depth_param_elisionx2, dead_preludex1, readable_namesx3]; differential check vs plain build: passed"
+   ]
+  },
+  {
+   "case": "Raytrace grid 400x400",
+   "plain_ms": 15.39279499957047,
+   "forward_ms": 20.033353999679093,
+   "forward_speedup": 0.7683583587559547,
+   "equal": true,
+   "explain_tail": [
+    "compiled to Rust (int); optimizer v7: 856->96 lines, helpers 70->6, checked 6->1, helper calls 20->7 [dead_preludex102, loop_idiomx2, float_div_nativex4, depth_param_elisionx2, readable_namesx5]; differential check vs plain build: passed; rolled back transforms: const_propagation"
+   ]
+  },
+  {
+   "case": "Matrix multiply 90x90x90",
+   "plain_ms": 1.2813139992431388,
+   "forward_ms": 1.2502480003604433,
+   "forward_speedup": 1.024847869281726,
+   "equal": true,
+   "explain_tail": [
+    "compiled to Rust (int); optimizer v7: 857->57 lines, helpers 70->5, checked 24->12, helper calls 35->17 [dead_preludex103, loop_idiomx5, floor_div_mod_nativex2, overflow_elisionx4, float_div_nativex2, cse_hoistingx2, depth_param_elisionx2, dead_preludex2, readable_namesx7]; differential check vs plain build: passed; rolled back transforms: const_propagation"
+   ]
+  },
+  {
+   "case": "Monte Carlo pi (2M samples)",
+   "plain_ms": 21.944574000372086,
+   "forward_ms": 7.533974000580201,
+   "forward_speedup": 2.9127488359638756,
+   "equal": true,
+   "explain_tail": [
+    "compiled to Rust (int); optimizer v7: 815->32 lines, helpers 70->3, checked 9->0, helper calls 21->2 [dead_preludex105, loop_idiomx1, floor_div_mod_nativex2, overflow_elisionx5, float_div_nativex2, const_propagationx22, depth_param_elisionx2, const_propagationx2, dead_preludex2, readable_namesx1]; differential check vs plain build: passed"
+   ]
+  },
+  {
+   "case": "Mandelbrot 400x400",
+   "plain_ms": 80.43852399987372,
+   "forward_ms": 51.81572099991172,
+   "forward_speedup": 1.5523961154571364,
+   "equal": true,
+   "explain_tail": [
+    "compiled to Rust (int); optimizer v7: 834->65 lines, helpers 70->4, checked 7->1, helper calls 15->4 [dead_preludex104, loop_idiomx3, overflow_elisionx1, const_propagationx17, depth_param_elisionx2, readable_namesx1]; differential check vs plain build: passed"
+   ]
+  },
+  {
+   "case": "Collatz up to 300,000",
+   "plain_ms": 100.39432099983969,
+   "forward_ms": 119.37667699930898,
+   "forward_speedup": 0.8409877333109284,
+   "equal": true,
+   "explain_tail": [
+    "compiled to Rust (int); optimizer v7: 814->42 lines, helpers 70->5, checked 7->5, helper calls 16->8 [dead_preludex105, loop_idiomx2, const_propagationx13, depth_param_elisionx2, readable_namesx3]; differential check vs plain build: passed"
+   ]
+  },
+  {
+   "case": "Sieve n=5,000,000",
+   "plain_ms": 91.5445410000757,
+   "forward_ms": 91.68487199985975,
+   "forward_speedup": 0.9984694203446751,
+   "equal": true,
+   "explain_tail": [
+    "compiled to Rust (int); optimizer v7: 817->37 lines, helpers 70->4, checked 7->2, helper calls 16->2 [dead_preludex105, loop_idiomx2, bounds_elisionx2, overflow_elisionx1, const_propagationx10, depth_param_elisionx2, dead_preludex1, readable_namesx1]; differential check vs plain build: passed"
+   ]
+  },
+  {
+   "case": "fib(30) recursion",
+   "plain_ms": 8.626925000498886,
+   "forward_ms": 8.637701999759884,
+   "forward_speedup": 0.9987523302770462,
+   "equal": true,
+   "explain_tail": [
+    "compiled to Rust (int); optimizer v7: 795->21 lines, helpers 70->3, checked 6->1, helper calls 14->1 [dead_preludex107, overflow_elisionx2, const_propagationx6, readable_namesx2]; differential check vs plain build: passed"
+   ]
+  },
+  {
+   "case": "Arithmetic series n=10M",
+   "plain_ms": 5.471516000397969,
+   "forward_ms": 0.007810999704815913,
+   "forward_speedup": 700.4885683230121,
+   "equal": true,
+   "explain_tail": [
+    "compiled to Rust (int); optimizer v7: 805->27 lines, helpers 70->2, checked 5->4, helper calls 12->0 [dead_preludex107, loop_idiomx1, algorithm_substitutionx1, const_propagationx3, dcex1, depth_param_elisionx2, dead_preludex1, readable_namesx7]; differential check vs plain build: passed"
+   ]
+  },
+  {
+   "case": "Dot product 200k",
+   "plain_ms": 128.76351199975034,
+   "forward_ms": 42.99237099985476,
+   "forward_speedup": 2.995031653410912,
+   "equal": true,
+   "explain_tail": [
+    "compiled to Rust (list[float], list[float]); optimizer v7: 807->26 lines, helpers 70->2, checked 4->0, helper calls 13->0 [dead_preludex106, loop_idiomx1, iterator_zipx1, readonly_slicex2, const_propagationx3, dcex1, depth_param_elisionx2, dead_preludex1, readable_namesx3]; differential check vs plain build: passed"
+   ]
+  }
+ ]
+}
