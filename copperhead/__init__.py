@@ -10,7 +10,7 @@ one warning. See ``copperhead.jit``.
 
 from typing import Callable
 
-__version__ = "1.2.7"
+__version__ = "1.3.0"
 
 # Annotation aliases (usable in signatures, e.g. ``x: cp.i64``).
 f32 = float
@@ -42,7 +42,10 @@ __all__ = [
 
 def compile(func=None, *, target: str = "rust", strict: bool = False, warn: bool = True,
             eager: bool = False, optimize=None, allow_float_reassoc: bool = False,
-            allow_approx_math: bool = False, sample_args=None):
+            allow_approx_math: bool = False, sample_args=None,
+            engine: str = "rust", parallel: bool = False, backend=None,
+            autotune: bool = False, verify: bool = True, simd: bool = False,
+            numba_options=None):
     """Compile a function to native Rust: @cp.compile, @cp.compile(),
     @cp.compile("rust") and @cp.compile(strict=True) all work. The first
     call compiles (cached on disk); unsupported code falls back to Python
@@ -61,7 +64,10 @@ def compile(func=None, *, target: str = "rust", strict: bool = False, warn: bool
                          optimize=optimize,
                          allow_float_reassoc=allow_float_reassoc,
                          allow_approx_math=allow_approx_math,
-                         sample_args=sample_args)
+                         sample_args=sample_args, engine=engine,
+                         parallel=parallel, backend=backend,
+                         autotune=autotune, verify=verify, simd=simd,
+                         numba_options=numba_options)
         jf._copperhead_target = target
         return jf
 

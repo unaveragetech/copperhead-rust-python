@@ -1,0 +1,98 @@
+{
+ "copperhead": "1.3.0",
+ "numba": "0.68.1",
+ "python": "3.12.3",
+ "platform": "Linux x86_64",
+ "cores": 4,
+ "note": "median of 5, compile excluded, fastmath off, results verified equal; shared VM, run-to-run variance is large",
+ "rows": [
+  {
+   "case": "N-body gravity (20k steps)",
+   "numba_ms": 4.31,
+   "plain_ms": 3.73,
+   "forward_ms": 3.7,
+   "auto_ms": 3.73,
+   "equal": true
+  },
+  {
+   "case": "Raytrace grid 400x400",
+   "numba_ms": 2.44,
+   "plain_ms": 56.0,
+   "forward_ms": 15.56,
+   "auto_ms": 2.41,
+   "equal": true
+  },
+  {
+   "case": "Matrix multiply 90x90x90",
+   "numba_ms": 1.39,
+   "plain_ms": 1.31,
+   "forward_ms": 1.54,
+   "auto_ms": 1.26,
+   "equal": true
+  },
+  {
+   "case": "Monte Carlo pi (2M samples)",
+   "numba_ms": 10.38,
+   "plain_ms": 21.49,
+   "forward_ms": 7.41,
+   "auto_ms": 7.46,
+   "equal": true
+  },
+  {
+   "case": "Mandelbrot 400x400",
+   "numba_ms": 39.57,
+   "plain_ms": 91.56,
+   "forward_ms": 283.04,
+   "auto_ms": 38.64,
+   "equal": true
+  },
+  {
+   "case": "Collatz up to 300,000",
+   "numba_ms": 63.52,
+   "plain_ms": 172.99,
+   "forward_ms": 395.87,
+   "auto_ms": 96.22,
+   "equal": true
+  },
+  {
+   "case": "Sieve n=5,000,000",
+   "numba_ms": 130.89,
+   "plain_ms": 104.38,
+   "forward_ms": 94.87,
+   "auto_ms": 99.63,
+   "equal": true
+  },
+  {
+   "case": "fib(30) recursion",
+   "numba_ms": null,
+   "plain_ms": 8.75,
+   "forward_ms": 9.14,
+   "auto_ms": 8.87,
+   "equal": true
+  },
+  {
+   "case": "Arithmetic series n=10M",
+   "numba_ms": 0.01,
+   "plain_ms": 5.47,
+   "forward_ms": 0.01,
+   "auto_ms": 0.01,
+   "equal": true
+  },
+  {
+   "case": "Dot product 200k",
+   "numba_ms": 24.61,
+   "plain_ms": 112.68,
+   "forward_ms": 33.69,
+   "auto_ms": 53.05,
+   "equal": true
+  },
+  {
+   "case": "Twin singularities 200x200",
+   "numba_ms": 44.42,
+   "plain_ms": 46.18,
+   "forward_ms": 69.81,
+   "auto_ms": 45.31,
+   "equal": true
+  }
+ ]
+}

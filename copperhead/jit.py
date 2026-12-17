@@ -5784,7 +5784,10 @@ class JitFunction:
     def __init__(self, func: Callable, strict: bool = False, no_gil: bool = False,
                  warn: bool = True, eager: bool = False, optimize=None,
                  allow_float_reassoc: bool = False,
-                 allow_approx_math: bool = False, sample_args=None):
+                 allow_approx_math: bool = False, sample_args=None,
+                 engine: str = "rust", parallel: bool = False,
+                 backend=None, autotune: bool = False, verify: bool = True,
+                 simd: bool = False, numba_options=None):
         functools.update_wrapper(self, func)
         self._py = func
         _REGISTRY[id(func)] = self
@@ -5801,6 +5804,42 @@ class JitFunction:
         self._optimizer_report = None
         self._optimizer_reports: Dict[Tuple[str, ...], Any] = {}
         self._no_gil = no_gil
+        # Engine: "rust" (default, unchanged), "numba" (optional
+        # Numba njit backend), or "auto" (measure Rust vs Numba on
+        # the first call's arguments and keep the faster verified
+        # engine per specialisation).  See copperhead.numba_backend.
+        # Advanced aliases: backend= ("rust"|"forward"|"numba"|
+        # "hybrid"|"auto"), autotune=True == engine="auto",
+        # simd=True requests parallel/vectorised execution where the
+        # engine supports it, numba_options dict overrides njit flags.
+        if backend is not None:
+            if backend == "forward":
+                engine = "rust"
+                if not self._optimize_level:
+                    self._optimize_level = 4
+            elif backend == "hybrid":
+                engine = "auto"
+                if not self._optimize_level:
+                    self._optimize_level = 4
+            else:
+                engine = backend
+        if autotune:
+            engine = "auto"
+        if engine not in ("rust", "numba", "auto"):
+            raise ValueError(
+                f"engine must be 'rust', 'numba' or 'auto', got {engine!r}")
+        self._engine = engine
+        self._verify = verify
+        self._simd = simd
+        self._numba_options = dict(numba_options or {})
+        self._parallel = parallel or simd or bool(
+            self._numba_options.get("parallel"))
+        self._numba_engine = None
+        self._numba_unavailable = False
+        self._engine_choice = {}   # arg-type tuple -> 'rust'|'numba'
+        self._engine_notes = {}    # arg-type tuple -> explanation
+        self.numba_calls = 0
+        self._tournament_table = {}
         self._specs: Dict[Tuple[str, ...], Any] = {}
         self._reasons: Dict[Tuple[str, ...], str] = {}
         self._warned = False
@@ -6104,6 +6143,9 @@ class JitFunction:
         spec = self._get_spec(at, sample=sample)
         if spec is not None:
             msg = f"compiled to Rust ({', '.join(at)})"
+            if self._engine != "rust":
+                msg += "; engine=" + self._engine_notes.get(
+                    at, self._engine)
             report = self._optimizer_reports.get(at)
             if report is not None:
                 msg += f"; {report.summary()}"
@@ -6376,10 +6418,150 @@ class JitFunction:
 
         return gen()
 
+    # -- Reports ------------------------------------------------------
+    def optimization_report(self, *args):
+        """Dict: engine, optimizer, unified IR + Numba typed-IR facts."""
+        from .unified_ir import from_ast
+        ir = from_ast(self._tree, self.__name__)
+        try:
+            from .numba_bridge import analyze
+            ir.numba = analyze(self._py, args or self._sample_args)
+        except Exception as e:
+            ir.numba = {"available": False, "reason": str(e)}
+        at = self._types_of(args) if args else None
+        report = self._optimizer_reports.get(at) if at else None
+        return {
+            "function": self.__name__, "engine": self._engine,
+            "optimize_level": self._optimize_level,
+            "choice": self._engine_notes.get(at or (), None),
+            "optimizer": report.summary() if report else None,
+            "ir": ir.summary(),
+            "calls": {"native": self.native_calls,
+                      "numba": self.numba_calls,
+                      "python": self.python_calls},
+        }
+
+    def backend_comparison(self, *args):
+        """Dict of measured tournament timings (seconds) + choice."""
+        if args and self._engine == "auto":
+            self._auto_choice(args)
+        return {"choice": dict(self._engine_notes),
+                "timings_s": dict(self._tournament_table)}
+
+    def export_rust(self, *args):
+        """Generated Rust source for these arguments (readable export)."""
+        return self.rust_source(*args)
+
+    # -- Numba engine -------------------------------------------------
+    def _warn_once(self, msg):
+        if self._warn and not self._warned:
+            self._warned = True
+            warnings.warn(f"{self.__name__}: {msg}; running in Python",
+                          CopperheadWarning, stacklevel=3)
+
+    def _get_numba_engine(self):
+        if self._numba_engine is None and not self._numba_unavailable:
+            try:
+                from .numba_backend import NumbaEngine
+                self._numba_engine = NumbaEngine(
+                    self._py,
+                    fastmath=bool(self._numba_options.get(
+                        "fastmath",
+                        self._allow_float_reassoc
+                        or self._allow_approx_math)),
+                    parallel=self._parallel)
+            except Exception:
+                self._numba_unavailable = True
+        return self._numba_engine
+
+    def _probe_variants(self, args):
+        if self._tree is None:
+            return ()
+        try:
+            from .optimizer import probe_inputs
+            return probe_inputs(args, self._tree, self._params,
+                                globals=getattr(self._py, "__globals__", None))
+        except Exception:
+            return ()
+
+    def _numba_call(self, args):
+        eng = self._get_numba_engine()
+        if eng is None:
+            return False, "numba engine requested but numba is not installed"
+        probes = (self._probe_variants(args)
+                  if eng.needs_verification(args) else ())
+        ok, value = eng.try_call(args, self._py, probe_variants=probes)
+        if ok:
+            self.numba_calls += 1
+            self.native_calls += 1
+        return ok, value
+
+    def _auto_choice(self, args):
+        """Pick rust vs numba per specialisation by measuring both.
+
+        Both engines must first produce the CPython-verified result
+        (Numba via try_call verification, Rust via its own build);
+        timing uses deep-copied arguments so container mutation
+        cannot leak between repetitions.  Any failure defaults to
+        Rust, the historical behaviour.
+        """
+        at = self._types_of(args)
+        key = at or ()
+        if key in self._engine_choice:
+            return self._engine_choice[key]
+        choice, note = "rust", "auto: rust (default)"
+        try:
+            eng = self._get_numba_engine()
+            if eng is None:
+                note = "auto: rust (numba not installed)"
+            else:
+                probes = (self._probe_variants(args)
+                          if eng.needs_verification(args) else ())
+                ok, _ = eng.try_call(args, self._py, probe_variants=probes)
+                if not ok:
+                    note = "auto: rust (numba declined)"
+                else:
+                    spec = self._get_spec(at, sample=args) if at else None
+                    if spec is None:
+                        choice, note = "numba", "auto: numba (rust declined)"
+                    else:
+                        from .autotuner import tournament
+                        winner, table = tournament(
+                            {"rust": lambda a: spec.call(a),
+                             "numba": lambda a: eng.try_call(a, self._py)},
+                            args, reps=5)
+                        choice = winner
+                        self._tournament_table = table
+                        note = (f"auto: {choice} (rust "
+                                f"{table['rust']*1e3:.3f}ms vs numba "
+                                f"{table['numba']*1e3:.3f}ms, best of 5)")
+        except Exception as e:
+            note = f"auto: rust (selection failed: {type(e).__name__})"
+        self._engine_choice[key] = choice
+        self._engine_notes[key] = note
+        return choice
+
     def __call__(self, *args, **kwargs):
         if kwargs or self._disabled or len(args) != len(self._params):
             self.python_calls += 1
             return self._py(*args, **kwargs)
+        if self._engine == "numba":
+            ok, value = self._numba_call(args)
+            if ok:
+                return value
+            if self._strict:
+                raise Unsupported(value)
+            self._warn_once(value)
+            self.python_calls += 1
+            return self._py(*args)
+        if self._engine == "auto":
+            choice = self._auto_choice(args)
+            if choice == "numba":
+                ok, value = self._numba_call(args)
+                if ok:
+                    return value
+                # Numba declined after being chosen: fall through to Rust.
+                self._engine_choice[self._types_of(args) or ()] = "rust"
         at = self._types_of(args)
         spec = self._get_spec(at, sample=args) if at is not None else None
         if spec is not None:
@@ -6448,7 +6630,10 @@ def _parse_optimize(optimize) -> int:
 
 def jit(func=None, *, strict: bool = False, no_gil: bool = False, warn: bool = True,
         eager: bool = False, optimize=None, allow_float_reassoc: bool = False,
-        allow_approx_math: bool = False, sample_args=None):
+        allow_approx_math: bool = False, sample_args=None,
+        engine: str = "rust", parallel: bool = False,
+        backend=None, autotune: bool = False, verify: bool = True,
+        simd: bool = False, numba_options=None):
     """Compile a Python function to native Rust on first call.
 
     Usage: ``@cp.jit``  or  ``@cp.jit(strict=True)``.
@@ -6473,11 +6658,22 @@ def jit(func=None, *, strict: bool = False, no_gil: bool = False, warn: bool = T
               plain build, with per-transform rollback on failure --
               the same check the first-call path runs.  Also
               available later as ``fn.compile(sample_args)``.
+      engine  "rust" (default), "numba" (optional Numba njit backend,
+              differentially verified vs CPython, fastmath only with
+              the level-5 permission flags), or "auto" (measure both
+              verified engines on the first call and keep the faster
+              per specialisation).  Numba absence degrades to
+              Rust/Python with a warning, never an import error.
+      parallel  Numba engine only: enable njit(parallel=True) so
+              numba.prange loops run multicore.
     """
     def wrap(f):
         return JitFunction(f, strict=strict, no_gil=no_gil, warn=warn,
                            eager=eager, optimize=optimize,
                            allow_float_reassoc=allow_float_reassoc,
                            allow_approx_math=allow_approx_math,
-                           sample_args=sample_args)
+                           sample_args=sample_args, engine=engine,
+                           parallel=parallel, backend=backend,
+                           autotune=autotune, verify=verify, simd=simd,
+                           numba_options=numba_options)
     return wrap(func) if callable(func) else wrap

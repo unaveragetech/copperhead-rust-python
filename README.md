@@ -161,3 +161,40 @@ Includes differential tests that run each function in Python and in Rust and com
 ## 📄 License
 
 SDUC 1.1 — see [LICENSE](LICENSE).
+
+## Numba engine + multi-backend tournament (1.3.0)
+
+Copperhead coordinates multiple native engines; it does not use Numba
+as a pre-optimizer for Rust codegen (Numba's typed IR is LLVM-oriented
+and adds nothing the Rust translator's own type specialisation does
+not already derive).  Where Numba genuinely helps:
+
+- **Second engine:** `@cp.jit(engine="numba")` runs Numba `njit`
+  (optional dependency: `pip install copperhead-rust-python[accelerated]`),
+  differentially verified against CPython on the sample plus
+  branch-aware probe variants before first use per specialisation.
+  `fastmath` stays off unless you grant the level-5 float permissions.
+  `parallel=True`/`simd=True` enables `njit(parallel=True)` for
+  `numba.prange` loops.
+- **Tournament:** `@cp.jit(engine="auto", optimize="forward")` (or
+  `backend="hybrid"`, `autotune=True`) measures the verified Rust and
+  Numba candidates on your actual first-call arguments and keeps the
+  faster per specialisation.  Default remains Rust: auto compiles
+  both engines, a cost not everyone wants on every function.
+- **Analysis bridge:** `fn.optimization_report(*args)` returns the
+  unified IR (loops/calls/globals/hints) enriched with Numba typed-IR
+  facts (CFG blocks via Numba's bytecode interpreter, typed signature)
+  intercepted before LLVM lowering.  `fn.backend_comparison()` shows
+  tournament timings; `fn.export_rust(*args)` is the readable export.
+- Graceful absence: without Numba installed, `engine="numba"` warns
+  once and runs Python; `engine="auto"` uses Rust.  Never an import
+  error, never silently wrong.
+
+Measured comparison (median of 5, compile excluded, fastmath off,
+results verified equal, shared VM so variance is large;
+`benchmarks/numba_benchmark.py`, `benchmarks/numba-results.json`):
+Numba wins raytrace/Mandelbrot/Collatz, forward Rust wins Monte
+Carlo/dot/series, plain Rust wins sieve/matmul, fib recursion is
+Rust-only (Numba declines untyped recursion).  The tournament picks
+per-function instead of betting on one engine.
+

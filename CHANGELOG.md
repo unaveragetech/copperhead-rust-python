@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.0 — 2026-12-16
+
+### Added
+- **Numba engine + multi-backend tournament.** `@cp.jit(engine="numba")`
+  runs optional Numba njit, differentially verified vs CPython
+  (sample + branch-aware probes), fastmath off unless level-5 float
+  permissions granted, `parallel=True`/`simd=True` for prange.
+  `engine="auto"` / `backend="hybrid"` / `autotune=True` measures
+  verified Rust vs Numba candidates on first-call arguments and
+  keeps the faster per specialisation. Default remains Rust.
+- **Analysis modules:** `numba_bridge` (typed-IR/CFG facts before
+  LLVM lowering), `unified_ir`, `autotuner`, `backend_selector`;
+  `fn.optimization_report()`, `fn.backend_comparison()`,
+  `fn.export_rust()`. Optional `[accelerated]` extra; graceful
+  absence. Numba benchmark column incl. Twin-Singularities-like
+  render (`benchmarks/numba_benchmark.py`).
+
 ## 1.2.7 — 2026-12-16
 
 ### Fixed
