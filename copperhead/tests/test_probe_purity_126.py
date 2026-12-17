@@ -68,7 +68,8 @@ def test_float_summation_matches_cpython():
     def threshold():
         return sum((1e16, 1.0, -1e16))
 
-    assert _extract(threshold) == {0: [1.0]}
+    # Host CPython sum: 1.0 on 3.12+ (Neumaier), 0.0 on 3.11 (naive).
+    assert _extract(threshold) == {0: [sum((1e16, 1.0, -1e16))]}
 
 
 def test_builtin_namespace_replacement_dict():
