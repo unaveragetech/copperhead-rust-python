@@ -106,7 +106,12 @@ Key design points:
   trusted -- and plain user helpers interpreted straight-line over
   exact bounded scalars, never invoked; control flow, attribute or
   method access, subclasses, and anything unsupported decline the
-  boundary, which is then simply skipped),
+  boundary, which is then simply skipped). Classification of every
+  external object is by identity only (`type(v) is X`): tuple
+  membership would run a metaclass `__eq__`, `isinstance` would
+  consult a spoofed `__class__`, and mutable `math.*` attributes
+  (`isfinite`, `floor`, `nextafter`, `pi`, ...) are never called or
+  trusted unvalidated -- rejecting a value never executes it,
   linear forms in one or more parameters (`x + 1 == 12345`,
   `x + y == LIMIT` solved against the sample), `in` collections,
   match patterns, and element paths deep in containers

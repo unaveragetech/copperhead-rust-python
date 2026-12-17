@@ -36,10 +36,101 @@ import ast
 import hashlib
 import math
 import re
+import types as _types
 from dataclasses import dataclass, field
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-OPTIMIZER_VERSION = "6"
+OPTIMIZER_VERSION = "7"
+
+# ---------------------------------------------------------------------------
+# Identity-based trust boundary
+#
+# Every external object that enters the optimizer/probe paths (globals,
+# closure cells, defaults, sample arguments, function outputs, module
+# attributes) is classified by *identity* only.  The obvious spellings
+# are not safe on arbitrary objects:
+#
+# * ``type(v) in (list, tuple)`` -- tuple membership compares with
+#   ``==``, so a custom metaclass ``__eq__`` runs during validation;
+# * ``isinstance(v, _CallableRef)`` -- consults ``v.__class__``, which
+#   may be a user property with side effects;
+# * ``_is_finite(v)`` -- the math module is mutable, so the
+#   attribute may be a user function by the time it is called.
+#
+# ``type(v)`` itself never invokes user code (it ignores a spoofed
+# ``__class__``), so all classification goes through ``_type_is`` /
+# ``type(v) is X``, and every math callable is either captured and
+# identity-validated at import or reimplemented from exact-float
+# primitives.  Rejecting a value must never execute it.
+# ---------------------------------------------------------------------------
+
+_POS_INF = 1e999
+_NEG_INF = -1e999
+
+
+def _type_is(v, *allowed) -> bool:
+    """``type(v)`` is one of ``allowed``, by identity only."""
+    actual = type(v)
+    return any(actual is t for t in allowed)
+
+
+def _type_is_one_of(actual, allowed) -> bool:
+    """A type object is one of ``allowed``, by identity only."""
+    return any(actual is t for t in allowed)
+
+
+def _is_finite(v) -> bool:
+    """math.isfinite for exact int/float, without touching the
+    mutable math module.  Anything else is not finite here."""
+    if type(v) is int or type(v) is bool:
+        return True
+    if type(v) is float:
+        return _NEG_INF < v < _POS_INF
+    return False
+
+
+def _trusted_math_fn(name):
+    """The genuine math.<name> builtin, or None.  Validated by exact
+    type, name and owning module, so a replaced attribute -- even
+    one replaced before this module was imported -- is not trusted."""
+    fn = vars(math).get(name)
+    if type(fn) is _types.BuiltinFunctionType \
+            and fn.__name__ == name and fn.__self__ is math:
+        return fn
+    return None
+
+
+_MATH_FLOOR = _trusted_math_fn("floor")
+_MATH_FREXP = _trusted_math_fn("frexp")
+_MATH_NEXTAFTER = _trusted_math_fn("nextafter")
+
+
+def _math_floor(v):
+    """math.floor for an exact finite float, trusted path only."""
+    if _MATH_FLOOR is not None:
+        return _MATH_FLOOR(v)
+    return int(v // 1.0)
+
+
+def _math_nextafter(v, toward):
+    """math.nextafter for exact floats, trusted path only."""
+    if _MATH_NEXTAFTER is not None:
+        return _MATH_NEXTAFTER(v, toward)
+    import struct
+    if v != v or toward != toward:
+        return v
+    if v == toward:
+        return toward
+    if v == 0.0:
+        return 5e-324 if toward > 0 else -5e-324
+    bits = struct.unpack("<q", struct.pack("<d", v))[0]
+    bits += 1 if (toward > v) == (v > 0) else -1
+    return struct.unpack("<d", struct.pack("<q", bits))[0]
+
+
+def _str_one_of(v, options) -> bool:
+    """Exact-str membership: equality only ever runs on exact strs."""
+    return type(v) is str and any(v == option for option in options)
 
 MIN_I64 = -(2 ** 63)
 MAX_I64 = 2 ** 63 - 1
@@ -2035,9 +2126,11 @@ def _t_float_div(src: str) -> Tuple[str, int, str]:
                 continue
             a, b = args
             b_lit = _float_literal(b)
-            if b_lit is None or b_lit == 0.0 or not math.isfinite(b_lit):
+            if b_lit is None or b_lit == 0.0 or not _is_finite(b_lit):
                 continue
-            mantissa, _exp = math.frexp(abs(b_lit))
+            mantissa = _MATH_FREXP(abs(b_lit))[0] if _MATH_FREXP is not None else None
+            if mantissa is None:
+                continue
             if mantissa == 0.5:
                 inv = 1.0 / b_lit
                 inv_text = repr(inv)
@@ -2593,19 +2686,19 @@ _MISSING = object()
 def _const_value(node):
     """Literal scalar value of an AST node, or None if not a plain
     literal.  bool is returned as bool (checked before int)."""
-    if isinstance(node, ast.Constant):
-        if type(node.value) in (bool, int, float, str):
+    if type(node) is ast.Constant:
+        if _type_is(node.value, bool, int, float, str):
             return node.value
         return None
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+    if type(node) is ast.UnaryOp and _type_is(node.op, ast.USub, ast.UAdd):
         v = _const_value(node.operand)
-        if type(v) in (int, float):
-            return -v if isinstance(node.op, ast.USub) else v
+        if _type_is(v, int, float):
+            return -v if type(node.op) is ast.USub else v
     return None
 
 
 def _is_scalar(v) -> bool:
-    return type(v) in (bool, int, float, str)
+    return _type_is(v, bool, int, float, str)
 
 
 def _bounded_const(v, _depth=0):
@@ -2617,12 +2710,12 @@ def _bounded_const(v, _depth=0):
     if type(v) is int:
         return v if MIN_I64 <= v <= MAX_I64 else _MISSING
     if type(v) is float:
-        return v if math.isfinite(v) else _MISSING
+        return v if _is_finite(v) else _MISSING
     if type(v) is str:
         return v if len(v) <= 4096 else _MISSING
     if type(v) is bool:
         return v
-    if type(v) in (list, tuple, set, frozenset):
+    if _type_is(v, list, tuple, set, frozenset):
         if len(v) > 256:
             return _MISSING
         vals = [_bounded_const(x, _depth + 1) for x in v]
@@ -2705,7 +2798,7 @@ def _external_value(v):
 
 def _interp_data(v):
     """Validate an interpreter stack value as exact bounded data."""
-    if isinstance(v, _CallableRef) or v is _NULL:
+    if type(v) is _CallableRef or v is _NULL:
         return _MISSING
     if v is None:
         return None
@@ -2723,7 +2816,7 @@ def _stack_value(v):
     identity-checked _CallableRef, None, or an exact bounded
     scalar/container copy may be held; subclasses and arbitrary
     objects decline so their operators/descriptors never run."""
-    if v is _NULL or isinstance(v, _CallableRef) or v is None:
+    if v is _NULL or type(v) is _CallableRef or v is None:
         return v
     return _interp_data(v)
 
@@ -2735,16 +2828,16 @@ def _safe_key(v, _depth=0):
     if _depth > 32:
         return None
     t = type(v)
-    if v is None or t in (bool, int, str):
+    if v is None or _type_is_one_of(t, (bool, int, str)):
         return (t.__name__, v)
     if t is float:
         return ("float", v.hex())  # distinguishes -0.0 / nan payloads
-    if t in (list, tuple):
+    if _type_is_one_of(t, (list, tuple)):
         items = [_safe_key(x, _depth + 1) for x in v]
         if any(k is None for k in items):
             return None
         return (t.__name__, tuple(items))
-    if t in (set, frozenset):
+    if _type_is_one_of(t, (set, frozenset)):
         items = [_safe_key(x, _depth + 1) for x in v]
         if any(k is None for k in items):
             return None
@@ -2764,10 +2857,10 @@ def _math_const(name):
     """math.pi/e/tau with exact-type validation: the module is
     genuine (identity) but its attributes are mutable, so a
     replaced math.pi must never reach the stack unvalidated."""
-    if name not in ("pi", "e", "tau"):
+    if not _str_one_of(name, ("pi", "e", "tau")):
         return _MISSING
-    value = vars(math).get(name, _MISSING)
-    if type(value) not in (int, float):
+    value = _exact_str_get(vars(math), name)
+    if not _type_is(value, int, float):
         return _MISSING
     return _bounded_const(value)
 
@@ -2776,7 +2869,7 @@ def _interp_binop(op, a, b):
     """Arithmetic over exact types only, with size guards.  Operands
     are exact builtin scalars/containers (never subclasses), so the
     operators below cannot dispatch to user code."""
-    if isinstance(a, _CallableRef) or isinstance(b, _CallableRef) \
+    if type(a) is _CallableRef or type(b) is _CallableRef \
             or a is _NULL or b is _NULL:
         return _MISSING
     # Repeat / power / shift explosion guards.
@@ -2784,9 +2877,9 @@ def _interp_binop(op, a, b):
         return _MISSING
     if op in ("<<", ">>") and type(b) is int and abs(b) > 4096:
         return _MISSING
-    if op == "*" and ((type(a) in (str, list, tuple) and type(b) is int
+    if op == "*" and ((_type_is(a, str, list, tuple) and type(b) is int
                        and abs(b) > 256)
-                      or (type(b) in (str, list, tuple)
+                      or (_type_is(b, str, list, tuple)
                           and type(a) is int and abs(a) > 256)):
         return _MISSING
     try:
@@ -2825,15 +2918,14 @@ def _interp_binop(op, a, b):
     # Intermediate size caps (final results are bounded tighter).
     if type(result) is int and result.bit_length() > 8192:
         return _MISSING
-    if type(result) in (str, list, tuple, set, frozenset, dict) \
+    if _type_is(result, str, list, tuple, set, frozenset, dict) \
             and len(result) > 8192:
         return _MISSING
-    if type(result) is float and not math.isfinite(result):
+    if type(result) is float and not _is_finite(result):
         return _MISSING
     # Exact-type check on the way out (e.g. int subclasses cannot
     # arise from exact operands, but stay explicit).
-    if result is not None and type(result) not in (
-            bool, int, float, str, list, tuple, set, frozenset, dict):
+    if result is not None and not _type_is(result, bool, int, float, str, list, tuple, set, frozenset, dict):
         return _MISSING
     return result
 
@@ -2848,13 +2940,11 @@ def _apply_safe_builtin(fn, args, kwargs):
             return _MISSING
     try:
         if fn is abs:
-            if len(args) != 1 or kwargs or type(args[0]) not in (
-                    bool, int, float):
+            if len(args) != 1 or kwargs or not _type_is(args[0], bool, int, float):
                 return _MISSING
             return abs(args[0])
         if fn is len:
-            if len(args) != 1 or kwargs or type(args[0]) not in (
-                    str, list, tuple, set, frozenset, dict):
+            if len(args) != 1 or kwargs or not _type_is(args[0], str, list, tuple, set, frozenset, dict):
                 return _MISSING
             return len(args[0])
         if fn is bool:
@@ -2869,24 +2959,22 @@ def _apply_safe_builtin(fn, args, kwargs):
                         or len(args[0]) > 128:
                     return _MISSING
                 return int(args[0], args[1])
-            if type(args[0]) not in (bool, int, float, str) \
+            if not _type_is(args[0], bool, int, float, str) \
                     or (type(args[0]) is str and len(args[0]) > 128):
                 return _MISSING
             return int(args[0])
         if fn is float:
-            if kwargs or len(args) != 1 or type(args[0]) not in (
-                    bool, int, float, str) \
+            if kwargs or len(args) != 1 or not _type_is(args[0], bool, int, float, str) \
                     or (type(args[0]) is str and len(args[0]) > 128):
                 return _MISSING
             return float(args[0])
         if fn is str:
-            if kwargs or len(args) != 1 or type(args[0]) not in (
-                    bool, int, float, str):
+            if kwargs or len(args) != 1 or not _type_is(args[0], bool, int, float, str):
                 return _MISSING
             return str(args[0])
         if fn is round:
             if kwargs or not 1 <= len(args) <= 2 \
-                    or type(args[0]) not in (bool, int, float):
+                    or not _type_is(args[0], bool, int, float):
                 return _MISSING
             if len(args) == 2:
                 if type(args[1]) is not int or abs(args[1]) > 100:
@@ -2895,13 +2983,13 @@ def _apply_safe_builtin(fn, args, kwargs):
             return round(args[0])
         if fn is sum:
             if kwargs or not 1 <= len(args) <= 2 \
-                    or type(args[0]) not in (list, tuple, set, frozenset):
+                    or not _type_is(args[0], list, tuple, set, frozenset):
                 return _MISSING
             total = args[1] if len(args) == 2 else 0
-            if type(total) not in (bool, int, float):
+            if not _type_is(total, bool, int, float):
                 return _MISSING
             items = list(args[0])
-            if any(type(item) not in (bool, int, float)
+            if any(not _type_is(item, bool, int, float)
                    for item in items):
                 return _MISSING
             # Genuine builtin sum on validated exact data: preserves
@@ -2914,17 +3002,29 @@ def _apply_safe_builtin(fn, args, kwargs):
         if fn is min or fn is max:
             if kwargs:
                 return _MISSING
-            if len(args) == 1 and type(args[0]) in (
-                    list, tuple, set, frozenset, str):
+            if len(args) == 1 and _type_is(args[0], list, tuple, set, frozenset, str):
                 items = list(args[0])
             else:
                 items = list(args)
-            if not items or any(type(v) not in (bool, int, float, str)
+            if not items or any(not _type_is(v, bool, int, float, str)
                                 for v in items):
                 return _MISSING
             return min(items) if fn is min else max(items)
     except Exception:
         return _MISSING
+    return _MISSING
+
+
+def _exact_str_get(d, name):
+    """dict lookup by exact-str key without hashing/comparing any
+    non-str key the dict may contain (a crafted globals/kwdefaults
+    dict could carry a key whose __hash__/__eq__ has side effects;
+    iterating an exact dict hashes nothing)."""
+    if type(d) is not dict or type(name) is not str:
+        return _MISSING
+    for k, v in d.items():
+        if type(k) is str and k == name:
+            return v
     return _MISSING
 
 
@@ -2937,12 +3037,25 @@ def _bind_interp_args(fn, args, kwargs):
     flags = code.co_flags
     if flags & 0x20 or flags & 0x80 or flags & 0x100:  # gen/coro/async
         return _MISSING
-    pos_count = code.co_argcount + getattr(code, "co_posonlyargcount", 0)
+    # co_argcount already includes positional-only parameters;
+    # adding co_posonlyargcount would count them twice and shift
+    # the keyword-only names.
+    pos_count = code.co_argcount
+    posonly_count = getattr(code, "co_posonlyargcount", 0)
     pos_names = list(code.co_varnames[:pos_count])
+    posonly_names = pos_names[:posonly_count]
     kwonly_names = list(code.co_varnames[pos_count:
                                          pos_count + code.co_kwonlyargcount])
-    defaults = fn.__defaults__ or ()
-    kwdefaults = fn.__kwdefaults__ or {}
+    defaults = fn.__defaults__
+    if defaults is None:
+        defaults = ()
+    elif type(defaults) is not tuple:
+        return _MISSING
+    kwdefaults = fn.__kwdefaults__
+    if kwdefaults is None:
+        kwdefaults = {}
+    elif type(kwdefaults) is not dict:
+        return _MISSING
     bound = {}
     extra_pos = []
     for i, value in enumerate(args):
@@ -2954,7 +3067,17 @@ def _bind_interp_args(fn, args, kwargs):
         return _MISSING
     extra_kw = {}
     for name, value in kwargs.items():
-        if name in pos_names or name in kwonly_names:
+        if type(name) is not str:
+            return _MISSING
+        if name in posonly_names:
+            # Positional-only parameters cannot be passed by keyword:
+            # CPython raises TypeError, unless **kwargs captures the
+            # name (it then lands in that dict, unbound).
+            if flags & 0x08:
+                extra_kw[name] = value
+            else:
+                return _MISSING
+        elif name in pos_names or name in kwonly_names:
             if name in bound:
                 return _MISSING
             bound[name] = value
@@ -2978,9 +3101,10 @@ def _bind_interp_args(fn, args, kwargs):
             bound[name] = converted
     for name in kwonly_names:
         if name not in bound:
-            if name not in kwdefaults:
+            default = _exact_str_get(kwdefaults, name)
+            if default is _MISSING:
                 return _MISSING
-            converted = _external_value(kwdefaults[name])
+            converted = _external_value(default)
             if converted is _MISSING:
                 return _MISSING
             bound[name] = converted
@@ -2994,7 +3118,7 @@ def _bind_interp_args(fn, args, kwargs):
     # Arguments themselves must be exact data (references may only
     # arrive via defaults/globals/closure, where they are checked).
     for name, value in list(bound.items()):
-        if isinstance(value, _CallableRef):
+        if type(value) is _CallableRef:
             continue
         if value is not None and _interp_data(value) is _MISSING:
             return _MISSING
@@ -3008,8 +3132,9 @@ def _resolve_global(fn, name):
     globs = fn.__globals__
     if type(globs) is not dict:
         return _MISSING
-    if name in globs:
-        return _external_value(globs[name])
+    value = _exact_str_get(globs, name)
+    if value is not _MISSING:
+        return _external_value(value)
     if name in _SAFE_BUILTINS:
         # fn.__builtins__ is the namespace CPython actually resolves
         # against for this function (dict or module form); reading
@@ -3018,16 +3143,15 @@ def _resolve_global(fn, name):
         try:
             builtins_ns = fn.__builtins__
         except Exception:
-            builtins_ns = globs.get("__builtins__", _MISSING)
+            builtins_ns = _exact_str_get(globs, "__builtins__")
         if builtins_ns is _MISSING:
             return _CallableRef("builtin", _SAFE_BUILTINS[name])
         if type(builtins_ns) is dict:
-            value = builtins_ns.get(name, _MISSING)
+            value = _exact_str_get(builtins_ns, name)
+        elif type(builtins_ns) is _types.ModuleType:
+            value = _exact_str_get(vars(builtins_ns), name)
         else:
-            import types
-            if type(builtins_ns) is not types.ModuleType:
-                return _MISSING
-            value = vars(builtins_ns).get(name, _MISSING)
+            return _MISSING
         if value is _SAFE_BUILTINS[name]:
             return _CallableRef("builtin", value)
         return _MISSING
@@ -3184,9 +3308,9 @@ def _interpret_function(fn, args, kwargs, budget, depth,
         elif op == "LOAD_ATTR":
             # Only real math-module scalar constants.
             base = pop()
-            if not (isinstance(base, _CallableRef)
+            if not (type(base) is _CallableRef
                     and base.kind == "math"
-                    and ins.argval in ("pi", "e", "tau")):
+                    and _str_one_of(ins.argval, ("pi", "e", "tau"))):
                 return _MISSING
             value = _math_const(ins.argval)
             if value is _MISSING or not push(value):
@@ -3229,22 +3353,22 @@ def _interpret_function(fn, args, kwargs, budget, depth,
         elif op in ("UNARY_NEGATIVE", "UNARY_POSITIVE", "UNARY_NOT",
                     "UNARY_INVERT"):
             value = pop()
-            if value is _MISSING or isinstance(value, _CallableRef) \
+            if value is _MISSING or type(value) is _CallableRef \
                     or value is _NULL:
                 return _MISSING
             try:
                 if op == "UNARY_NEGATIVE":
-                    if type(value) not in (bool, int, float):
+                    if not _type_is(value, bool, int, float):
                         return _MISSING
                     stack.append(-value)
                 elif op == "UNARY_POSITIVE":
-                    if type(value) not in (bool, int, float):
+                    if not _type_is(value, bool, int, float):
                         return _MISSING
                     stack.append(+value)
                 elif op == "UNARY_NOT":
                     stack.append(not value)
                 else:
-                    if type(value) not in (bool, int):
+                    if not _type_is(value, bool, int):
                         return _MISSING
                     stack.append(~value)
             except Exception:
@@ -3266,8 +3390,8 @@ def _interpret_function(fn, args, kwargs, budget, depth,
         elif op == "COMPARE_OP":
             b, a = pop(), pop()
             if a is _MISSING or b is _MISSING \
-                    or isinstance(a, _CallableRef) \
-                    or isinstance(b, _CallableRef) \
+                    or type(a) is _CallableRef \
+                    or type(b) is _CallableRef \
                     or a is _NULL or b is _NULL:
                 return _MISSING
             symbol = ins.argrepr or ins.argval
@@ -3305,9 +3429,8 @@ def _interpret_function(fn, args, kwargs, budget, depth,
         elif op == "CONTAINS_OP":
             b, a = pop(), pop()
             if a is _MISSING or b is _MISSING \
-                    or isinstance(a, _CallableRef) \
-                    or type(b) not in (str, list, tuple, set, frozenset,
-                                       dict):
+                    or type(a) is _CallableRef \
+                    or not _type_is(b, str, list, tuple, set, frozenset, dict):
                 return _MISSING
             try:
                 result = a in b
@@ -3320,7 +3443,7 @@ def _interpret_function(fn, args, kwargs, budget, depth,
                 return _MISSING
             items = stack[len(stack) - n:] if n else []
             del stack[len(stack) - n:]
-            if any(isinstance(v, _CallableRef) or v is _NULL
+            if any(type(v) is _CallableRef or v is _NULL
                    for v in items):
                 return _MISSING
             try:
@@ -3338,8 +3461,8 @@ def _interpret_function(fn, args, kwargs, budget, depth,
             built = {}
             for i in range(0, len(items), 2):
                 k, v = items[i], items[i + 1]
-                if isinstance(k, _CallableRef) or isinstance(
-                        v, _CallableRef) or k is _NULL or v is _NULL:
+                if type(k) is _CallableRef or type(
+                        v) is _CallableRef or k is _NULL or v is _NULL:
                     return _MISSING
                 try:
                     built[k] = v
@@ -3354,7 +3477,7 @@ def _interpret_function(fn, args, kwargs, budget, depth,
                 return _MISSING
             values = stack[len(stack) - n:] if n else []
             del stack[len(stack) - n:]
-            if any(isinstance(v, _CallableRef) or v is _NULL
+            if any(type(v) is _CallableRef or v is _NULL
                    for v in values):
                 return _MISSING
             try:
@@ -3363,17 +3486,17 @@ def _interpret_function(fn, args, kwargs, budget, depth,
                 return _MISSING
         elif op == "UNPACK_SEQUENCE":
             value = pop()
-            if type(value) not in (list, tuple) \
+            if not _type_is(value, list, tuple) \
                     or len(value) != ins.arg:
                 return _MISSING
             stack.extend(reversed(value))
         elif op == "BINARY_SUBSCR":
             key, base = pop(), pop()
             if base is _MISSING or key is _MISSING \
-                    or isinstance(base, _CallableRef) \
-                    or isinstance(key, _CallableRef) \
-                    or type(base) not in (str, list, tuple, dict) \
-                    or type(key) not in (bool, int, str):
+                    or type(base) is _CallableRef \
+                    or type(key) is _CallableRef \
+                    or not _type_is(base, str, list, tuple, dict) \
+                    or not _type_is(key, bool, int, str):
                 return _MISSING
             try:
                 item = base[key]
@@ -3402,7 +3525,7 @@ def _interpret_function(fn, args, kwargs, budget, depth,
             #   3.13+:     [callable, self-or-null, args...]
             # A non-NULL self is a method call: not interpreted.
             if stack and stack[-1] is _NULL and len(stack) >= 2 \
-                    and isinstance(stack[-2], _CallableRef):
+                    and type(stack[-2]) is _CallableRef:
                 pop()  # self-or-null (3.13+)
                 callee = pop()
             else:
@@ -3410,7 +3533,7 @@ def _interpret_function(fn, args, kwargs, budget, depth,
                 if op in ("CALL", "CALL_KW") and stack \
                         and stack[-1] is _NULL:
                     pop()  # NULL below callable (3.11/3.12)
-            if not isinstance(callee, _CallableRef):
+            if not type(callee) is _CallableRef:
                 return _MISSING
             call_kwargs = {}
             if kw_names:
@@ -3420,7 +3543,7 @@ def _interpret_function(fn, args, kwargs, budget, depth,
                 call_args = call_args[:len(call_args) - len(kw_names)]
                 call_kwargs = dict(zip(kw_names, kw_values))
                 kw_names = None
-            if any(isinstance(v, _CallableRef) or v is _NULL
+            if any(type(v) is _CallableRef or v is _NULL
                    for v in list(call_args) + list(call_kwargs.values())):
                 return _MISSING
             if callee.kind == "builtin":
@@ -3458,7 +3581,7 @@ def _eval_safe_call(fn, args, kwargs, cache):
     safe_args = []
     for v in args:
         converted = _stack_value(v)
-        if converted is _MISSING or isinstance(converted, _CallableRef) \
+        if converted is _MISSING or type(converted) is _CallableRef \
                 or converted is _NULL:
             return _MISSING
         safe_args.append(converted)
@@ -3467,7 +3590,7 @@ def _eval_safe_call(fn, args, kwargs, cache):
         if type(k) is not str:
             return _MISSING
         converted = _stack_value(v)
-        if converted is _MISSING or isinstance(converted, _CallableRef) \
+        if converted is _MISSING or type(converted) is _CallableRef \
                 or converted is _NULL:
             return _MISSING
         safe_kwargs[k] = converted
@@ -3506,10 +3629,16 @@ class _ProbeAnalysis:
 
     def __init__(self, tree, params, globals_=None, closure=None):
         self.tree = tree
-        self.params = list(params)
-        self.env = dict(globals_ or {})
-        if closure:
-            self.env.update(closure)
+        self.params = [p for p in params if type(p) is str]
+        # Only exact-str keys cross the trust boundary: copying a
+        # crafted dict wholesale would hash every key it contains.
+        # Values stay unvalidated here; each use validates them.
+        self.env = {}
+        for source in (globals_, closure):
+            if type(source) is dict:
+                for k, v in source.items():
+                    if type(k) is str:
+                        self.env[k] = v
         self.call_cache = {}
         self.local_defs = {}
         self._collect_local_defs()
@@ -3518,12 +3647,12 @@ class _ProbeAnalysis:
     def _collect_local_defs(self):
         assigns = []
         for node in ast.walk(self.tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            if type(node) is ast.Assign and len(node.targets) == 1:
                 assigns.append((node.targets[0], node.value))
-            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            elif type(node) is ast.AnnAssign and node.value is not None:
                 assigns.append((node.target, node.value))
-            elif isinstance(node, ast.AugAssign) \
-                    and isinstance(node.target, ast.Name):
+            elif type(node) is ast.AugAssign \
+                    and type(node.target) is ast.Name:
                 # x += c  ==  x = x + c for probe purposes.
                 assigns.append((node.target, ast.BinOp(
                     left=ast.Name(id=node.target.id, ctx=ast.Load()),
@@ -3539,7 +3668,7 @@ class _ProbeAnalysis:
         def rebuild(exclude=None):
             self.local_defs = {}
             for target, _value in assigns:
-                if isinstance(target, ast.Name) and target.id in self.params:
+                if type(target) is ast.Name and target.id in self.params:
                     idx = self.params.index(target.id)
                     self.local_defs.setdefault(target.id, [
                         ("linear", ((("p", idx), 1),), 0),
@@ -3557,15 +3686,15 @@ class _ProbeAnalysis:
             for i, (target, value) in enumerate(assigns):
                 rebuild(exclude=i)
                 pairs = []
-                if isinstance(target, ast.Name):
+                if type(target) is ast.Name:
                     pairs = [(target.id, r)
                              for r in self.representations(value)]
-                elif isinstance(target, (ast.Tuple, ast.List)):
+                elif _type_is(target, ast.Tuple, ast.List):
                     for v in self.fold_variants(value):
-                        if type(v) in (list, tuple) \
+                        if _type_is(v, list, tuple) \
                                 and len(v) == len(target.elts):
                             for elt, item in zip(target.elts, v):
-                                if isinstance(elt, ast.Name):
+                                if type(elt) is ast.Name:
                                     pairs.append((elt.id, ("const", item)))
                 if pairs != contributions[i]:
                     contributions[i] = pairs
@@ -3586,17 +3715,17 @@ class _ProbeAnalysis:
             if v is not _MISSING and v not in out and len(out) < 8:
                 out.append(v)
 
-        if isinstance(node, ast.Constant):
+        if type(node) is ast.Constant:
             if _is_scalar(node.value) or node.value is None:
                 add(node.value)
-        elif isinstance(node, ast.Name):
+        elif type(node) is ast.Name:
             if node.id in self.local_defs:
                 for rep in self.local_defs[node.id]:
                     if rep[0] == "const":
                         add(rep[1])
             elif node.id not in self.params and node.id in self.env:
                 add(self.env[node.id])
-        elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        elif _type_is(node, ast.List, ast.Tuple, ast.Set):
             combos = [[]]
             for elt in node.elts:
                 vals = self.fold_variants(elt, depth + 1)
@@ -3610,7 +3739,7 @@ class _ProbeAnalysis:
                          "Set": set}[type(node).__name__](combo))
                 except TypeError:
                     pass
-        elif isinstance(node, ast.Dict):
+        elif type(node) is ast.Dict:
             combos = [{}]
             for k_node, v_node in zip(node.keys, node.values):
                 if k_node is None:
@@ -3634,37 +3763,37 @@ class _ProbeAnalysis:
                 combos = new[:8]
             for combo in combos:
                 add(combo)
-        elif isinstance(node, ast.UnaryOp):
+        elif type(node) is ast.UnaryOp:
             for v in self.fold_variants(node.operand, depth + 1):
                 try:
-                    if isinstance(node.op, ast.USub):
+                    if type(node.op) is ast.USub:
                         add(-v)
-                    elif isinstance(node.op, ast.UAdd):
+                    elif type(node.op) is ast.UAdd:
                         add(+v)
-                    elif isinstance(node.op, ast.Not):
+                    elif type(node.op) is ast.Not:
                         add(not v)
-                    elif isinstance(node.op, ast.Invert):
+                    elif type(node.op) is ast.Invert:
                         add(~v)
                 except Exception:
                     pass
-        elif isinstance(node, ast.BinOp):
+        elif type(node) is ast.BinOp:
             for a in self.fold_variants(node.left, depth + 1):
                 for b in self.fold_variants(node.right, depth + 1):
                     # Guard against huge repeat/power folds.
-                    if isinstance(node.op, ast.Pow) and type(b) is int \
+                    if type(node.op) is ast.Pow and type(b) is int \
                             and abs(b) > 64:
                         continue
-                    if isinstance(node.op, ast.Mult) and (
-                            (type(a) in (str, list, tuple) and type(b) is int
+                    if type(node.op) is ast.Mult and (
+                            (_type_is(a, str, list, tuple) and type(b) is int
                              and abs(b) > 256)
-                            or (type(b) in (str, list, tuple)
+                            or (_type_is(b, str, list, tuple)
                                 and type(a) is int and abs(a) > 256)):
                         continue
                     try:
                         add(self._apply_binop(node.op, a, b))
                     except Exception:
                         pass
-        elif isinstance(node, ast.BoolOp):
+        elif type(node) is ast.BoolOp:
             vals = [self.fold_variants(v, depth + 1) for v in node.values]
             if all(vals):
                 combos = [[]]
@@ -3673,15 +3802,15 @@ class _ProbeAnalysis:
                 for combo in combos:
                     result = combo[0]
                     for v in combo[1:]:
-                        result = (result and v) if isinstance(
-                            node.op, ast.And) else (result or v)
+                        result = (result and v) if type(
+                            node.op) is ast.And else (result or v)
                     add(result)
-        elif isinstance(node, ast.IfExp):
+        elif type(node) is ast.IfExp:
             for test in self.fold_variants(node.test, depth + 1):
                 branch = node.body if test else node.orelse
                 for v in self.fold_variants(branch, depth + 1):
                     add(v)
-        elif isinstance(node, ast.Compare):
+        elif type(node) is ast.Compare:
             operands = [node.left] + list(node.comparators)
             combos = [[]]
             for operand in operands:
@@ -3698,26 +3827,26 @@ class _ProbeAnalysis:
                     add(ok)
                 except Exception:
                     pass
-        elif isinstance(node, ast.Subscript):
+        elif type(node) is ast.Subscript:
             for base in self.fold_variants(node.value, depth + 1):
                 for key in self.fold_variants(node.slice, depth + 1):
                     try:
                         add(base[key])
                     except Exception:
                         pass
-        elif isinstance(node, ast.Attribute):
+        elif type(node) is ast.Attribute:
             # math.pi / math.e style constants, real math module only
             # (identity -- a fake module named "math" with attribute
             # descriptors must never be touched).
-            if isinstance(node.value, ast.Name):
+            if type(node.value) is ast.Name:
                 mod = self.env.get(node.value.id)
-                if mod is math and node.attr in ("pi", "e", "tau"):
+                if mod is math and _str_one_of(node.attr, ("pi", "e", "tau")):
                     value = _math_const(node.attr)
                     if value is not _MISSING:
                         add(value)
-        elif isinstance(node, ast.Call):
+        elif type(node) is ast.Call:
             fn = _MISSING
-            if isinstance(node.func, ast.Name):
+            if type(node.func) is ast.Name:
                 if node.func.id in _SAFE_BUILTINS and \
                         node.func.id not in self.local_defs:
                     if node.func.id in self.env:
@@ -3728,10 +3857,10 @@ class _ProbeAnalysis:
                         # wrong namespace when it was replaced.
                         ns = self.env["__builtins__"]
                         if type(ns) is dict:
-                            fn = ns.get(node.func.id, _MISSING)
+                            fn = _exact_str_get(ns, node.func.id)
                         else:
                             import types as _t
-                            fn = (vars(ns).get(node.func.id, _MISSING)
+                            fn = (_exact_str_get(vars(ns), node.func.id)
                                   if type(ns) is _t.ModuleType
                                   else _MISSING)
                     else:
@@ -3772,51 +3901,51 @@ class _ProbeAnalysis:
 
     @staticmethod
     def _apply_binop(op, a, b):
-        if isinstance(op, ast.Add):
+        if type(op) is ast.Add:
             return a + b
-        if isinstance(op, ast.Sub):
+        if type(op) is ast.Sub:
             return a - b
-        if isinstance(op, ast.Mult):
+        if type(op) is ast.Mult:
             return a * b
-        if isinstance(op, ast.Div):
+        if type(op) is ast.Div:
             return a / b
-        if isinstance(op, ast.FloorDiv):
+        if type(op) is ast.FloorDiv:
             return a // b
-        if isinstance(op, ast.Mod):
+        if type(op) is ast.Mod:
             return a % b
-        if isinstance(op, ast.Pow):
+        if type(op) is ast.Pow:
             return a ** b
-        if isinstance(op, ast.BitOr):
+        if type(op) is ast.BitOr:
             return a | b
-        if isinstance(op, ast.BitAnd):
+        if type(op) is ast.BitAnd:
             return a & b
-        if isinstance(op, ast.BitXor):
+        if type(op) is ast.BitXor:
             return a ^ b
-        if isinstance(op, ast.LShift):
+        if type(op) is ast.LShift:
             if type(b) is int and abs(b) > 128:
                 raise ValueError("shift too large")
             return a << b
-        if isinstance(op, ast.RShift):
+        if type(op) is ast.RShift:
             return a >> b
         raise ValueError("unsupported operator")
 
     @staticmethod
     def _apply_compare(op, a, b):
-        if isinstance(op, ast.Eq):
+        if type(op) is ast.Eq:
             return a == b
-        if isinstance(op, ast.NotEq):
+        if type(op) is ast.NotEq:
             return a != b
-        if isinstance(op, ast.Lt):
+        if type(op) is ast.Lt:
             return a < b
-        if isinstance(op, ast.LtE):
+        if type(op) is ast.LtE:
             return a <= b
-        if isinstance(op, ast.Gt):
+        if type(op) is ast.Gt:
             return a > b
-        if isinstance(op, ast.GtE):
+        if type(op) is ast.GtE:
             return a >= b
-        if isinstance(op, ast.In):
+        if type(op) is ast.In:
             return a in b
-        if isinstance(op, ast.NotIn):
+        if type(op) is ast.NotIn:
             return a not in b
         raise ValueError("unsupported comparison")
 
@@ -3830,7 +3959,7 @@ class _ProbeAnalysis:
             if rep not in out and len(out) < 8:
                 out.append(rep)
 
-        if isinstance(node, ast.Name):
+        if type(node) is ast.Name:
             if node.id in self.local_defs:
                 for rep in self.local_defs[node.id]:
                     add(rep)
@@ -3840,24 +3969,24 @@ class _ProbeAnalysis:
                 add(("linear", ( (("p", idx), 1), ), 0))
                 add(("ref", idx, ()))
                 return out
-        if isinstance(node, ast.Subscript):
+        if type(node) is ast.Subscript:
             for rep in self.representations(node.value, depth + 1):
                 if rep[0] == "ref":
                     for key in self.fold_variants(node.slice, depth + 1):
-                        if type(key) in (int, str) and type(key) is not bool:
+                        if _type_is(key, int, str) and type(key) is not bool:
                             path = rep[2] + (key,)
                             if len(path) <= 6:
                                 add(("ref", rep[1], path))
                                 add(("linear",
                                      ((("c", rep[1], path), 1),), 0))
             # fall through: a folded container subscript is a const
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        if type(node) is ast.UnaryOp and type(node.op) is ast.USub:
             for rep in self.representations(node.operand, depth + 1):
                 if rep[0] == "linear":
                     add(("linear",
                          tuple((a, -c) for a, c in rep[1]), -rep[2]))
-        if isinstance(node, ast.BinOp) and isinstance(
-                node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+        if type(node) is ast.BinOp and _type_is(
+                node.op, ast.Add, ast.Sub, ast.Mult, ast.Div):
             lefts = self.representations(node.left, depth + 1)
             rights = self.representations(node.right, depth + 1)
             for left in lefts:
@@ -3865,7 +3994,7 @@ class _ProbeAnalysis:
                     combined = self._combine(node.op, left, right)
                     if combined is not None:
                         add(combined)
-        if isinstance(node, ast.IfExp):
+        if type(node) is ast.IfExp:
             for branch in (node.body, node.orelse):
                 for rep in self.representations(branch, depth + 1):
                     if rep[0] == "linear":
@@ -3879,7 +4008,7 @@ class _ProbeAnalysis:
     def _as_linear(rep):
         if rep[0] == "linear":
             return dict(rep[1]), rep[2]
-        if rep[0] == "const" and type(rep[1]) in (int, float) \
+        if rep[0] == "const" and _type_is(rep[1], int, float) \
                 and type(rep[1]) is not bool:
             return {}, rep[1]
         return None
@@ -3889,8 +4018,8 @@ class _ProbeAnalysis:
         if ll is None or rr is None:
             return None
         (lc, lk), (rc, rk) = ll, rr
-        if isinstance(op, (ast.Add, ast.Sub)):
-            sign = 1 if isinstance(op, ast.Add) else -1
+        if _type_is(op, ast.Add, ast.Sub):
+            sign = 1 if type(op) is ast.Add else -1
             coeffs = dict(lc)
             for atom, coef in rc.items():
                 coeffs[atom] = coeffs.get(atom, 0) + sign * coef
@@ -3898,17 +4027,17 @@ class _ProbeAnalysis:
                     del coeffs[atom]
             return ("linear", tuple(sorted(coeffs.items(), key=repr)),
                     lk + sign * rk)
-        if isinstance(op, ast.Mult):
-            if not lc and type(lk) in (int, float) and abs(lk) <= 100000:
+        if type(op) is ast.Mult:
+            if not lc and _type_is(lk, int, float) and abs(lk) <= 100000:
                 return ("linear",
                         tuple(sorted(((a, c * lk) for a, c in rc.items()),
                                      key=repr)), rk * lk)
-            if not rc and type(rk) in (int, float) and abs(rk) <= 100000:
+            if not rc and _type_is(rk, int, float) and abs(rk) <= 100000:
                 return ("linear",
                         tuple(sorted(((a, c * rk) for a, c in lc.items()),
                                      key=repr)), lk * rk)
             return None
-        if isinstance(op, ast.Div):
+        if type(op) is ast.Div:
             if not rc and rk not in (0, 0.0):
                 return ("linear",
                         tuple(sorted(((a, c / rk) for a, c in lc.items()),
@@ -3940,24 +4069,24 @@ class _ProbeAnalysis:
                         if rep[0] == "linear" and len(rep[1]) == 1 \
                                 and rep[1][0][1] == 1 and rep[2] == 0 \
                                 and other[0] == "const" \
-                                and type(other[1]) in (str, bool):
+                                and _type_is(other[1], str, bool):
                             record(("atom_eq", rep[1][0][0], other[1]))
 
         def record_membership(left_node, right_node):
             containers = self.fold_variants(right_node)
-            if not containers and isinstance(
-                    right_node, (ast.Tuple, ast.List, ast.Set)):
+            if not containers and _type_is(
+                    right_node, ast.Tuple, ast.List, ast.Set):
                 containers = [[v for elt in right_node.elts
                                for v in self.fold_variants(elt)]]
             for container in containers:
-                if type(container) in (list, tuple, set, frozenset):
+                if _type_is(container, list, tuple, set, frozenset):
                     for value in container:
                         if _is_scalar(value):
                             for rep in self.representations(left_node):
                                 if rep[0] == "linear":
                                     combined = self._combine(
                                         ast.Sub(), rep, ("const", value)) \
-                                        if type(value) in (int, float) \
+                                        if _type_is(value, int, float) \
                                         and type(value) is not bool else None
                                     if combined is not None and combined[1]:
                                         record(("linear", combined[1],
@@ -3965,20 +4094,20 @@ class _ProbeAnalysis:
                                     elif len(rep[1]) == 1 \
                                             and rep[1][0][1] == 1 \
                                             and rep[2] == 0 \
-                                            and type(value) in (str, bool):
+                                            and _type_is(value, str, bool):
                                         record(("atom_eq", rep[1][0][0],
                                                 value))
 
         match_type = getattr(ast, "Match", None)
         for node in ast.walk(self.tree):
-            if isinstance(node, ast.Compare):
+            if type(node) is ast.Compare:
                 operands = [node.left] + list(node.comparators)
                 for op, left, right in zip(node.ops, operands, operands[1:]):
-                    if isinstance(op, (ast.In, ast.NotIn)):
+                    if _type_is(op, ast.In, ast.NotIn):
                         record_membership(left, right)
                     else:
                         record_pair(left, right)
-            elif match_type is not None and isinstance(node, match_type):
+            elif match_type is not None and type(node) is match_type:
                 self._record_match(node, record)
         return out
 
@@ -3986,37 +4115,37 @@ class _ProbeAnalysis:
         subject_reps = self.representations(node.subject)
 
         def record_value(rep, value):
-            if rep[0] == "linear" and type(value) in (int, float) \
+            if rep[0] == "linear" and _type_is(value, int, float) \
                     and type(value) is not bool:
                 combined = self._combine(ast.Sub(), rep, ("const", value))
                 if combined is not None and combined[1]:
                     record(("linear", combined[1], combined[2]))
             elif rep[0] == "linear" and len(rep[1]) == 1 \
                     and rep[1][0][1] == 1 and rep[2] == 0 \
-                    and type(value) in (str, bool):
+                    and _type_is(value, str, bool):
                 record(("atom_eq", rep[1][0][0], value))
 
         def walk_pattern(rep, pattern):
-            if isinstance(pattern, ast.MatchOr):
+            if type(pattern) is ast.MatchOr:
                 for sub in pattern.patterns:
                     walk_pattern(rep, sub)
-            elif isinstance(pattern, ast.MatchValue):
+            elif type(pattern) is ast.MatchValue:
                 for value in self.fold_variants(pattern.value):
                     record_value(rep, value)
-            elif isinstance(pattern, ast.MatchSingleton):
+            elif type(pattern) is ast.MatchSingleton:
                 record_value(rep, pattern.value)
-            elif isinstance(pattern, ast.MatchSequence) and rep[0] == "ref":
+            elif type(pattern) is ast.MatchSequence and rep[0] == "ref":
                 for i, sub in enumerate(pattern.patterns):
-                    if isinstance(sub, ast.MatchStar):
+                    if type(sub) is ast.MatchStar:
                         continue
                     path = rep[2] + (i,)
                     walk_pattern(("ref", rep[1], path), sub)
                     walk_pattern(("linear",
                                   ((("c", rep[1], path), 1),), 0), sub)
-            elif isinstance(pattern, ast.MatchMapping) and rep[0] == "ref":
+            elif type(pattern) is ast.MatchMapping and rep[0] == "ref":
                 for key_node, sub in zip(pattern.keys, pattern.patterns):
                     for key in self.fold_variants(key_node):
-                        if type(key) in (int, str):
+                        if _type_is(key, int, str):
                             path = rep[2] + (key,)
                             walk_pattern(("ref", rep[1], path), sub)
                             walk_pattern(("linear",
@@ -4078,7 +4207,7 @@ def extract_magic_constants(tree, params, globals=None, closure=None) -> Dict[in
                 value = (-const) // coef
             if type(value) is int and not (MIN_I64 <= value <= MAX_I64):
                 continue
-            if type(value) is float and not math.isfinite(value):
+            if type(value) is float and not _is_finite(value):
                 continue
             record_atom(atom, value)
         else:
@@ -4106,7 +4235,7 @@ def _atom_sample_value(sample, atom):
         return value
     for key in atom[2]:
         try:
-            if type(value) in (list, tuple) and type(key) is int:
+            if _type_is(value, list, tuple) and type(key) is int:
                 value = value[key]
             elif type(value) is dict:
                 value = value[key]
@@ -4185,21 +4314,21 @@ def _boundary_values(sample_value, exact):
             return []
         if type(exact) is int:
             candidates = [exact, exact - 1, exact + 1]
-        elif type(exact) is float and math.isfinite(exact):
+        elif type(exact) is float and _is_finite(exact):
             if exact.is_integer():
                 candidates = [int(exact), int(exact) - 1, int(exact) + 1]
             else:
-                lo = math.floor(exact)
+                lo = _math_floor(exact)
                 candidates = [lo, lo + 1]
         else:
             return []
         out = [v for v in candidates if MIN_I64 <= v <= MAX_I64]
     elif type(sample_value) is float:
-        if type(exact) in (int, float) and type(exact) is not bool \
-                and math.isfinite(exact) and abs(exact) <= 1e308:
+        if _type_is(exact, int, float) and type(exact) is not bool \
+                and _is_finite(exact) and abs(exact) <= 1e308:
             fv = float(exact)
-            out = [fv, math.nextafter(fv, -math.inf),
-                   math.nextafter(fv, math.inf)]
+            out = [fv, _math_nextafter(fv, _NEG_INF),
+                   _math_nextafter(fv, _POS_INF)]
     elif type(sample_value) is str:
         if type(exact) is str:
             out.append(exact)
@@ -4240,7 +4369,7 @@ def _magic_probe_variants(sample, tree, params, globals_=None,
                 continue
             current = _atom_sample_value(sample, atom)
             if current is _MISSING or type(current) is bool \
-                    or type(current) not in (int, float):
+                    or not _type_is(current, int, float):
                 continue
             rest = const
             ok = True
@@ -4249,7 +4378,7 @@ def _magic_probe_variants(sample, tree, params, globals_=None,
                     continue
                 other_value = _atom_sample_value(sample, other)
                 if other_value is _MISSING \
-                        or type(other_value) not in (int, float) \
+                        or not _type_is(other_value, int, float) \
                         or type(other_value) is bool:
                     ok = False
                     break
@@ -4282,16 +4411,16 @@ def _magic_variants(sample_value, values):
     argument are skipped."""
     out = []
     for v in values:
-        if isinstance(v, tuple) and v and v[0] == "multi":
+        if type(v) is tuple and v and v[0] == "multi":
             continue  # solved against the full sample in probe_inputs
-        if isinstance(v, tuple) and len(v) == 2:
+        if type(v) is tuple and len(v) == 2:
             key, elem = v
-            path = key if isinstance(key, tuple) else (key,)
+            path = key if type(key) is tuple else (key,)
             current = sample_value
             ok = True
             for step in path:
                 try:
-                    if type(current) in (list, tuple) and type(step) is int:
+                    if _type_is(current, list, tuple) and type(step) is int:
                         current = current[step]
                     elif type(current) is dict:
                         current = current[step]
@@ -4394,13 +4523,23 @@ def probe_inputs(sample: Sequence, tree=None, params=None,
     probes: List[Tuple] = []
     seen = set()
 
+    sample_key = _safe_key(tuple(sample))
+    if sample_key is not None:
+        seen.add(sample_key)
+
     def add(args) -> None:
+        args = list(args)
         key = _safe_key(tuple(args))
         if key is None:
-            key = ("unkeyable", len(probes))  # never repr user data
-        if key not in seen and list(args) != sample:
+            # Never repr/eq user data: an unkeyable variant that is
+            # elementwise *identical* to the sample is the sample.
+            if len(args) == len(sample) and all(
+                    x is y for x, y in zip(args, sample)):
+                return
+            key = ("unkeyable", len(probes))
+        if key not in seen:
             seen.add(key)
-            probes.append(tuple(copy.deepcopy(list(args))))
+            probes.append(tuple(copy.deepcopy(args)))
 
     magic_count = 0
     if tree is not None and params:
@@ -4437,22 +4576,33 @@ def probe_inputs(sample: Sequence, tree=None, params=None,
         elif type(a) is dict and a:
             variants = [dict(list(a.items())[:1])]
         for v in variants:
-            if v == a:
-                continue
             variant = list(sample)
             variant[i] = v
             add(variant)
     return probes[:32 if magic_count else 16]
 
 def _values_equal(a, b) -> bool:
+    """Exact-type structural equality for verification outputs.
+    A custom __eq__/__class__ on a returned object must not run
+    during validation, so non-exact types compare by identity only
+    (a mismatch simply falls back to the plain build)."""
     if type(a) is float or type(b) is float:
         return type(a) is float and type(b) is float \
             and a.hex() == b.hex()
-    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b))
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_values_equal(a[k], b[k]) for k in a)
-    return type(a) is type(b) and a == b
+    if _type_is(a, list, tuple) and type(a) is type(b):
+        return len(a) == len(b) and all(
+            _values_equal(x, y) for x, y in zip(a, b))
+    if type(a) is dict and type(b) is dict:
+        if len(a) != len(b):
+            return False
+        for k, v in a.items():
+            if not _type_is(k, bool, int, float, str) \
+                    or k not in b or not _values_equal(v, b[k]):
+                return False
+        return True
+    if _type_is(a, bool, int, str) and type(a) is type(b):
+        return a == b
+    return a is b
 
 
 # ---------------------------------------------------------------------------
@@ -5305,26 +5455,25 @@ def _is_literal_expr(node, known_names) -> bool:
     without running user code (no calls, no attribute access beyond
     math constants, no names except earlier literal constants)."""
     import ast as _ast
-    if isinstance(node, _ast.Constant):
-        return node.value is None or type(node.value) in (
-            bool, int, float, str, bytes)
-    if isinstance(node, (_ast.Tuple, _ast.List, _ast.Set)):
+    if type(node) is _ast.Constant:
+        return node.value is None or _type_is(node.value, bool, int, float, str, bytes)
+    if _type_is(node, _ast.Tuple, _ast.List, _ast.Set):
         return all(_is_literal_expr(e, known_names) for e in node.elts)
-    if isinstance(node, _ast.Dict):
+    if type(node) is _ast.Dict:
         return all(k is not None and _is_literal_expr(k, known_names)
                    and _is_literal_expr(v, known_names)
                    for k, v in zip(node.keys, node.values))
-    if isinstance(node, _ast.UnaryOp):
+    if type(node) is _ast.UnaryOp:
         return _is_literal_expr(node.operand, known_names)
-    if isinstance(node, _ast.BinOp):
+    if type(node) is _ast.BinOp:
         return (_is_literal_expr(node.left, known_names)
                 and _is_literal_expr(node.right, known_names))
-    if isinstance(node, _ast.Name):
+    if type(node) is _ast.Name:
         return node.id in known_names
-    if isinstance(node, _ast.Attribute):
-        return (isinstance(node.value, _ast.Name)
+    if type(node) is _ast.Attribute:
+        return (type(node.value) is _ast.Name
                 and node.value.id == "math"
-                and node.attr in ("pi", "e", "tau"))
+                and _str_one_of(node.attr, ("pi", "e", "tau")))
     return False
 
 
@@ -5344,16 +5493,16 @@ def _load_export_functions(py_path: str):
     literal_names = set()
     saved_annotations = {}
     for node in tree.body:
-        if isinstance(node, _ast.Import) and all(
+        if type(node) is _ast.Import and all(
                 a.name == "math" for a in node.names):
             kept.append(node)
-        elif isinstance(node, _ast.ImportFrom) and node.module == "math":
+        elif type(node) is _ast.ImportFrom and node.module == "math":
             kept.append(node)
-        elif isinstance(node, (_ast.Assign, _ast.AnnAssign)):
-            targets = node.targets if isinstance(
-                node, _ast.Assign) else [node.target]
+        elif _type_is(node, _ast.Assign, _ast.AnnAssign):
+            targets = node.targets if type(
+                node) is _ast.Assign else [node.target]
             names = [t.id for t in targets
-                     if isinstance(t, _ast.Name)]
+                     if type(t) is _ast.Name]
             if node.value is not None and len(names) == len(targets) \
                     and _is_literal_expr(node.value, literal_names):
                 kept.append(node)  # literal constants (inlined)
@@ -5362,7 +5511,7 @@ def _load_export_functions(py_path: str):
                 warnings.append(
                     f"skipped non-literal module assignment at line "
                     f"{getattr(node, 'lineno', '?')} (not evaluated)")
-        elif isinstance(node, _ast.FunctionDef):
+        elif type(node) is _ast.FunctionDef:
             dec_names = [_ast.unparse(d) for d in node.decorator_list]
             if any(d.startswith(("cp.jit", "cp.compile", "copperhead.jit",
                                  "copperhead.compile")) for d in dec_names):
@@ -5395,14 +5544,14 @@ def _load_export_functions(py_path: str):
                  "copperhead": _cp}
     exec(compile(module, py_path, "exec"), namespace)  # noqa: S102
     names = decorated or [n.name for n in kept
-                          if isinstance(n, _ast.FunctionDef)]
+                          if type(n) is _ast.FunctionDef]
     functions = []
     for name in names:
         fn = namespace.get(name)
         if fn is None:
             continue
         tree_fn = next(n for n in kept
-                       if isinstance(n, _ast.FunctionDef) and n.name == name)
+                       if type(n) is _ast.FunctionDef and n.name == name)
         params = [a.arg for a in tree_fn.args.posonlyargs + tree_fn.args.args]
         anns = saved_annotations.get(name, {})
         samples, argtypes = [], []
@@ -5427,14 +5576,14 @@ def _rust_literal(value, rust_type: str) -> Optional[str]:
         return "true" if value else "false"
     if rust_type in ("&[i64]", "&[f64]", "&[u32]"):
         elem = rust_type[2:-1]
-        if isinstance(value, str):
+        if type(value) is str:
             items = [f"{ord(c)}u32" for c in value]
         else:
             items = [_rust_literal(v, elem) for v in value]
         return "&[" + ", ".join(items) + "]"
     if rust_type in ("Vec<i64>", "Vec<f64>", "Vec<u32>", "Vec<bool>"):
         elem = rust_type[4:-1]
-        if isinstance(value, str):
+        if type(value) is str:
             items = [f"{ord(c)}u32" for c in value]
         else:
             items = [_rust_literal(v, elem) for v in value]
@@ -5585,27 +5734,27 @@ def export_project(py_path: str, out_dir: str, level: int = 5,
                 if expected_err is not None:
                     lines.append(f"    assert!({call}.is_err(), "
                                  f"\"expected {expected_err}\");")
-                elif isinstance(expected, float):
+                elif type(expected) is float:
                     import struct as _struct
                     bits = _struct.unpack("<Q", _struct.pack("<d", expected))[0]
                     lines.append(
                         f"    assert_eq!({call}.map(|v| v.to_bits()), "
                         f"Ok({bits}u64));")
-                elif isinstance(expected, bool):
+                elif type(expected) is bool:
                     lines.append(f"    assert_eq!({call}, "
                                  f"Ok({'true' if expected else 'false'}));")
-                elif isinstance(expected, int):
+                elif type(expected) is int:
                     lines.append(f"    assert_eq!({call}, Ok({expected}i64));")
-                elif isinstance(expected, list) and all(
-                        isinstance(v, int) and not isinstance(v, bool)
+                elif type(expected) is list and all(
+                        type(v) is int and not type(v) is bool
                         for v in expected):
                     lit = _rust_literal(expected, "Vec<i64>")
                     lines.append(f"    assert_eq!({call}, Ok({lit}));")
-                elif isinstance(expected, list) and all(
-                        isinstance(v, float) for v in expected):
+                elif type(expected) is list and all(
+                        type(v) is float for v in expected):
                     lit = _rust_literal(expected, "Vec<f64>")
                     lines.append(f"    assert_eq!({call}, Ok({lit}));")
-                elif isinstance(expected, str):
+                elif type(expected) is str:
                     lit = _rust_literal(expected, "Vec<u32>")
                     lines.append(f"    assert_eq!({call}, Ok({lit}));")
                 elif expected is None:
@@ -5616,7 +5765,7 @@ def export_project(py_path: str, out_dir: str, level: int = 5,
                 for i, (value, rust_type) in enumerate(
                         zip(case, param_types)):
                     if rust_type.startswith("&mut Vec<") and \
-                            isinstance(args_copy[i], list):
+                            type(args_copy[i]) is list:
                         # args_copy was not passed to Python; recompute
                         # mutation by running Python on a fresh copy.
                         probe = _copy.deepcopy(list(case))

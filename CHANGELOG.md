@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.2.7 — 2026-12-16
+
+### Fixed
+- **Identity-based trust boundary (independent verification).**
+  Validation itself could execute user code: `type(v) in (...)`
+  tuple membership ran a custom metaclass `__eq__`, and
+  `isinstance(v, _CallableRef)` consulted a spoofed `__class__`
+  property. Every external object in the optimizer/probe paths is
+  now classified by identity only (`type(v) is X` / `_type_is`);
+  the audit covered type-membership, `isinstance`, equality, hash
+  and repr on external objects across the interpreter, folding,
+  probe synthesis/dedup, verification comparison, sample
+  classification and export. Rejecting a value never executes it.
+- **Mutable `math.isfinite`/`floor`/`nextafter`/`frexp`.** The
+  finite check is now exact-float infinity comparison; the rest
+  are captured at import and identity-validated (exact builtin
+  type, name, owning module), with exact fallbacks. Translator
+  math constants are captured as validated exact floats.
+- **Positional-only argument binding.** `co_argcount` already
+  includes positional-only parameters; adding
+  `co_posonlyargcount` counted them twice and shifted keyword-only
+  names. Keyword use of a positional-only name now declines
+  (CPython raises `TypeError`), unless `**kwargs` captures it.
+- Optimizer version bumped to 7. 10 new regression tests; full
+  suite (258) passes on Python 3.12 and 3.13.
+
 ## 1.2.6 — 2026-12-16
 
 ### Fixed

@@ -1523,7 +1523,14 @@ def _unicode_prelude() -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 _CMP = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
 
-_MATH_CONST = {"pi": _math.pi, "e": _math.e, "tau": _math.tau}
+# Captured once, exact floats only: the math module is mutable, so a
+# replaced math.pi must not flow into generated code unvalidated.
+_MATH_CONST = {
+    _k: (_v if type(_v) is float else _d)
+    for _k, _v, _d in (("pi", _math.pi, 3.141592653589793),
+                       ("e", _math.e, 2.718281828459045),
+                       ("tau", _math.tau, 6.283185307179586))
+}
 _MATH_FN1 = {  # name -> rust method
     "sqrt": "sqrt", "sin": "sin", "cos": "cos", "tan": "tan", "atan": "atan",
     "exp": "exp", "log2": "log2", "log10": "log10", "asin": "asin", "acos": "acos",
@@ -5205,17 +5212,19 @@ def _classify(v) -> Optional[str]:
     if t is dict:
         if not v:
             return None  # key/value types unknowable; runs in Python
-        ktypes = set(map(type, v.keys()))
-        vtypes = set(map(type, v.values()))
-        if ktypes == {int} and all(MIN_I64 <= k <= MAX_I64 for k in v):
+        # Identity checks only: hashing type objects would invoke a
+        # custom metaclass __hash__ during classification.
+        if all(type(k) is int for k in v) \
+                and all(MIN_I64 <= k <= MAX_I64 for k in v):
             kt = INT
-        elif ktypes == {str}:
+        elif all(type(k) is str for k in v):
             kt = STR
         else:
             return None
-        if vtypes == {int} and all(MIN_I64 <= x <= MAX_I64 for x in v.values()):
+        if all(type(x) is int for x in v.values()) \
+                and all(MIN_I64 <= x <= MAX_I64 for x in v.values()):
             vt = INT
-        elif vtypes == {float}:
+        elif all(type(x) is float for x in v.values()):
             vt = FLOAT
         else:
             return None
@@ -5228,12 +5237,11 @@ def _classify(v) -> Optional[str]:
     if t is list:
         if not v:
             return None
-        kinds = set(map(type, v))
-        if kinds == {int}:
+        if all(type(x) is int for x in v):
             return LINT
-        if kinds == {float}:
+        if all(type(x) is float for x in v):
             return LFLT
-        if kinds == {str}:
+        if all(type(x) is str for x in v):
             return LSTR
         return None
     if t is array.array:
@@ -5897,10 +5905,10 @@ class JitFunction:
         wrong shape/arity and Unsupported on an unclassifiable type,
         so a bad sample can never silently compile the wrong thing.
         """
-        if not isinstance(sample_args, tuple):
+        if type(sample_args) is not tuple:
             raise TypeError(
                 "sample_args must be a tuple of example arguments, "
-                f"e.g. sample_args=(1, 2.0), got {type(sample_args).__name__}")
+                "e.g. sample_args=(1, 2.0)")
         if self._tree is None:
             # No source (REPL/-c): parameter names come from bytecode
             # when available, so arity can still be validated; the
