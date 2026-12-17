@@ -58,7 +58,7 @@ pip install copperhead-rust-python     # imported as `copperhead`
 pip install git+https://github.com/unaveragetech/copperhead-rust-python.git
 ```
 
-📦 **Everything in one zip:** [**copperhead-1.3.9-bundle.zip**](https://github.com/unaveragetech/copperhead-rust-python/releases/download/v1.3.9/copperhead-1.3.9-bundle.zip) (828 KiB) — the exact PyPI sdist + wheel (sha256-verified, listed in its `MANIFEST.txt`), README/SHOWCASE, the [hand-written Rust benchmark](benchmarks/handwritten/RESULTS.md) with source and chart, the [forward optimizer docs](docs/OPTIMIZER.md), runnable examples, and the license. The Rust toolchain is not in the zip (hundreds of MB, platform-specific — install `rustc` via [rustup.rs](https://rustup.rs) instead; details in the bundle's `README-BUNDLE.md`). Regenerate it with `python benchmarks/make_bundle.py`.
+📦 **Everything in one zip:** [**copperhead-1.3.10-bundle.zip**](https://github.com/unaveragetech/copperhead-rust-python/releases/download/v1.3.10/copperhead-1.3.10-bundle.zip) (843 KiB) — the exact PyPI sdist + wheel (sha256-verified, listed in its `MANIFEST.txt`), README/SHOWCASE, the [hand-written Rust benchmark](benchmarks/handwritten/RESULTS.md) with source and chart, the [forward optimizer docs](docs/OPTIMIZER.md), runnable examples, and the license. The Rust toolchain is not in the zip (hundreds of MB, platform-specific — install `rustc` via [rustup.rs](https://rustup.rs) instead; details in the bundle's `README-BUNDLE.md`). Regenerate it with `python benchmarks/make_bundle.py`.
 
 Copperhead needs `rustc` ([rustup.rs](https://rustup.rs)) to compile. Check with:
 
