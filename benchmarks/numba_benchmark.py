@@ -58,13 +58,33 @@ def twin_singularities(w):
     return total
 
 
+def string_checksum(s):
+    total = 0
+    for i in range(len(s)):
+        total += ord(s[i])
+    return total
+
+
+def dict_lookup_total(d, keys, rounds):
+    total = 0
+    for r in range(rounds):
+        total += d.get(keys[r % 100], 0)
+    return total
+
+
 def main():
     try:
         import numba
     except ImportError:
         print("numba not installed; skipping"); return
     rows = []
-    for name, fn, args in CASES + EXTRA + [("Twin singularities 200x200", twin_singularities, (200,))]:
+    extra = [("Twin singularities 200x200", twin_singularities, (200,)),
+             ("String checksum 200k", string_checksum,
+              ("copperhead-" * 20000,)),
+             ("Dict lookup 200k", dict_lookup_total,
+              ({f"k{i}": i for i in range(100)},
+               [f"k{i}" for i in range(100)], 200000))]
+    for name, fn, args in CASES + EXTRA + extra:
         engines = {}
         engines["numba"] = cp.jit(fn, engine="numba", warn=False)
         engines["plain"] = cp.jit(fn)

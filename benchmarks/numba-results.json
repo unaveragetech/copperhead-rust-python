@@ -1,98 +1,153 @@
 {
- "copperhead": "1.3.0",
+ "copperhead": "1.3.2",
  "numba": "0.68.1",
  "python": "3.12.3",
  "platform": "Linux x86_64",
  "cores": 4,
- "note": "median of 5, compile excluded, fastmath off, results verified equal; shared VM, run-to-run variance is large",
  "rows": [
   {
    "case": "N-body gravity (20k steps)",
-   "numba_ms": 4.31,
-   "plain_ms": 3.73,
-   "forward_ms": 3.7,
-   "auto_ms": 3.73,
-   "equal": true
+   "numba_ms": 3.8330840002345212,
+   "plain_ms": 3.241786999751639,
+   "forward_ms": 3.333134000058635,
+   "auto_ms": 3.4792030000971863,
+   "equal": true,
+   "auto_choice": {
+    "('int',)": "auto: numba (rust 3.138ms vs numba 3.129ms, best of 5)"
+   }
   },
   {
    "case": "Raytrace grid 400x400",
-   "numba_ms": 2.44,
-   "plain_ms": 56.0,
-   "forward_ms": 15.56,
-   "auto_ms": 2.41,
-   "equal": true
+   "numba_ms": 2.9741550001745054,
+   "plain_ms": 14.073168999857444,
+   "forward_ms": 14.543084000251838,
+   "auto_ms": 2.82649400014634,
+   "equal": true,
+   "auto_choice": {
+    "('int',)": "auto: numba (rust 14.094ms vs numba 2.418ms, best of 5)"
+   }
   },
   {
    "case": "Matrix multiply 90x90x90",
-   "numba_ms": 1.39,
-   "plain_ms": 1.31,
-   "forward_ms": 1.54,
-   "auto_ms": 1.26,
-   "equal": true
+   "numba_ms": 1.3169469998501881,
+   "plain_ms": 0.8445880002909689,
+   "forward_ms": 0.8307569996759412,
+   "auto_ms": 0.9164660000351432,
+   "equal": true,
+   "auto_choice": {
+    "('int',)": "auto: rust (rust 0.842ms vs numba 1.087ms, best of 5)"
+   }
   },
   {
    "case": "Monte Carlo pi (2M samples)",
-   "numba_ms": 10.38,
-   "plain_ms": 21.49,
-   "forward_ms": 7.41,
-   "auto_ms": 7.46,
-   "equal": true
+   "numba_ms": 9.973003000141034,
+   "plain_ms": 19.03547800020533,
+   "forward_ms": 6.09346800001731,
+   "auto_ms": 6.17738399978407,
+   "equal": true,
+   "auto_choice": {
+    "('int',)": "auto: rust (rust 6.351ms vs numba 10.101ms, best of 5)"
+   }
   },
   {
    "case": "Mandelbrot 400x400",
-   "numba_ms": 39.57,
-   "plain_ms": 91.56,
-   "forward_ms": 283.04,
-   "auto_ms": 38.64,
-   "equal": true
+   "numba_ms": 40.295165999850724,
+   "plain_ms": 53.300220999972225,
+   "forward_ms": 50.96337300028608,
+   "auto_ms": 38.103425999906904,
+   "equal": true,
+   "auto_choice": {
+    "('int',)": "auto: numba (rust 55.323ms vs numba 37.514ms, best of 5)"
+   }
   },
   {
    "case": "Collatz up to 300,000",
-   "numba_ms": 63.52,
-   "plain_ms": 172.99,
-   "forward_ms": 395.87,
-   "auto_ms": 96.22,
-   "equal": true
+   "numba_ms": 63.40857699979097,
+   "plain_ms": 100.75111099968126,
+   "forward_ms": 103.57301700014432,
+   "auto_ms": 62.97625800016249,
+   "equal": true,
+   "auto_choice": {
+    "('int',)": "auto: numba (rust 103.092ms vs numba 62.547ms, best of 5)"
+   }
   },
   {
    "case": "Sieve n=5,000,000",
-   "numba_ms": 130.89,
-   "plain_ms": 104.38,
-   "forward_ms": 94.87,
-   "auto_ms": 99.63,
-   "equal": true
+   "numba_ms": 74.86145199982275,
+   "plain_ms": 59.136624000075244,
+   "forward_ms": 55.0053819997629,
+   "auto_ms": 55.40855700019165,
+   "equal": true,
+   "auto_choice": {
+    "('int',)": "auto: rust (rust 54.558ms vs numba 72.275ms, best of 5)"
+   }
   },
   {
    "case": "fib(30) recursion",
    "numba_ms": null,
-   "plain_ms": 8.75,
-   "forward_ms": 9.14,
-   "auto_ms": 8.87,
-   "equal": true
+   "numba_error": "declined (see explain)",
+   "plain_ms": 7.291657000223495,
+   "forward_ms": 7.38299399972675,
+   "auto_ms": 7.500710999920557,
+   "equal": true,
+   "auto_choice": {
+    "('int',)": "auto: rust (numba declined)"
+   }
   },
   {
    "case": "Arithmetic series n=10M",
-   "numba_ms": 0.01,
-   "plain_ms": 5.47,
-   "forward_ms": 0.01,
-   "auto_ms": 0.01,
-   "equal": true
+   "numba_ms": 0.08915400030673482,
+   "plain_ms": 5.324793999989197,
+   "forward_ms": 0.00769200005379389,
+   "auto_ms": 0.00989499994830112,
+   "equal": true,
+   "auto_choice": {
+    "('int',)": "auto: rust (rust 0.005ms vs numba 0.047ms, best of 5)"
+   }
   },
   {
    "case": "Dot product 200k",
-   "numba_ms": 24.61,
-   "plain_ms": 112.68,
-   "forward_ms": 33.69,
-   "auto_ms": 53.05,
-   "equal": true
+   "numba_ms": 190.40240699996502,
+   "plain_ms": 77.18200599992997,
+   "forward_ms": 28.848430999914854,
+   "auto_ms": 43.92670900006124,
+   "equal": true,
+   "auto_choice": {
+    "('list[float]', 'list[float]')": "auto: rust (rust 8.662ms vs numba 176.888ms, best of 5)"
+   }
   },
   {
    "case": "Twin singularities 200x200",
-   "numba_ms": 44.42,
-   "plain_ms": 46.18,
-   "forward_ms": 69.81,
-   "auto_ms": 45.31,
-   "equal": true
+   "numba_ms": 41.46001499975682,
+   "plain_ms": 45.830807000129425,
+   "forward_ms": 45.138607999888336,
+   "auto_ms": 41.49750099986704,
+   "equal": true,
+   "auto_choice": {
+    "('int',)": "auto: numba (rust 41.488ms vs numba 40.965ms, best of 5)"
+   }
+  },
+  {
+   "case": "String checksum 200k",
+   "numba_ms": 6.805798000186769,
+   "plain_ms": 11.953545999858761,
+   "forward_ms": 12.573296999562444,
+   "auto_ms": 6.497264999779873,
+   "equal": true,
+   "auto_choice": {
+    "('str',)": "auto: numba (rust 11.800ms vs numba 6.397ms, best of 5)"
+   }
+  },
+  {
+   "case": "Dict lookup 200k",
+   "numba_ms": 53.68460799991226,
+   "plain_ms": 20.37263600004735,
+   "forward_ms": 20.313908000389347,
+   "auto_ms": 58.39408900010312,
+   "equal": true,
+   "auto_choice": {
+    "('dict[str,int]', 'list[str]', 'int')": "auto: numba (rust declined)"
+   }
   }
  ]
 }

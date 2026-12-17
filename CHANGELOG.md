@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.3.3 — 2026-12-16
+
+### Added
+- **Numba while-loop growth guards.** While loops whose integer
+  growth cannot be bounded statically (Collatz `3n+1`) now run in
+  Numba behind iteration-top overflow guards: loop-carried
+  integers are checked every iteration against a threshold chosen
+  so one iteration's arithmetic provably stays within int64.
+  Tripping the guard raises before any wrap and the call falls
+  back transactionally -- exact for every input, small inputs in
+  Numba, huge ones in CPython/Rust. Counter while loops (including
+  escape-condition counters such as Mandelbrot's `it < 200`) are
+  proved by trip count, with accumulators scaled by trips.
+  Verification probes that could be non-terminating for while
+  functions (Collatz 0 / -1) are filtered and time-boxed.
+- **Numba strings and dicts.** `str` arguments (indexing, len, ord,
+  comparison, concatenation, iteration) and homogeneous `dict`
+  arguments (exact int/float/str keys and values, converted to
+  `numba.typed.Dict` copies) are eligible, with transactional
+  copy-back preserving caller identity and key order; local dict
+  literals and annotated empty dicts work; mixed-type and empty
+  dicts decline precisely. Benchmark gains string-checksum and
+  dict-lookup cases (Numba wins checksum; dict conversion overhead
+  makes Numba lose lookup -- measured, not hidden).
+
+### Fixed
+- Returning a *rebound* parameter (`x = x * 3; return x`) was
+  misclassified as an identity return in both the Numba analysis
+  and auto-mode selection; it is a value return.
+- Subscript augassign (`counts[k] += 1`) element intervals now
+  widen by loop trip count; local literal lengths and dict key
+  intervals are tracked for overflow proofs.
+
 ## 1.3.2 — 2026-12-16
 
 ### Fixed

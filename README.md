@@ -9,7 +9,7 @@
 [![PyPI](https://img.shields.io/pypi/v/copperhead-rust-python?color=orange&logo=pypi&logoColor=white)](https://pypi.org/project/copperhead-rust-python/)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue?logo=python&logoColor=white)](https://python.org)
 [![Rust](https://img.shields.io/badge/compiled%20with-rustc-dea584?logo=rust&logoColor=white)](https://rustup.rs)
-[![Tests](https://img.shields.io/badge/tests-258%20passing-brightgreen)](https://github.com/unaveragetech/copperhead-rust-python/tree/main/copperhead/tests)
+[![Tests](https://img.shields.io/badge/tests-300%20passing-brightgreen)](https://github.com/unaveragetech/copperhead-rust-python/tree/main/copperhead/tests)
 [![License](https://img.shields.io/badge/license-SDUC%201.1-green)](https://github.com/unaveragetech/copperhead-rust-python/blob/main/LICENSE)
 
 </div>
@@ -195,6 +195,14 @@ not already derive).  Where Numba genuinely helps:
   and recompiled when they change; bounds checking is on.  Functions
   whose semantics Numba cannot preserve (impure calls, closures,
   aliasing) decline the Numba candidate conservatively.
+- **While-loop growth + strings/dicts (1.3.3):** Collatz-style
+  integer growth runs in Numba behind iteration-top overflow
+  guards (threshold chosen so one iteration provably stays in
+  int64; a tripped guard falls back transactionally, never wraps);
+  counter while loops are proved by trip count.  `str` arguments
+  and homogeneous `dict` arguments (typed-Dict copies,
+  transactional copy-back preserving identity and key order) are
+  eligible; mixed-type/empty dicts decline precisely.
 - Graceful absence: without Numba installed, `engine="numba"` warns
   once and runs Python; `engine="auto"` uses Rust.  Never an import
   error, never silently wrong.

@@ -5893,9 +5893,13 @@ class JitFunction:
             # caller's original object (copy-back already applied).
             _rets = [n.value for n in ast.walk(fd)
                      if isinstance(n, ast.Return)]
+            _rebound = {n.id for n in ast.walk(fd)
+                        if isinstance(n, ast.Name)
+                        and isinstance(n.ctx, ast.Store)}
             self._returns_param = None
             if _rets and fd.body and isinstance(fd.body[-1], ast.Return) \
                     and all(isinstance(v, ast.Name) and v.id in self._params
+                            and v.id not in _rebound
                             for v in _rets) \
                     and len({v.id for v in _rets}) == 1:
                 self._returns_param = self._params.index(_rets[0].id)
